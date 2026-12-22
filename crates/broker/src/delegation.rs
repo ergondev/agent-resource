@@ -218,6 +218,8 @@ impl DelegationBroker {
             parent_session: caller.session.clone(),
             child_session: req.child_session.clone(),
             thread: req.thread.clone(),
+            owner_uid: caller.uid.clone(),
+            owner_pod: caller.pod.clone(),
             acquired_at: now,
             expires_at,
         };

@@ -1,0 +1,3244 @@
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::Deserialize;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+use agent_resource_broker::access::{
+    ACCESS_GRANTS_ANNOTATION, AccessBroker, AccessEntry, AccessKind, AccessRequest,
+    access_allow_answers, active_entries, entries_of_key, parse_access_metrics,
+};
+use agent_resource_broker::approval_failover::{
+    ApprovalFailover, ApprovalMirror, NoopApprovalMirror,
+};
+use agent_resource_broker::approval_parent::{
+    collect_ancestor_threads_with_token, read_lineage_approvals_with_sources, read_parent_approvals,
+};
+use agent_resource_broker::common::{ApiError, PodCaller, approval_digest};
+use agent_resource_broker::delegation::{DelegationAdmitRequest, DelegationBroker};
+use agent_resource_broker::delegation_ledger::{DelegationLedgerError, KubeDelegationLedger};
+use agent_resource_broker::exec::{ExecBroker, ExecRunRequest};
+use agent_resource_broker::lan_egress::{
+    LAN_EGRESS_DEFAULT_MINUTES, LAN_EGRESS_MAX_MINUTES, LAN_EGRESS_MAX_PORTS,
+    LAN_EGRESS_SWEEP_PERIOD, LanEgressBroker, LanEgressConfig, LanEgressGrantRequest,
+    LanEgressRevokeRequest, SESSION_LABEL, lan_egress_approved, lan_egress_option, parse_cidr_list,
+};
+use agent_resource_broker::ledger::{
+    KubeLedger, LEDGER_SWEEP_PERIOD, Ledger, LedgerError, SpentApproval, sweep_cutoff,
+};
+use agent_resource_broker::podraise::{
+    IdentifiedPod, PodRaiseRequest, PodRaiser, PodSelfResponse, newer_owner_deny, parse_milli_cpu,
+    verify_pod_raise_approval_with_lineage,
+};
+use agent_resource_broker::secret_gate::SecretGateClient;
+use agent_resource_broker::signer::{
+    ExternalNodePolicy, SSH_EXTEND_CAP_MINUTES, SocketSigner, StaticExternalNodePolicy,
+};
+use agent_resource_broker::ssh::{
+    SSH_DEFAULT_MINUTES, SSH_MAX_MINUTES, SshBroker, SshGrant, SshLeaseRequest, allow_answers,
+    extend_answers, ssh_uid_for, ssh_user_for, validate_ssh_nodes,
+};
+use agent_resource_broker::ssh_tee::ShadowTee;
+use agent_resource_broker::telemetry::{PodTelemetry, TelemetrySink};
+use agent_resource_broker::thread_grants::{
+    GrantScope, KubeThreadGrantStore, ThreadGrant, ThreadGrantPayload, ThreadGrantStore,
+    active_grants_for_lineage, effective_raise_for_grants, grants_cover_raise,
+};
+use agent_resource_broker::thread_root::{ThreadRootRateLimiter, fetch_thread_root_with_token};
+use agent_resource_core::approval::{
+    Answer, Policy as ApprovalPolicy, THREAD_GRANT_WINDOW, newest,
+};
+use agent_resource_core::kube::{KubeApi, extract_bearer};
+use agent_resource_core::memory_policy::{
+    AutoRaiseDecision, AutoRaisePolicy, HostMemorySnapshot, SoftOverheadPolicy,
+};
+use agent_resource_core::parse_listen_addr;
+use agent_resource_core::t3state::parse_approval_readers;
+use agent_resource_core::units::parse_size;
+
+use crate::approval_reader::shutdown_signal;
+
+pub const DEFAULT_APPROVAL_WINDOW: Duration = Duration::from_secs(10 * 60);
+pub const DEFAULT_ACCESS_LABEL: &str = "agents.ergon.dev/access";
+pub const DEFAULT_ACCESS_ANNOTATION: &str = "agents.ergon.dev/access-grants";
+const BROKER_MAX_BODY_BYTES: usize = 256 << 10;
+const MAX_SECRET_BODY_BYTES: usize = 2 << 20;
+
+pub type HostPressureFn = Arc<dyn Fn(&str) -> Option<HostMemorySnapshot> + Send + Sync>;
+pub type ExtraMetricsFn = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// Returns a host-pressure provider that reads local `/proc/meminfo` and
+/// `/proc/pressure/memory` only when both `local_node` and `node` are non-empty
+/// and match. Missing node identity or cross-node requests fail closed (`None`).
+pub fn default_host_pressure_provider(local_node: String) -> HostPressureFn {
+    Arc::new(move |node: &str| {
+        if !local_node.is_empty() && node == local_node {
+            HostMemorySnapshot::read_local().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// Optional downstream extension points for `run_broker_with_extensions`.
+#[derive(Default)]
+pub struct BrokerExtensions {
+    pub approval_mirror: Option<Arc<dyn ApprovalMirror>>,
+    pub external_nodes: Option<Arc<dyn ExternalNodePolicy>>,
+    pub secret_gate: Option<Arc<dyn SecretGateClient>>,
+    pub telemetry: Option<Arc<dyn TelemetrySink>>,
+    pub extra_access_kinds: Vec<AccessKind>,
+    pub extra_routes: Option<Router>,
+    pub extra_metrics: Option<ExtraMetricsFn>,
+}
+
+#[derive(Clone)]
+pub struct BrokerState {
+    pub pods: Arc<PodRaiser>,
+    pub ledger: Arc<dyn Ledger>,
+    pub thread_grants: Arc<dyn ThreadGrantStore>,
+    pub approval_window: Duration,
+    pub approvals: Option<Arc<ApprovalFailover>>,
+    pub secret_gate: Option<Arc<dyn SecretGateClient>>,
+    pub access: Option<Arc<AccessBroker>>,
+    pub access_label: String,
+    pub access_annotation: String,
+    pub lan_egress: Option<Arc<LanEgressBroker>>,
+    pub delegation: Option<Arc<DelegationBroker>>,
+    pub ssh: Option<Arc<SshBroker>>,
+    pub exec: Option<Arc<ExecBroker>>,
+    pub telemetry: Arc<dyn TelemetrySink>,
+    pub thread_root_limiter: Arc<Mutex<ThreadRootRateLimiter>>,
+    pub draining: Arc<AtomicBool>,
+    pub auto_raise: AutoRaisePolicy,
+    pub soft_overhead: SoftOverheadPolicy,
+    pub host_pressure: HostPressureFn,
+    pub extra_metrics: Option<ExtraMetricsFn>,
+}
+
+/// Builds the generic broker Axum router.
+pub fn broker_router(state: BrokerState) -> Router {
+    broker_router_with_extensions(state, None)
+}
+
+/// Builds the generic broker Axum router and optionally merges downstream extension routes.
+///
+/// When `state.secret_gate` is `Some(_)`, `/secrets/request` is mounted automatically behind
+/// pod bearer-token identification and a bounded 2 MiB body limit. When `state.secret_gate`
+/// is `None`, `/secrets/request` is omitted so downstream callers may mount their own handler
+/// via `extra_routes` without route collisions.
+pub fn broker_router_with_extensions(state: BrokerState, extra_routes: Option<Router>) -> Router {
+    let mount_secret_gate = state.secret_gate.is_some();
+    let mut router = Router::new()
+        .route("/healthz", get(handle_healthz))
+        .route("/readyz", get(handle_readyz))
+        .route("/metrics", get(handle_metrics))
+        .route("/self", get(handle_pod_self))
+        .route("/raise", post(handle_pod_raise))
+        .route("/raise/revoke", post(handle_pod_raise_revoke))
+        .route("/pod/self", get(handle_pod_self))
+        .route("/pod/raise", post(handle_pod_raise))
+        .route("/pod/raise/revoke", post(handle_pod_raise_revoke))
+        .route("/thread", get(handle_thread_root))
+        .route(
+            "/v1/delegate-admissions/reserve",
+            post(handle_delegation_reserve),
+        )
+        .route(
+            "/v1/delegate-admissions/consume",
+            post(handle_delegation_consume),
+        )
+        .route("/ssh", get(handle_ssh_status).post(handle_ssh_lease))
+        .route("/ssh/lease", post(handle_ssh_lease))
+        .route("/ssh/extend", post(handle_ssh_renew))
+        .route("/ssh/renew", post(handle_ssh_renew))
+        .route("/ssh/revoke", post(handle_ssh_cancel))
+        .route("/ssh/cancel", post(handle_ssh_cancel))
+        .route("/ssh/status", get(handle_ssh_status))
+        .route("/access/grant", post(handle_access_grant))
+        .route("/access/revoke", post(handle_access_revoke))
+        .route("/access/status", get(handle_access_status))
+        .route("/exec/t3-owner", get(handle_exec_t3_owner))
+        .route("/exec/run", post(handle_exec_run))
+        .route("/egress/grant", post(handle_lan_egress_grant))
+        .route("/egress/status", get(handle_lan_egress_status))
+        .route("/egress/revoke", post(handle_lan_egress_revoke))
+        .route("/access/egress/grant", post(handle_lan_egress_grant))
+        .route("/access/egress/status", get(handle_lan_egress_status))
+        .route("/access/egress/revoke", post(handle_lan_egress_revoke))
+        .route("/choice-hook/event", post(handle_telemetry_choice))
+        .route("/compaction/event", post(handle_telemetry_compaction))
+        .route("/telemetry/choice", post(handle_telemetry_choice))
+        .route("/telemetry/compaction", post(handle_telemetry_compaction))
+        .layer(DefaultBodyLimit::max(BROKER_MAX_BODY_BYTES));
+
+    if mount_secret_gate {
+        router = router.route(
+            "/secrets/request",
+            post(handle_secret_request).layer(DefaultBodyLimit::max(MAX_SECRET_BODY_BYTES)),
+        );
+    }
+
+    let router = router.with_state(state);
+    match extra_routes {
+        Some(extra) => router.merge(extra),
+        None => router,
+    }
+}
+
+async fn handle_healthz(State(st): State<BrokerState>) -> impl IntoResponse {
+    if st.draining.load(Ordering::Relaxed) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "draining\n");
+    }
+    (StatusCode::OK, "ok\n")
+}
+
+async fn handle_readyz(State(st): State<BrokerState>) -> impl IntoResponse {
+    if st.draining.load(Ordering::Relaxed) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "draining\n");
+    }
+    if let Some(ref ssh) = st.ssh
+        && ssh.check_signer().await.is_err()
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, "signer unavailable\n");
+    }
+    (StatusCode::OK, "ok\n")
+}
+
+async fn handle_metrics(State(st): State<BrokerState>) -> impl IntoResponse {
+    let mut out = String::new();
+    let up = i32::from(!st.draining.load(Ordering::Relaxed));
+    out.push_str("# HELP agent_resource_broker_up 1 while broker is serving.\n");
+    out.push_str("# TYPE agent_resource_broker_up gauge\n");
+    out.push_str(&format!("agent_resource_broker_up {up}\n"));
+    out.push_str(
+        "# HELP agent_resource_broker_ready 1 while this broker replica serves agent pods (0 while it drains).\n",
+    );
+    out.push_str("# TYPE agent_resource_broker_ready gauge\n");
+    out.push_str(&format!("agent_resource_broker_ready {up}\n"));
+    out.push_str(&st.telemetry.render_prometheus());
+    if let Some(ref ssh) = st.ssh {
+        ssh.write_metrics(&mut out);
+    }
+    if let Some(ref exec) = st.exec {
+        exec.write_metrics(&mut out);
+    }
+    if let Some(ref access) = st.access {
+        out.push_str(&access.render_metrics().await);
+    }
+    if let Some(ref lan_egress) = st.lan_egress {
+        out.push_str(&lan_egress.render_metrics().await);
+    }
+    if let Some(ref delegation) = st.delegation {
+        out.push_str(&delegation.render_metrics().await);
+    }
+    if let Some(ref approvals) = st.approvals {
+        out.push_str(&approvals.render_metrics().await);
+    }
+    if let Some(ref extra) = st.extra_metrics {
+        out.push_str(&extra());
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], out)
+}
+
+fn bearer_from_headers(headers: &HeaderMap) -> Result<&str, ApiError> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    extract_bearer(raw).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "no_token",
+            "send the pod token as Authorization: Bearer",
+        )
+    })
+}
+
+async fn identify_caller(st: &BrokerState, headers: &HeaderMap) -> Result<IdentifiedPod, ApiError> {
+    let tok = bearer_from_headers(headers)?;
+    st.pods.identify(tok).await
+}
+
+async fn spent_answer_ids(
+    ledger: &dyn Ledger,
+    answers: &[Answer],
+) -> Result<HashSet<String>, ApiError> {
+    spent_answer_ids_with_prefix(ledger, answers, None).await
+}
+
+async fn spent_answer_ids_with_prefix(
+    ledger: &dyn Ledger,
+    answers: &[Answer],
+    key_prefix: Option<&str>,
+) -> Result<HashSet<String>, ApiError> {
+    let mut used = HashSet::new();
+    for a in answers {
+        let lookup_key = match key_prefix {
+            Some(prefix) => format!("{prefix}{}", a.id),
+            None => a.id.clone(),
+        };
+        match ledger.get(&lookup_key).await {
+            Ok(Some(_)) => {
+                used.insert(a.id.clone());
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ledger_unavailable",
+                    format!("cannot read spent-approval ledger: {e}"),
+                ));
+            }
+        }
+        if key_prefix.is_some() {
+            match ledger.get(&a.id).await {
+                Ok(Some(_)) => {
+                    used.insert(a.id.clone());
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ledger_unavailable",
+                        format!("cannot read spent-approval ledger: {e}"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(used)
+}
+
+fn label_matches_any(label: &str, accepted: &[String]) -> bool {
+    let trimmed = label.trim();
+    let stripped = trimmed
+        .strip_prefix("(Recommended)")
+        .or_else(|| trimmed.strip_prefix("(recommended)"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    accepted
+        .iter()
+        .any(|opt| opt.eq_ignore_ascii_case(trimmed) || opt.eq_ignore_ascii_case(stripped))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_owner_approval_answer(
+    st: &BrokerState,
+    caller: &PodCaller,
+    accepted: &[String],
+    want: &str,
+    ledger_prefix: Option<&str>,
+    expected_approval_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Answer, ApiError> {
+    let since = now - TimeDelta::seconds(st.approval_window.as_secs() as i64);
+    let own_answers = read_thread_answers(st, &caller.node, &caller.thread, since, now).await?;
+    let own_used =
+        spent_answer_ids_with_prefix(st.ledger.as_ref(), &own_answers, ledger_prefix).await?;
+    let allow = |label: &str| label_matches_any(label, accepted);
+
+    let check_answers = |answers: &[Answer], used: &HashSet<String>, session: &str| {
+        let filtered: Vec<Answer> = match expected_approval_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(expected) => answers
+                .iter()
+                .filter(|a| a.id == expected || agent_resource_core::approval::is_deny(&a.label))
+                .cloned()
+                .collect(),
+            None => answers.to_vec(),
+        };
+        let pol = ApprovalPolicy {
+            now: Some(now),
+            window: Some(st.approval_window),
+            session,
+            allow: &allow,
+            used,
+            cover: None,
+            want,
+        };
+        newest(&filtered, &pol).cloned()
+    };
+
+    match check_answers(&own_answers, &own_used, &caller.session) {
+        Ok(ans) => Ok(ans),
+        Err(own_err) => {
+            if let Some(ref approvals) = st.approvals
+                && let Ok((Some(_), parent_ans)) = read_parent_approvals(
+                    approvals,
+                    &caller.node,
+                    &caller.thread,
+                    st.approval_window,
+                    now,
+                    |a| !a.is_empty(),
+                )
+                .await
+            {
+                let parent_used =
+                    spent_answer_ids_with_prefix(st.ledger.as_ref(), &parent_ans, ledger_prefix)
+                        .await
+                        .unwrap_or_default();
+                if let Ok(ans) = check_answers(&parent_ans, &parent_used, &caller.thread) {
+                    return Ok(ans);
+                }
+            }
+            Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "not_approved",
+                format!(
+                    "{own_err}. Ask the user with AskUserQuestion (options {:?} and \"Deny\") first, and name this session ({}) in the question",
+                    accepted.first().map(String::as_str).unwrap_or(want),
+                    caller.session
+                ),
+            ))
+        }
+    }
+}
+
+async fn read_thread_answers(
+    st: &BrokerState,
+    node: &str,
+    thread: &str,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Vec<Answer>, ApiError> {
+    let Some(ref approvals) = st.approvals else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "approval_unsupported",
+            "no approval source is configured for pods",
+        ));
+    };
+    if thread.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no_thread",
+            format!(
+                "the session has no {} in its spec, so its approval cannot be checked",
+                st.pods.thread_env
+            ),
+        ));
+    }
+    approvals
+        .answers_with_failover(node, thread, since, now, |a| !a.is_empty())
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "approval_unreadable",
+                format!("cannot read the orchestrator state: {e}"),
+            )
+        })
+}
+
+async fn resolve_caller_lineage(st: &BrokerState, caller: &PodCaller) -> Vec<String> {
+    let thread = caller.thread.trim();
+    if thread.is_empty() {
+        return Vec::new();
+    }
+    if let Some(ref approvals) = st.approvals
+        && let Some(reader_url) = approvals.readers.get(&caller.node)
+    {
+        let token = approvals.read_reader_token().await.ok().flatten();
+        let lineage = collect_ancestor_threads_with_token(
+            &approvals.http,
+            reader_url,
+            thread,
+            token.as_deref(),
+        )
+        .await;
+        if !lineage.is_empty() {
+            return lineage;
+        }
+    }
+    vec![thread.to_string()]
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_pod_raise_grant(
+    st: &BrokerState,
+    owner_thread: &str,
+    root_thread: &str,
+    mem_bytes: Option<u64>,
+    cpu_milli: Option<u64>,
+    approval_id: &str,
+    approved_by: &str,
+    granted_at: DateTime<Utc>,
+) {
+    if owner_thread.trim().is_empty() {
+        return;
+    }
+    let key_payload = ThreadGrantPayload::PodRaise {
+        memory_bytes: None,
+        cpu_milli: None,
+    };
+    let grant_id = ThreadGrant::deterministic_id(&st.pods.namespace, owner_thread, &key_payload);
+    let existing = st
+        .thread_grants
+        .get(&grant_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|g| g.is_active(Utc::now()));
+    let (merged_mem, merged_cpu) = match &existing {
+        Some(ThreadGrant {
+            payload:
+                ThreadGrantPayload::PodRaise {
+                    memory_bytes: prev_mem,
+                    cpu_milli: prev_cpu,
+                },
+            ..
+        }) => {
+            let covered_mem = mem_bytes.is_none_or(|m| prev_mem.is_some_and(|pm| pm >= m));
+            let covered_cpu = cpu_milli.is_none_or(|c| prev_cpu.is_some_and(|pc| pc >= c));
+            if approved_by == "auto" && covered_mem && covered_cpu {
+                return;
+            }
+            let m = match (*prev_mem, mem_bytes) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let c = match (*prev_cpu, cpu_milli) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            (m, c)
+        }
+        _ => (mem_bytes, cpu_milli),
+    };
+    let expires_at = granted_at + TimeDelta::seconds(THREAD_GRANT_WINDOW.as_secs() as i64);
+    let grant = ThreadGrant {
+        id: grant_id,
+        namespace: st.pods.namespace.clone(),
+        owner_thread: owner_thread.to_string(),
+        root_thread: root_thread.to_string(),
+        scope: GrantScope::ThreadTree,
+        payload: ThreadGrantPayload::PodRaise {
+            memory_bytes: merged_mem.map(|m| m.min(st.pods.max_memory_bytes)),
+            cpu_milli: merged_cpu.map(|c| c.min(st.pods.max_cpu_milli)),
+        },
+        approval_id: approval_id.to_string(),
+        approved_by: approved_by.to_string(),
+        granted_at,
+        expires_at,
+        revoked: false,
+        revoked_at: None,
+    };
+    if let Err(e) = st.thread_grants.upsert(grant).await {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "ts": Utc::now().to_rfc3339(),
+                "event": "pod_raise_grant_persist_error",
+                "ownerThread": owner_thread,
+                "approvedBy": approved_by,
+                "error": e.to_string(),
+            })
+        );
+    }
+}
+
+/// Re-applies any active, unexpired thread-tree `PodRaise` grant to `id` if its current container
+/// limits are below the granted ceiling and no newer owner `"Deny"` supersedes the grant.
+async fn maybe_reapply_pod_raise(
+    st: &BrokerState,
+    id: &IdentifiedPod,
+    lineage: &[String],
+    now: DateTime<Utc>,
+) -> (u64, u64, bool) {
+    let Ok(grants) =
+        active_grants_for_lineage(st.thread_grants.as_ref(), &st.pods.namespace, lineage, now)
+            .await
+    else {
+        return (id.mem_limit_bytes, id.cpu_limit_milli, false);
+    };
+    let Some(eff) = effective_raise_for_grants(&grants) else {
+        return (id.mem_limit_bytes, id.cpu_limit_milli, false);
+    };
+    if let Some(ref approvals) = st.approvals
+        && let Ok((_lin, answers, sources)) = read_lineage_approvals_with_sources(
+            approvals,
+            &id.caller.node,
+            &id.caller.thread,
+            DateTime::<Utc>::UNIX_EPOCH,
+            now,
+            |_| false,
+        )
+        .await
+        && let Some((_deny, deny_thread)) = newer_owner_deny(&answers, &sources, eff.granted_at)
+    {
+        if deny_thread == eff.owner_thread {
+            let key_payload = ThreadGrantPayload::PodRaise {
+                memory_bytes: None,
+                cpu_milli: None,
+            };
+            let gid =
+                ThreadGrant::deterministic_id(&st.pods.namespace, &eff.owner_thread, &key_payload);
+            let _ = st.thread_grants.revoke(&gid).await;
+        }
+        return (id.mem_limit_bytes, id.cpu_limit_milli, false);
+    }
+
+    let apply_mem = eff
+        .memory_bytes
+        .map(|m| m.min(st.pods.max_memory_bytes))
+        .filter(|&m| m > id.mem_limit_bytes);
+    let apply_cpu = eff
+        .cpu_milli
+        .map(|c| c.min(st.pods.max_cpu_milli))
+        .filter(|&c| c > id.cpu_limit_milli);
+    if apply_mem.is_none() && apply_cpu.is_none() {
+        return (id.mem_limit_bytes, id.cpu_limit_milli, false);
+    }
+    if st
+        .pods
+        .resize_patch_with_overhead(
+            &id.caller.pod,
+            apply_mem,
+            apply_cpu,
+            id.is_guaranteed_qos(),
+            &st.soft_overhead,
+        )
+        .await
+        .is_ok()
+    {
+        (
+            apply_mem.unwrap_or(id.mem_limit_bytes),
+            apply_cpu.unwrap_or(id.cpu_limit_milli),
+            true,
+        )
+    } else {
+        (id.mem_limit_bytes, id.cpu_limit_milli, false)
+    }
+}
+
+/// Re-attaches any active, unexpired durable `Access` grants to a newly created or restarted pod
+/// with their original `expiresAt` (never extending expiry).
+async fn reattach_pod_access_grants(
+    st: &BrokerState,
+    id: &IdentifiedPod,
+    lineage: &[String],
+    now: DateTime<Utc>,
+) -> (Vec<AccessEntry>, Vec<String>) {
+    let mut entries = active_entries(&entries_of_key(&id.annotations, &st.access_annotation), now);
+    let Some(ref access) = st.access else {
+        return (entries, Vec::new());
+    };
+    let Ok(durable) =
+        active_grants_for_lineage(st.thread_grants.as_ref(), &st.pods.namespace, lineage, now)
+            .await
+    else {
+        return (entries, Vec::new());
+    };
+    let mut added = Vec::new();
+    for g in durable {
+        let ThreadGrantPayload::Access {
+            access_kind,
+            target,
+        } = g.payload
+        else {
+            continue;
+        };
+        if !access.kinds.contains_key(&access_kind) {
+            continue;
+        }
+        if entries
+            .iter()
+            .any(|e| e.kind == access_kind && e.target == target)
+        {
+            continue;
+        }
+        entries.push(AccessEntry {
+            kind: access_kind.clone(),
+            target: target.clone(),
+            granted_at: g.granted_at,
+            expires_at: g.expires_at,
+            approval: g.approval_id,
+        });
+        let label = if target.is_empty() {
+            format!("access:{access_kind}")
+        } else {
+            format!("access:{access_kind}:{target}")
+        };
+        added.push(label);
+    }
+    if !added.is_empty() {
+        let patch = access_patch_body(
+            &entries,
+            &access.kinds,
+            &st.access_label,
+            &st.access_annotation,
+            now,
+        );
+        let pod_path = format!(
+            "/api/v1/namespaces/{}/pods/{}",
+            urlencoding(&st.pods.namespace),
+            urlencoding(&id.caller.pod)
+        );
+        if st
+            .pods
+            .api
+            .do_empty(
+                reqwest::Method::PATCH,
+                &pod_path,
+                Some("application/merge-patch+json"),
+                Some(&patch),
+                Some(Duration::from_secs(10)),
+            )
+            .await
+            .is_err()
+        {
+            return (
+                active_entries(&entries_of_key(&id.annotations, &st.access_annotation), now),
+                Vec::new(),
+            );
+        }
+    }
+    (entries, added)
+}
+
+async fn handle_pod_self(State(st): State<BrokerState>, headers: HeaderMap) -> Response {
+    match identify_caller(&st, &headers).await {
+        Ok(id) => {
+            let now = Utc::now();
+            let lineage = resolve_caller_lineage(&st, &id.caller).await;
+            let mut reapplied = Vec::new();
+            let (mem_limit_bytes, cpu_limit_milli, raise_reapplied) =
+                maybe_reapply_pod_raise(&st, &id, &lineage, now).await;
+            if raise_reapplied {
+                reapplied.push("pod-raise".to_string());
+            }
+            let (_entries, access_reapplied) =
+                reattach_pod_access_grants(&st, &id, &lineage, now).await;
+            reapplied.extend(access_reapplied);
+
+            let (memory_high_bytes, soft_overhead_bytes) = if id.is_guaranteed_qos() {
+                (mem_limit_bytes, 0)
+            } else if raise_reapplied && mem_limit_bytes > id.mem_limit_bytes {
+                let soft = st.soft_overhead.for_max(mem_limit_bytes);
+                (soft.memory_high, soft.overhead_bytes)
+            } else if id.mem_request_bytes > 0 && id.mem_request_bytes < mem_limit_bytes {
+                (id.mem_request_bytes, mem_limit_bytes - id.mem_request_bytes)
+            } else {
+                let soft = st.soft_overhead.for_max(mem_limit_bytes);
+                (soft.memory_high, soft.overhead_bytes)
+            };
+
+            (
+                StatusCode::OK,
+                Json(PodSelfResponse {
+                    ok: true,
+                    pod: id.caller.pod,
+                    uid: id.caller.uid,
+                    session: id.caller.session,
+                    node: id.caller.node,
+                    thread: id.caller.thread,
+                    memory_limit_bytes: mem_limit_bytes,
+                    memory_high_bytes,
+                    soft_overhead_bytes,
+                    cpu_limit_milli,
+                    max_memory_bytes: st.pods.max_memory_bytes,
+                    max_cpu_milli: st.pods.max_cpu_milli,
+                    auto_raise_enabled: st.auto_raise.enabled,
+                    auto_raise_max_memory_bytes: st.auto_raise.max_auto_memory_bytes,
+                    reapplied_grants: reapplied,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+struct PodRaiseLog<'a> {
+    outcome: &'a str,
+    status: u16,
+    node: &'a str,
+    pod: &'a str,
+    thread: &'a str,
+    owner_thread: &'a str,
+    from_bytes: u64,
+    to_bytes: Option<u64>,
+    from_cpu_milli: u64,
+    to_cpu_milli: Option<u64>,
+    approved_by: Option<&'a str>,
+    inherited: bool,
+    deny_code: Option<&'a str>,
+    deny_reason: Option<&'a str>,
+    auto_deny_code: Option<&'a str>,
+    auto_deny_reason: Option<&'a str>,
+    host: Option<HostMemorySnapshot>,
+}
+
+fn format_pod_raise_log(entry: &PodRaiseLog<'_>) -> String {
+    let host_json = entry.host.map(|h| {
+        serde_json::json!({
+            "totalBytes": h.total_bytes,
+            "availableBytes": h.available_bytes,
+            "availablePct": (h.available_ratio() * 1000.0).round() / 10.0,
+            "swapTotalBytes": h.swap_total_bytes,
+            "swapFreeBytes": h.swap_free_bytes,
+            "swapUsedPct": (h.swap_used_ratio() * 1000.0).round() / 10.0,
+            "psiAvailable": h.psi_available,
+            "psiSomeAvg10": h.psi_some.avg10,
+            "psiSomeAvg60": h.psi_some.avg60,
+            "psiFullAvg10": h.psi_full.avg10,
+            "psiFullAvg60": h.psi_full.avg60,
+        })
+    });
+    serde_json::json!({
+        "ts": Utc::now().to_rfc3339(),
+        "event": "pod_raise",
+        "outcome": entry.outcome,
+        "status": entry.status,
+        "node": entry.node,
+        "pod": entry.pod,
+        "thread": entry.thread,
+        "ownerThread": entry.owner_thread,
+        "fromBytes": entry.from_bytes,
+        "toBytes": entry.to_bytes,
+        "fromCpuMilli": entry.from_cpu_milli,
+        "toCpuMilli": entry.to_cpu_milli,
+        "approvedBy": entry.approved_by,
+        "inherited": entry.inherited,
+        "denyCode": entry.deny_code,
+        "denyReason": entry.deny_reason,
+        "autoDenyCode": entry.auto_deny_code,
+        "autoDenyReason": entry.auto_deny_reason,
+        "host": host_json,
+    })
+    .to_string()
+}
+
+fn log_pod_raise(entry: &PodRaiseLog<'_>) {
+    eprintln!("{}", format_pod_raise_log(entry));
+}
+
+async fn handle_pod_raise(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    Json(req): Json<PodRaiseRequest>,
+) -> Response {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => {
+            log_pod_raise(&PodRaiseLog {
+                outcome: "denied",
+                status: e.status.as_u16(),
+                node: "",
+                pod: "",
+                thread: "",
+                owner_thread: "",
+                from_bytes: 0,
+                to_bytes: None,
+                from_cpu_milli: 0,
+                to_cpu_milli: None,
+                approved_by: None,
+                inherited: false,
+                deny_code: Some(&e.code),
+                deny_reason: Some(&e.message),
+                auto_deny_code: None,
+                auto_deny_reason: None,
+                host: None,
+            });
+            return e.into_response();
+        }
+    };
+    let mem_bytes = if !req.memory.trim().is_empty() {
+        let parsed = parse_size(&req.memory)
+            .ok()
+            .filter(|b| !b.inf)
+            .map(|b| b.v)
+            .ok_or_else(|| format!("invalid memory size {:?}", req.memory))
+            .or_else(|_| agent_resource_broker::podraise::parse_quantity(&req.memory));
+        match parsed {
+            Ok(b) => Some(b),
+            Err(e) => {
+                let err = ApiError::new(StatusCode::BAD_REQUEST, "bad_memory", e);
+                log_pod_raise(&PodRaiseLog {
+                    outcome: "denied",
+                    status: err.status.as_u16(),
+                    node: &id.caller.node,
+                    pod: &id.caller.pod,
+                    thread: &id.caller.thread,
+                    owner_thread: "",
+                    from_bytes: id.mem_limit_bytes,
+                    to_bytes: None,
+                    from_cpu_milli: id.cpu_limit_milli,
+                    to_cpu_milli: None,
+                    approved_by: None,
+                    inherited: false,
+                    deny_code: Some(&err.code),
+                    deny_reason: Some(&err.message),
+                    auto_deny_code: None,
+                    auto_deny_reason: None,
+                    host: None,
+                });
+                return err.into_response();
+            }
+        }
+    } else {
+        None
+    };
+    let cpu_milli = if !req.cpu.trim().is_empty() {
+        match parse_milli_cpu(&req.cpu) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                let err = ApiError::new(StatusCode::BAD_REQUEST, "bad_cpu", e);
+                log_pod_raise(&PodRaiseLog {
+                    outcome: "denied",
+                    status: err.status.as_u16(),
+                    node: &id.caller.node,
+                    pod: &id.caller.pod,
+                    thread: &id.caller.thread,
+                    owner_thread: "",
+                    from_bytes: id.mem_limit_bytes,
+                    to_bytes: mem_bytes,
+                    from_cpu_milli: id.cpu_limit_milli,
+                    to_cpu_milli: None,
+                    approved_by: None,
+                    inherited: false,
+                    deny_code: Some(&err.code),
+                    deny_reason: Some(&err.message),
+                    auto_deny_code: None,
+                    auto_deny_reason: None,
+                    host: None,
+                });
+                return err.into_response();
+            }
+        }
+    } else {
+        None
+    };
+    if mem_bytes.is_none() && cpu_milli.is_none() {
+        let err = ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_value",
+            "give --to <size>, --cpu <N> or both",
+        );
+        log_pod_raise(&PodRaiseLog {
+            outcome: "denied",
+            status: err.status.as_u16(),
+            node: &id.caller.node,
+            pod: &id.caller.pod,
+            thread: &id.caller.thread,
+            owner_thread: "",
+            from_bytes: id.mem_limit_bytes,
+            to_bytes: None,
+            from_cpu_milli: id.cpu_limit_milli,
+            to_cpu_milli: None,
+            approved_by: None,
+            inherited: false,
+            deny_code: Some(&err.code),
+            deny_reason: Some(&err.message),
+            auto_deny_code: None,
+            auto_deny_reason: None,
+            host: None,
+        });
+        return err.into_response();
+    }
+    if let Some(m) = mem_bytes
+        && m > st.pods.max_memory_bytes
+    {
+        let err = ApiError::new(
+            StatusCode::FORBIDDEN,
+            "above_ceiling",
+            format!(
+                "requested memory exceeds maximum pod ceiling ({})",
+                st.pods.max_memory_bytes
+            ),
+        );
+        log_pod_raise(&PodRaiseLog {
+            outcome: "denied",
+            status: err.status.as_u16(),
+            node: &id.caller.node,
+            pod: &id.caller.pod,
+            thread: &id.caller.thread,
+            owner_thread: "",
+            from_bytes: id.mem_limit_bytes,
+            to_bytes: mem_bytes,
+            from_cpu_milli: id.cpu_limit_milli,
+            to_cpu_milli: cpu_milli,
+            approved_by: None,
+            inherited: false,
+            deny_code: Some(&err.code),
+            deny_reason: Some(&err.message),
+            auto_deny_code: None,
+            auto_deny_reason: None,
+            host: None,
+        });
+        return err.into_response();
+    }
+    if let Some(c) = cpu_milli
+        && c > st.pods.max_cpu_milli
+    {
+        let err = ApiError::new(
+            StatusCode::FORBIDDEN,
+            "above_ceiling",
+            format!(
+                "requested CPU exceeds maximum pod ceiling ({}m)",
+                st.pods.max_cpu_milli
+            ),
+        );
+        log_pod_raise(&PodRaiseLog {
+            outcome: "denied",
+            status: err.status.as_u16(),
+            node: &id.caller.node,
+            pod: &id.caller.pod,
+            thread: &id.caller.thread,
+            owner_thread: "",
+            from_bytes: id.mem_limit_bytes,
+            to_bytes: mem_bytes,
+            from_cpu_milli: id.cpu_limit_milli,
+            to_cpu_milli: cpu_milli,
+            approved_by: None,
+            inherited: false,
+            deny_code: Some(&err.code),
+            deny_reason: Some(&err.message),
+            auto_deny_code: None,
+            auto_deny_reason: None,
+            host: None,
+        });
+        return err.into_response();
+    }
+    let now = Utc::now();
+    let mut owner_thread = id.caller.thread.trim().to_string();
+    let mut inherited_from_store = false;
+    let mut approved_by = "owner";
+    let mut auto_raise_reason: Option<String> = None;
+    let mut auto_deny_code: Option<&'static str> = None;
+    let mut auto_deny_reason: Option<String> = None;
+    let mut auto_deny_note: Option<String> = None;
+    let host_snap = (st.host_pressure)(&id.caller.node);
+
+    if let (Some(m), None) = (mem_bytes, cpu_milli) {
+        let decision = match host_snap {
+            Some(snap) => st.auto_raise.evaluate(id.mem_limit_bytes, m, &snap),
+            None => AutoRaiseDecision::Denied {
+                code: "host_telemetry_unavailable",
+                reason: format!(
+                    "host memory telemetry is unavailable for node {:?}",
+                    id.caller.node
+                ),
+            },
+        };
+        match decision {
+            AutoRaiseDecision::Granted { reason, .. } => {
+                approved_by = "auto";
+                auto_raise_reason = Some(reason);
+            }
+            AutoRaiseDecision::Denied { code, reason } => {
+                auto_deny_note = Some(format!("auto-raise denied [{code}]: {reason}"));
+                auto_deny_code = Some(code);
+                auto_deny_reason = Some(reason);
+            }
+        }
+    }
+
+    if approved_by != "auto" {
+        if let Some(ref approvals) = st.approvals {
+            match verify_pod_raise_approval_with_lineage(
+                approvals, &id.caller, mem_bytes, cpu_milli, now,
+            )
+            .await
+            {
+                Ok(verified) => {
+                    let root_thread = verified
+                        .lineage
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| verified.owner_thread.clone());
+                    owner_thread = verified.owner_thread.clone();
+                    persist_pod_raise_grant(
+                        &st,
+                        &verified.owner_thread,
+                        &root_thread,
+                        verified.approved_memory_bytes.or(mem_bytes),
+                        verified.approved_cpu_milli.or(cpu_milli),
+                        &verified.answer.id,
+                        "owner",
+                        verified.answer.at,
+                    )
+                    .await;
+                }
+                Err(mut e) => {
+                    let explicit_deny =
+                        e.code == "not_approved" && e.message.contains("the user answered");
+                    if explicit_deny {
+                        if !id.caller.thread.trim().is_empty() {
+                            let key_payload = ThreadGrantPayload::PodRaise {
+                                memory_bytes: None,
+                                cpu_milli: None,
+                            };
+                            let gid = ThreadGrant::deterministic_id(
+                                &st.pods.namespace,
+                                id.caller.thread.trim(),
+                                &key_payload,
+                            );
+                            let _ = st.thread_grants.revoke(&gid).await;
+                        }
+                        if let Some(ref note) = auto_deny_note {
+                            e.message = format!("{} ({note})", e.message);
+                        }
+                        log_pod_raise(&PodRaiseLog {
+                            outcome: "denied",
+                            status: e.status.as_u16(),
+                            node: &id.caller.node,
+                            pod: &id.caller.pod,
+                            thread: &id.caller.thread,
+                            owner_thread: &owner_thread,
+                            from_bytes: id.mem_limit_bytes,
+                            to_bytes: mem_bytes,
+                            from_cpu_milli: id.cpu_limit_milli,
+                            to_cpu_milli: cpu_milli,
+                            approved_by: None,
+                            inherited: false,
+                            deny_code: Some(&e.code),
+                            deny_reason: Some(&e.message),
+                            auto_deny_code,
+                            auto_deny_reason: auto_deny_reason.as_deref(),
+                            host: host_snap,
+                        });
+                        return e.into_response();
+                    }
+                    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+                    let durable = active_grants_for_lineage(
+                        st.thread_grants.as_ref(),
+                        &st.pods.namespace,
+                        &lineage,
+                        now,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    if let Some(eff) = grants_cover_raise(&durable, mem_bytes, cpu_milli) {
+                        owner_thread = eff.owner_thread;
+                        inherited_from_store = true;
+                        if eff.approved_by == "auto" || eff.approval_id == "auto" {
+                            approved_by = "auto";
+                        }
+                    } else {
+                        if let Some(ref note) = auto_deny_note {
+                            e.message = format!("{} ({note})", e.message);
+                        }
+                        log_pod_raise(&PodRaiseLog {
+                            outcome: "denied",
+                            status: e.status.as_u16(),
+                            node: &id.caller.node,
+                            pod: &id.caller.pod,
+                            thread: &id.caller.thread,
+                            owner_thread: &owner_thread,
+                            from_bytes: id.mem_limit_bytes,
+                            to_bytes: mem_bytes,
+                            from_cpu_milli: id.cpu_limit_milli,
+                            to_cpu_milli: cpu_milli,
+                            approved_by: None,
+                            inherited: false,
+                            deny_code: Some(&e.code),
+                            deny_reason: Some(&e.message),
+                            auto_deny_code,
+                            auto_deny_reason: auto_deny_reason.as_deref(),
+                            host: host_snap,
+                        });
+                        return e.into_response();
+                    }
+                }
+            }
+        } else {
+            let mut msg = "no approval source is configured for pods".to_string();
+            if let Some(ref note) = auto_deny_note {
+                msg = format!("{msg} ({note})");
+            }
+            let err = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "approval_unsupported", msg);
+            log_pod_raise(&PodRaiseLog {
+                outcome: "denied",
+                status: err.status.as_u16(),
+                node: &id.caller.node,
+                pod: &id.caller.pod,
+                thread: &id.caller.thread,
+                owner_thread: &owner_thread,
+                from_bytes: id.mem_limit_bytes,
+                to_bytes: mem_bytes,
+                from_cpu_milli: id.cpu_limit_milli,
+                to_cpu_milli: cpu_milli,
+                approved_by: None,
+                inherited: false,
+                deny_code: Some(&err.code),
+                deny_reason: Some(&err.message),
+                auto_deny_code,
+                auto_deny_reason: auto_deny_reason.as_deref(),
+                host: host_snap,
+            });
+            return err.into_response();
+        }
+    }
+
+    match st
+        .pods
+        .resize_patch_with_overhead(
+            &id.caller.pod,
+            mem_bytes,
+            cpu_milli,
+            id.is_guaranteed_qos(),
+            &st.soft_overhead,
+        )
+        .await
+    {
+        Ok(applied_soft) => {
+            if approved_by == "auto" && !inherited_from_store && !owner_thread.is_empty() {
+                let lineage = resolve_caller_lineage(&st, &id.caller).await;
+                let root_thread = lineage
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| owner_thread.clone());
+                persist_pod_raise_grant(
+                    &st,
+                    &owner_thread,
+                    &root_thread,
+                    mem_bytes,
+                    cpu_milli,
+                    "auto",
+                    "auto",
+                    now,
+                )
+                .await;
+            }
+            log_pod_raise(&PodRaiseLog {
+                outcome: "granted",
+                status: StatusCode::OK.as_u16(),
+                node: &id.caller.node,
+                pod: &id.caller.pod,
+                thread: &id.caller.thread,
+                owner_thread: &owner_thread,
+                from_bytes: id.mem_limit_bytes,
+                to_bytes: mem_bytes,
+                from_cpu_milli: id.cpu_limit_milli,
+                to_cpu_milli: cpu_milli,
+                approved_by: Some(approved_by),
+                inherited: inherited_from_store,
+                deny_code: None,
+                deny_reason: None,
+                auto_deny_code,
+                auto_deny_reason: auto_deny_reason.as_deref(),
+                host: host_snap,
+            });
+            let mut resp = serde_json::json!({
+                "ok": true,
+                "pod": id.caller.pod,
+                "memoryBytes": mem_bytes,
+                "cpuMilli": cpu_milli,
+                "approvedBy": approved_by,
+                "ownerThread": owner_thread,
+                "inherited": inherited_from_store,
+            });
+            if let Some(soft) = applied_soft {
+                resp["memoryHighBytes"] = serde_json::json!(soft.memory_high);
+                resp["softOverheadBytes"] = serde_json::json!(soft.overhead_bytes);
+            }
+            if let Some(reason) = auto_raise_reason {
+                resp["autoRaiseReason"] = serde_json::json!(reason);
+            }
+            (StatusCode::OK, Json(resp)).into_response()
+        }
+        Err(e) => {
+            log_pod_raise(&PodRaiseLog {
+                outcome: "error",
+                status: e.status.as_u16(),
+                node: &id.caller.node,
+                pod: &id.caller.pod,
+                thread: &id.caller.thread,
+                owner_thread: &owner_thread,
+                from_bytes: id.mem_limit_bytes,
+                to_bytes: mem_bytes,
+                from_cpu_milli: id.cpu_limit_milli,
+                to_cpu_milli: cpu_milli,
+                approved_by: Some(approved_by),
+                inherited: inherited_from_store,
+                deny_code: Some(&e.code),
+                deny_reason: Some(&e.message),
+                auto_deny_code,
+                auto_deny_reason: auto_deny_reason.as_deref(),
+                host: host_snap,
+            });
+            e.into_response()
+        }
+    }
+}
+
+async fn handle_pod_raise_revoke(State(st): State<BrokerState>, headers: HeaderMap) -> Response {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let thread = id.caller.thread.trim();
+    if thread.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "revoked": false })),
+        )
+            .into_response();
+    }
+    let key_payload = ThreadGrantPayload::PodRaise {
+        memory_bytes: None,
+        cpu_milli: None,
+    };
+    let gid = ThreadGrant::deterministic_id(&st.pods.namespace, thread, &key_payload);
+    match st.thread_grants.revoke(&gid).await {
+        Ok(revoked) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "revoked": revoked })),
+        )
+            .into_response(),
+        Err(e) => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "grant_store_error",
+            format!("cannot revoke thread raise grant: {e}"),
+        )
+        .into_response(),
+    }
+}
+
+async fn handle_thread_root(State(st): State<BrokerState>, headers: HeaderMap) -> Response {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    {
+        let mut lim = st.thread_root_limiter.lock().await;
+        if !lim.allow(&id.caller.uid, Instant::now()) {
+            return ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "thread root rate limit exceeded; retry shortly",
+            )
+            .into_response();
+        }
+    }
+    let thread = id.caller.thread.trim();
+    if thread.is_empty() {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "no_thread",
+            format!("pod has no {} set", st.pods.thread_env),
+        )
+        .into_response();
+    }
+    if let Some(ref approvals) = st.approvals
+        && let Some(reader_url) = approvals.readers.get(&id.caller.node)
+    {
+        let token = approvals.read_reader_token().await.ok().flatten();
+        if let Ok(resp) =
+            fetch_thread_root_with_token(&approvals.http, reader_url, thread, token.as_deref())
+                .await
+            && resp.found
+            && !resp.root.trim().is_empty()
+        {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "thread": thread,
+                    "root": resp.root,
+                    "rootTitle": resp.root_title,
+                })),
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "thread": thread,
+            "root": thread,
+            "rootTitle": "",
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_delegation_common(
+    st: BrokerState,
+    headers: HeaderMap,
+    req: DelegationAdmitRequest,
+    consume: bool,
+) -> Response {
+    let Some(ref delegation) = st.delegation else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "delegation_unavailable",
+            "T3 delegation admission is not configured on this broker",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if consume && !req.request_id.trim().is_empty() {
+        match delegation
+            .ledger
+            .release_owned(
+                &req.node,
+                &req.request_id,
+                &id.caller.uid,
+                &id.caller.pod,
+                Utc::now(),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(DelegationLedgerError::Forbidden { id: slot_id }) => {
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "slot_not_owned",
+                    format!("delegation slot {slot_id} is owned by another caller"),
+                )
+                .into_response();
+            }
+            Err(e) => {
+                return ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ledger_unavailable",
+                    format!("delegation ledger error: {e}"),
+                )
+                .into_response();
+            }
+        }
+    }
+    match delegation.admit(&id.caller, &req, Utc::now()).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn handle_delegation_reserve(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    Json(req): Json<DelegationAdmitRequest>,
+) -> Response {
+    handle_delegation_common(st, headers, req, false).await
+}
+
+async fn handle_delegation_consume(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    Json(req): Json<DelegationAdmitRequest>,
+) -> Response {
+    handle_delegation_common(st, headers, req, true).await
+}
+
+async fn handle_secret_request(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(ref gate) = st.secret_gate else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "secret_gate_disabled",
+            "no secret gate backend is configured on this broker",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    gate.relay(&id.caller, body).await
+}
+
+async fn handle_ssh_lease(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    Json(req): Json<SshLeaseRequest>,
+) -> Response {
+    let Some(ref ssh) = st.ssh else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ssh_unavailable",
+            "pod ssh access is not set up on this backend",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if req.public_key.trim().is_empty() {
+        ssh.inc("bad_request");
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "publicKey is required",
+        )
+        .into_response();
+    }
+    let (nodes, mins) =
+        match validate_ssh_nodes(ssh.external_nodes.as_ref(), &req.nodes, req.minutes) {
+            Ok(v) => v,
+            Err(e) => {
+                ssh.inc("bad_request");
+                return e.into_response();
+            }
+        };
+    let now = Utc::now();
+    let accepted = allow_answers(&nodes, mins);
+    let expected_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
+    let ans = match verify_owner_approval_answer(
+        &st,
+        &id.caller,
+        &accepted,
+        &format!("{:?}", accepted[0]),
+        Some("ssh:"),
+        expected_id,
+        now,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(e) => {
+            ssh.inc("not_approved");
+            return e.into_response();
+        }
+    };
+    let mut verified_req = req;
+    verified_req.approval_id = ans.id.clone();
+    match ssh.lease(&id.caller, &verified_req, now).await {
+        Ok(resp) => {
+            if !id.caller.thread.trim().is_empty() {
+                let lineage = resolve_caller_lineage(&st, &id.caller).await;
+                let root_thread = lineage
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| id.caller.thread.clone());
+                let payload = ThreadGrantPayload::Ssh {
+                    nodes: resp.grant.nodes.clone(),
+                    total_minutes: resp.grant.total_minutes,
+                };
+                let grant = ThreadGrant {
+                    id: ThreadGrant::deterministic_id(
+                        &st.pods.namespace,
+                        id.caller.thread.trim(),
+                        &payload,
+                    ),
+                    namespace: st.pods.namespace.clone(),
+                    owner_thread: id.caller.thread.trim().to_string(),
+                    root_thread,
+                    scope: GrantScope::SameThread,
+                    payload,
+                    approval_id: ans.id,
+                    approved_by: "owner".to_string(),
+                    granted_at: resp.grant.issued_at,
+                    expires_at: resp.grant.expires_at,
+                    revoked: false,
+                    revoked_at: None,
+                };
+                let _ = st.thread_grants.upsert(grant).await;
+            }
+            (StatusCode::OK, Json(resp)).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SshRenewRequest {
+    #[serde(rename = "publicKey")]
+    public_key: String,
+    #[serde(default)]
+    minutes: u64,
+    #[serde(rename = "approvalId", default)]
+    approval_id: String,
+}
+
+async fn handle_ssh_renew(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    Json(req): Json<SshRenewRequest>,
+) -> Response {
+    let Some(ref ssh) = st.ssh else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ssh_unavailable",
+            "pod ssh access is not set up on this backend",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let now = Utc::now();
+    let expected_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
+
+    if let Some(prev) = ssh.active_grant_for_pod(&id.caller.uid, now) {
+        let add_mins = if req.minutes == 0 {
+            SSH_DEFAULT_MINUTES
+        } else {
+            req.minutes.min(SSH_MAX_MINUTES)
+        };
+        let accepted = extend_answers(&prev.nodes, add_mins);
+        let ans = match verify_owner_approval_answer(
+            &st,
+            &id.caller,
+            &accepted,
+            &format!("{:?}", accepted[0]),
+            Some("ssh:"),
+            expected_id,
+            now,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                ssh.inc("not_approved");
+                return e.into_response();
+            }
+        };
+        return match ssh
+            .extend(&id.caller, &req.public_key, add_mins, &ans.id, now)
+            .await
+        {
+            Ok(resp) => {
+                if !id.caller.thread.trim().is_empty() {
+                    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+                    let root_thread = lineage
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| id.caller.thread.clone());
+                    let payload = ThreadGrantPayload::Ssh {
+                        nodes: resp.grant.nodes.clone(),
+                        total_minutes: resp.grant.total_minutes,
+                    };
+                    let grant = ThreadGrant {
+                        id: ThreadGrant::deterministic_id(
+                            &st.pods.namespace,
+                            id.caller.thread.trim(),
+                            &payload,
+                        ),
+                        namespace: st.pods.namespace.clone(),
+                        owner_thread: id.caller.thread.trim().to_string(),
+                        root_thread,
+                        scope: GrantScope::SameThread,
+                        payload,
+                        approval_id: ans.id,
+                        approved_by: "owner".to_string(),
+                        granted_at: resp.grant.issued_at,
+                        expires_at: resp.grant.expires_at,
+                        revoked: false,
+                        revoked_at: None,
+                    };
+                    let _ = st.thread_grants.upsert(grant).await;
+                }
+                (StatusCode::OK, Json(resp)).into_response()
+            }
+            Err(e) => e.into_response(),
+        };
+    }
+
+    if id.caller.thread.trim().is_empty() {
+        ssh.inc("no_grant");
+        return ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no_active_grant",
+            "no active SSH grant to renew",
+        )
+        .into_response();
+    }
+    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+    let durable =
+        active_grants_for_lineage(st.thread_grants.as_ref(), &st.pods.namespace, &lineage, now)
+            .await
+            .unwrap_or_default();
+    let Some(prev) = durable
+        .into_iter()
+        .find(|g| matches!(g.payload, ThreadGrantPayload::Ssh { .. }))
+    else {
+        ssh.inc("no_grant");
+        return ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no_active_grant",
+            "no active SSH grant to renew",
+        )
+        .into_response();
+    };
+    let ThreadGrantPayload::Ssh {
+        nodes,
+        total_minutes,
+    } = prev.payload.clone()
+    else {
+        ssh.inc("no_grant");
+        return ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no_active_grant",
+            "no active SSH grant to renew",
+        )
+        .into_response();
+    };
+    let (target_expires, new_total, claimed_id) = if req.minutes == 0 {
+        (prev.expires_at, total_minutes, None)
+    } else {
+        let add = req
+            .minutes
+            .min(SSH_MAX_MINUTES)
+            .max(SSH_DEFAULT_MINUTES.min(req.minutes));
+        if total_minutes + add > SSH_EXTEND_CAP_MINUTES as u64 {
+            ssh.inc("cap_exceeded");
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "extend_cap",
+                format!("total SSH duration exceeds {SSH_EXTEND_CAP_MINUTES}m cap"),
+            )
+            .into_response();
+        }
+        let accepted = extend_answers(&nodes, add);
+        let ans = match verify_owner_approval_answer(
+            &st,
+            &id.caller,
+            &accepted,
+            &format!("{:?}", accepted[0]),
+            Some("ssh:"),
+            expected_id,
+            now,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                ssh.inc("not_approved");
+                return e.into_response();
+            }
+        };
+        let ext = (now + TimeDelta::minutes(add as i64)).max(prev.expires_at);
+        let claim_id = format!("ssh:{}", ans.id);
+        let rec = SpentApproval {
+            id: claim_id.clone(),
+            use_kind: "ssh".to_string(),
+            pod_uid: id.caller.uid.clone(),
+            pod: id.caller.pod.clone(),
+            session: id.caller.session.clone(),
+            thread: id.caller.thread.clone(),
+            request_id: String::new(),
+            at: now,
+            keep_until: Some(ext),
+            review_node: nodes.first().cloned().unwrap_or_default(),
+            result: None,
+        };
+        if let Err(e) = st.ledger.claim(rec).await {
+            if matches!(e, LedgerError::ApprovalSpent) {
+                ssh.inc("spent");
+                return ApiError::new(
+                    StatusCode::CONFLICT,
+                    "approval_spent",
+                    "approval already spent",
+                )
+                .into_response();
+            }
+            ssh.inc("error");
+            return ApiError::new(StatusCode::BAD_GATEWAY, "ledger_error", e.to_string())
+                .into_response();
+        }
+        (ext, total_minutes + add, Some((claim_id, ans.id)))
+    };
+    let approval_ref = claimed_id
+        .as_ref()
+        .map(|(_, id)| id.as_str())
+        .unwrap_or(prev.approval_id.as_str());
+    match ssh
+        .reattach(
+            &id.caller,
+            &req.public_key,
+            &nodes,
+            target_expires,
+            new_total,
+            approval_ref,
+            now,
+        )
+        .await
+    {
+        Ok(resp) => {
+            if req.minutes > 0 {
+                let mut updated = prev;
+                updated.expires_at = resp.grant.expires_at;
+                if let Some((_, aid)) = claimed_id {
+                    updated.approval_id = aid;
+                }
+                updated.payload = ThreadGrantPayload::Ssh {
+                    nodes: resp.grant.nodes.clone(),
+                    total_minutes: resp.grant.total_minutes,
+                };
+                let _ = st.thread_grants.upsert(updated).await;
+            }
+            (StatusCode::OK, Json(resp)).into_response()
+        }
+        Err(re) => {
+            if let Some((claim_id, _)) = claimed_id {
+                let _ = st.ledger.release(&claim_id).await;
+            }
+            re.into_response()
+        }
+    }
+}
+
+async fn handle_ssh_cancel(State(st): State<BrokerState>, headers: HeaderMap) -> Response {
+    let Some(ref ssh) = st.ssh else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ssh_unavailable",
+            "pod ssh access is not set up on this backend",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let cancelled_pod = ssh.cancel(&id.caller.uid);
+    let cancelled_thread = ssh.cancel_for_thread(&id.caller.thread);
+    let mut cancelled_durable = false;
+    if !id.caller.thread.trim().is_empty() {
+        let key_payload = ThreadGrantPayload::Ssh {
+            nodes: Vec::new(),
+            total_minutes: 0,
+        };
+        let gid = ThreadGrant::deterministic_id(
+            &st.pods.namespace,
+            id.caller.thread.trim(),
+            &key_payload,
+        );
+        if let Ok(true) = st.thread_grants.revoke(&gid).await {
+            cancelled_durable = true;
+        }
+    }
+    let cancelled = cancelled_pod || cancelled_thread || cancelled_durable;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "cancelled": cancelled })),
+    )
+        .into_response()
+}
+
+async fn handle_ssh_status(State(st): State<BrokerState>, headers: HeaderMap) -> Response {
+    let Some(ref ssh) = st.ssh else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ssh_unavailable",
+            "pod ssh access is not set up on this backend",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let now = Utc::now();
+    let mut grants: Vec<SshGrant> = ssh
+        .active_grants(now)
+        .into_iter()
+        .filter(|g| g.pod_uid == id.caller.uid)
+        .collect();
+    if grants.is_empty() && !id.caller.thread.trim().is_empty() {
+        let lineage = resolve_caller_lineage(&st, &id.caller).await;
+        if let Ok(durable) =
+            active_grants_for_lineage(st.thread_grants.as_ref(), &st.pods.namespace, &lineage, now)
+                .await
+        {
+            for g in durable {
+                if let ThreadGrantPayload::Ssh {
+                    nodes,
+                    total_minutes,
+                } = g.payload
+                {
+                    grants.push(SshGrant {
+                        id: g.id,
+                        pod_uid: id.caller.uid.clone(),
+                        pod: id.caller.pod.clone(),
+                        thread: id.caller.thread.clone(),
+                        session: id.caller.session.clone(),
+                        user: ssh_user_for(&id.caller.uid),
+                        uid: ssh_uid_for(&id.caller.uid),
+                        nodes,
+                        key_id: String::new(),
+                        serial: 0,
+                        issued_at: g.granted_at,
+                        expires_at: g.expires_at,
+                        total_minutes,
+                        cancelled: false,
+                    });
+                }
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "grants": grants })),
+    )
+        .into_response()
+}
+
+fn access_patch_body(
+    entries: &[AccessEntry],
+    kinds: &HashMap<String, AccessKind>,
+    umbrella_label: &str,
+    annotation_key: &str,
+    now: DateTime<Utc>,
+) -> serde_json::Value {
+    let active = active_entries(entries, now);
+    let mut labels = serde_json::Map::new();
+    if active.is_empty() {
+        labels.insert(umbrella_label.to_string(), serde_json::Value::Null);
+    } else {
+        labels.insert(
+            umbrella_label.to_string(),
+            serde_json::Value::String("granted".to_string()),
+        );
+    }
+    for kind in kinds.values() {
+        let has_active = active.iter().any(|e| e.kind == kind.name);
+        if has_active {
+            labels.insert(
+                kind.label_key.clone(),
+                serde_json::Value::String(kind.label_value.clone()),
+            );
+        } else {
+            labels.insert(kind.label_key.clone(), serde_json::Value::Null);
+        }
+    }
+    let mut annotations = serde_json::Map::new();
+    if active.is_empty() {
+        annotations.insert(annotation_key.to_string(), serde_json::Value::Null);
+        if annotation_key != ACCESS_GRANTS_ANNOTATION {
+            annotations.insert(
+                ACCESS_GRANTS_ANNOTATION.to_string(),
+                serde_json::Value::Null,
+            );
+        }
+    } else {
+        let encoded = serde_json::to_string(&active).unwrap_or_else(|_| "[]".to_string());
+        annotations.insert(
+            annotation_key.to_string(),
+            serde_json::Value::String(encoded),
+        );
+    }
+    serde_json::json!({
+        "metadata": {
+            "labels": labels,
+            "annotations": annotations,
+        }
+    })
+}
+
+async fn handle_access_grant(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    Json(req): Json<AccessRequest>,
+) -> Response {
+    let Some(ref access) = st.access else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "access_unavailable",
+            "access grants are not set up on this backend",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let kind = match req.validate(&access.kinds) {
+        Ok(k) => k.clone(),
+        Err(e) => {
+            access.record_request(&req.kind, "rejected").await;
+            return e.into_response();
+        }
+    };
+    if !kind.targets.is_empty() && !kind.targets.iter().any(|t| t == &req.target) {
+        access.record_request(&req.kind, "not_allowed").await;
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "target_not_allowed",
+            format!(
+                "target {:?} is not allowed for access kind {:?}",
+                req.target, req.kind
+            ),
+        )
+        .into_response();
+    }
+    let now = Utc::now();
+    let mins = req.effective_minutes(&kind);
+    let (approval_value, approved_by, claimed_approval_id) = if kind.require_owner_approval {
+        let accepted = access_allow_answers(&kind.name, &req.target, mins);
+        let ans = match verify_owner_approval_answer(
+            &st,
+            &id.caller,
+            &accepted,
+            &format!("{:?}", accepted[0]),
+            None,
+            None,
+            now,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                let metric = if e.status == StatusCode::FORBIDDEN {
+                    "denied"
+                } else {
+                    "error"
+                };
+                access.record_request(&req.kind, metric).await;
+                return e.into_response();
+            }
+        };
+        let expires_at = now + TimeDelta::minutes(mins);
+        let spent = SpentApproval {
+            id: ans.id.clone(),
+            use_kind: format!("access:{}", kind.name),
+            pod_uid: id.caller.uid.clone(),
+            pod: id.caller.pod.clone(),
+            session: id.caller.session.clone(),
+            thread: id.caller.thread.clone(),
+            request_id: req.request_id.clone(),
+            at: now,
+            keep_until: Some(expires_at),
+            review_node: id.caller.node.clone(),
+            result: None,
+        };
+        if let Err(e) = st.ledger.claim(spent).await {
+            if matches!(e, LedgerError::ApprovalSpent) {
+                access.record_request(&req.kind, "denied").await;
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "not_approved",
+                    format!(
+                        "that approval was already used; ask again with AskUserQuestion (options {:?} and \"Deny\")",
+                        accepted[0]
+                    ),
+                )
+                .into_response();
+            }
+            access.record_request(&req.kind, "error").await;
+            return ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "ledger_unavailable",
+                format!("cannot record the spent approval: {e}"),
+            )
+            .into_response();
+        }
+        (approval_digest(&ans.id), "owner", Some(ans.id))
+    } else {
+        ("auto".to_string(), "auto", None)
+    };
+    let entry = match access.build_entry(&req, &approval_value, now) {
+        Ok(e) => e,
+        Err(e) => {
+            if let Some(ref aid) = claimed_approval_id {
+                let _ = st.ledger.release(aid).await;
+            }
+            access.record_request(&req.kind, "rejected").await;
+            return e.into_response();
+        }
+    };
+    let mut entries = active_entries(&entries_of_key(&id.annotations, &st.access_annotation), now);
+    entries.retain(|e| !(e.kind == entry.kind && e.target == entry.target));
+    entries.push(entry.clone());
+
+    let patch = access_patch_body(
+        &entries,
+        &access.kinds,
+        &st.access_label,
+        &st.access_annotation,
+        now,
+    );
+    let pod_path = format!(
+        "/api/v1/namespaces/{}/pods/{}",
+        urlencoding(&st.pods.namespace),
+        urlencoding(&id.caller.pod)
+    );
+    if let Err(e) = st
+        .pods
+        .api
+        .do_empty(
+            reqwest::Method::PATCH,
+            &pod_path,
+            Some("application/merge-patch+json"),
+            Some(&patch),
+            Some(Duration::from_secs(10)),
+        )
+        .await
+    {
+        if let Some(ref aid) = claimed_approval_id {
+            let _ = st.ledger.release(aid).await;
+        }
+        access.record_request(&req.kind, "error").await;
+        return ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "patch_failed",
+            format!("cannot update pod access labels: {e}"),
+        )
+        .into_response();
+    }
+    access.record_request(&req.kind, "issued").await;
+    if !id.caller.thread.trim().is_empty() {
+        let lineage = resolve_caller_lineage(&st, &id.caller).await;
+        let root_thread = lineage
+            .last()
+            .cloned()
+            .unwrap_or_else(|| id.caller.thread.clone());
+        let scope = if entry.kind == "metrics-scrape" {
+            GrantScope::ThreadTree
+        } else {
+            GrantScope::SameThread
+        };
+        let payload = ThreadGrantPayload::Access {
+            access_kind: entry.kind.clone(),
+            target: entry.target.clone(),
+        };
+        let grant = ThreadGrant {
+            id: ThreadGrant::deterministic_id(
+                &st.pods.namespace,
+                id.caller.thread.trim(),
+                &payload,
+            ),
+            namespace: st.pods.namespace.clone(),
+            owner_thread: id.caller.thread.trim().to_string(),
+            root_thread,
+            scope,
+            payload,
+            approval_id: entry.approval.clone(),
+            approved_by: approved_by.to_string(),
+            granted_at: entry.granted_at,
+            expires_at: entry.expires_at,
+            revoked: false,
+            revoked_at: None,
+        };
+        let _ = st.thread_grants.upsert(grant).await;
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "kind": entry.kind,
+            "target": entry.target,
+            "approvedBy": approved_by,
+            "grantedAt": entry.granted_at,
+            "expiresAt": entry.expires_at,
+            "grant": entry,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AccessRevokeRequest {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    target: String,
+}
+
+async fn handle_access_revoke(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(ref access) = st.access else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "access_unavailable",
+            "access grants are not set up on this backend",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let req: AccessRevokeRequest = if body.is_empty() {
+        AccessRevokeRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("invalid JSON: {e}"),
+                )
+                .into_response();
+            }
+        }
+    };
+    let now = Utc::now();
+    let active = active_entries(&entries_of_key(&id.annotations, &st.access_annotation), now);
+    let mut kept = Vec::new();
+    let mut revoked = Vec::new();
+    for entry in active {
+        let kind_matches = req.kind.is_empty() || entry.kind == req.kind;
+        let target_matches = req.target.is_empty() || entry.target == req.target;
+        if kind_matches && target_matches {
+            revoked.push(entry);
+        } else {
+            kept.push(entry);
+        }
+    }
+    let patch = access_patch_body(
+        &kept,
+        &access.kinds,
+        &st.access_label,
+        &st.access_annotation,
+        now,
+    );
+    let pod_path = format!(
+        "/api/v1/namespaces/{}/pods/{}",
+        urlencoding(&st.pods.namespace),
+        urlencoding(&id.caller.pod)
+    );
+    if let Err(e) = st
+        .pods
+        .api
+        .do_empty(
+            reqwest::Method::PATCH,
+            &pod_path,
+            Some("application/merge-patch+json"),
+            Some(&patch),
+            Some(Duration::from_secs(10)),
+        )
+        .await
+    {
+        return ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "patch_failed",
+            format!("cannot revoke pod access labels: {e}"),
+        )
+        .into_response();
+    }
+    for e in &revoked {
+        access.record_request(&e.kind, "revoked").await;
+    }
+    if !id.caller.thread.trim().is_empty()
+        && let Ok(durable) = st
+            .thread_grants
+            .list_for_thread(&st.pods.namespace, id.caller.thread.trim())
+            .await
+    {
+        for g in durable {
+            if let ThreadGrantPayload::Access {
+                ref access_kind,
+                ref target,
+            } = g.payload
+            {
+                let kind_matches = req.kind.is_empty() || access_kind == &req.kind;
+                let target_matches = req.target.is_empty() || target == &req.target;
+                if kind_matches && target_matches {
+                    let _ = st.thread_grants.revoke(&g.id).await;
+                    if !revoked
+                        .iter()
+                        .any(|r| r.kind == *access_kind && r.target == *target)
+                    {
+                        revoked.push(AccessEntry {
+                            kind: access_kind.clone(),
+                            target: target.clone(),
+                            granted_at: g.granted_at,
+                            expires_at: g.expires_at,
+                            approval: g.approval_id,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "revoked": revoked,
+            "grants": kept,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_access_status(State(st): State<BrokerState>, headers: HeaderMap) -> Response {
+    let Some(ref access) = st.access else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "access_unavailable",
+            "access grants are not set up on this backend",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let now = Utc::now();
+    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+    let (grants, _reapplied) = reattach_pod_access_grants(&st, &id, &lineage, now).await;
+    let mut kinds = serde_json::Map::new();
+    for name in access.kind_names() {
+        if let Some(k) = access.kinds.get(&name) {
+            kinds.insert(
+                name,
+                serde_json::json!({
+                    "defaultMinutes": k.default_minutes,
+                    "maxMinutes": k.max_minutes,
+                    "targets": k.targets,
+                }),
+            );
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "grants": grants,
+            "kinds": kinds,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_lan_egress_grant(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    Json(req): Json<LanEgressGrantRequest>,
+) -> Response {
+    let Some(ref lan_egress) = st.lan_egress else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lan_egress_disabled",
+            "dynamic LAN egress grants are not enabled on this broker",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let session_label = id
+        .labels
+        .get(SESSION_LABEL)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let Some(session_label) = session_label else {
+        lan_egress.record_request("rejected").await;
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "missing_session_label",
+            format!("calling pod lacks required unique {SESSION_LABEL} label"),
+        )
+        .into_response();
+    };
+    let validated = match req.validate(&lan_egress.config) {
+        Ok(v) => v,
+        Err(e) => {
+            let metric = if matches!(e.code.as_str(), "ip_denied" | "ip_not_allowed") {
+                "ip_denied"
+            } else {
+                "rejected"
+            };
+            lan_egress.record_request(metric).await;
+            return e.into_response();
+        }
+    };
+
+    if !validated.request_id.is_empty()
+        && let Ok(prior) = st.ledger.for_pod(&id.caller.uid).await
+        && let Some(prev) = prior
+            .into_iter()
+            .find(|r| r.use_kind == "lan-egress" && r.request_id == validated.request_id)
+        && let Some(saved) = prev.result
+    {
+        lan_egress.record_request("replayed").await;
+        return (StatusCode::OK, Json(saved)).into_response();
+    }
+
+    let now = Utc::now();
+    let since = now - TimeDelta::seconds(st.approval_window.as_secs() as i64);
+    let own_answers =
+        match read_thread_answers(&st, &id.caller.node, &id.caller.thread, since, now).await {
+            Ok(a) => a,
+            Err(e) => {
+                lan_egress.record_request("error").await;
+                return e.into_response();
+            }
+        };
+    let own_used = match spent_answer_ids(st.ledger.as_ref(), &own_answers).await {
+        Ok(u) => u,
+        Err(e) => {
+            lan_egress.record_request("error").await;
+            return e.into_response();
+        }
+    };
+    let approved = match lan_egress_approved(
+        &own_answers,
+        validated.ip,
+        &validated.ports,
+        validated.minutes,
+        &id.caller.session,
+        &own_used,
+        now,
+        st.approval_window,
+    ) {
+        Ok(a) => Ok(a.clone()),
+        Err(own_err) => {
+            if let Some(ref approvals) = st.approvals
+                && let Ok((Some(_), parent_ans)) = read_parent_approvals(
+                    approvals,
+                    &id.caller.node,
+                    &id.caller.thread,
+                    st.approval_window,
+                    now,
+                    |a| !a.is_empty(),
+                )
+                .await
+            {
+                let parent_used = spent_answer_ids(st.ledger.as_ref(), &parent_ans)
+                    .await
+                    .unwrap_or_default();
+                lan_egress_approved(
+                    &parent_ans,
+                    validated.ip,
+                    &validated.ports,
+                    validated.minutes,
+                    &id.caller.thread,
+                    &parent_used,
+                    now,
+                    st.approval_window,
+                )
+                .cloned()
+                .map_err(|_| own_err)
+            } else {
+                Err(own_err)
+            }
+        }
+    };
+    let ans = match approved {
+        Ok(a) => a,
+        Err(reason) => {
+            let metric = if reason.starts_with("the user answered") {
+                "denied"
+            } else {
+                "not_approved"
+            };
+            lan_egress.record_request(metric).await;
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "not_approved",
+                format!(
+                    "{reason}. Ask the user with AskUserQuestion (options {:?} and \"Deny\") first, and name this session ({}) in the question",
+                    lan_egress_option(validated.ip, &validated.ports, validated.minutes),
+                    id.caller.session
+                ),
+            )
+            .into_response();
+        }
+    };
+
+    let expires_at = now + TimeDelta::minutes(validated.minutes);
+    let approval_id = approval_digest(&ans.id);
+    let mut spent = SpentApproval {
+        id: ans.id.clone(),
+        use_kind: "lan-egress".to_string(),
+        pod_uid: id.caller.uid.clone(),
+        pod: id.caller.pod.clone(),
+        session: id.caller.session.clone(),
+        thread: id.caller.thread.clone(),
+        request_id: validated.request_id.clone(),
+        at: now,
+        keep_until: Some(expires_at),
+        review_node: id.caller.node.clone(),
+        result: None,
+    };
+    if let Err(e) = st.ledger.claim(spent.clone()).await {
+        if matches!(e, LedgerError::ApprovalSpent) {
+            lan_egress.record_request("not_approved").await;
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "not_approved",
+                format!(
+                    "that approval was already used; ask again with AskUserQuestion (options {:?} and \"Deny\")",
+                    lan_egress_option(validated.ip, &validated.ports, validated.minutes)
+                ),
+            )
+            .into_response();
+        }
+        lan_egress.record_request("error").await;
+        return ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "ledger_unavailable",
+            format!("cannot record the spent approval: {e}"),
+        )
+        .into_response();
+    }
+
+    let grant = match lan_egress
+        .upsert_grant(
+            &id.caller.pod,
+            &id.caller.uid,
+            session_label,
+            validated.ip,
+            &validated.ports,
+            &validated.reason,
+            &approval_id,
+            now,
+            expires_at,
+        )
+        .await
+    {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = st.ledger.release(&ans.id).await;
+            lan_egress.record_request("error").await;
+            return e.into_response();
+        }
+    };
+
+    let response_body = serde_json::json!({
+        "ok": true,
+        "name": grant.name,
+        "ip": grant.ip,
+        "ports": grant.ports,
+        "minutes": validated.minutes,
+        "grantedAt": grant.granted_at,
+        "expiresAt": grant.expires_at,
+        "reason": grant.reason,
+        "pod": id.caller.pod,
+        "grant": grant,
+    });
+    if !validated.request_id.is_empty() {
+        spent.result = Some(response_body.clone());
+        let _ = st.ledger.update(spent).await;
+    }
+
+    lan_egress.record_request("granted").await;
+    (StatusCode::OK, Json(response_body)).into_response()
+}
+
+async fn handle_lan_egress_status(State(st): State<BrokerState>, headers: HeaderMap) -> Response {
+    let Some(ref lan_egress) = st.lan_egress else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lan_egress_disabled",
+            "dynamic LAN egress grants are not enabled on this broker",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let now = Utc::now();
+    let grants = match lan_egress
+        .list_for_pod(&id.caller.pod, &id.caller.uid, now)
+        .await
+    {
+        Ok(g) => g,
+        Err(e) => {
+            lan_egress.record_request("error").await;
+            return e.into_response();
+        }
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "pod": id.caller.pod,
+            "grants": grants,
+            "allowedCidrs": lan_egress.config.allowed_cidr_strings(),
+            "deniedCidrs": lan_egress.config.denied_cidr_strings(),
+            "defaultMinutes": LAN_EGRESS_DEFAULT_MINUTES,
+            "maxMinutes": LAN_EGRESS_MAX_MINUTES,
+            "maxPorts": LAN_EGRESS_MAX_PORTS,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_lan_egress_revoke(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(ref lan_egress) = st.lan_egress else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lan_egress_disabled",
+            "dynamic LAN egress grants are not enabled on this broker",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let req: LanEgressRevokeRequest = if body.is_empty() {
+        LanEgressRevokeRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                lan_egress.record_request("rejected").await;
+                return ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("invalid JSON: {e}"),
+                )
+                .into_response();
+            }
+        }
+    };
+    let ip_filter = if req.ip.trim().is_empty() {
+        None
+    } else {
+        match req.ip.trim().parse::<std::net::Ipv4Addr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                lan_egress.record_request("rejected").await;
+                return ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_ip",
+                    format!("ip must be a valid IPv4 address, got {:?}", req.ip.trim()),
+                )
+                .into_response();
+            }
+        }
+    };
+    let now = Utc::now();
+    let (revoked, remaining) = match lan_egress
+        .revoke_for_pod(&id.caller.pod, &id.caller.uid, ip_filter, now)
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            lan_egress.record_request("error").await;
+            return e.into_response();
+        }
+    };
+    if !revoked.is_empty() {
+        lan_egress.record_request("revoked").await;
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "revoked": revoked,
+            "grants": remaining,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_exec_t3_owner(State(st): State<BrokerState>, headers: HeaderMap) -> Response {
+    let Some(ref exec) = st.exec else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "exec_unavailable",
+            "exec broker disabled",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    (StatusCode::OK, Json(exec.owner_for(&id.caller))).into_response()
+}
+
+async fn handle_exec_run(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    Json(req): Json<ExecRunRequest>,
+) -> Response {
+    let Some(ref exec) = st.exec else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "exec_unavailable",
+            "exec broker disabled",
+        )
+        .into_response();
+    };
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    match exec.run(&id.caller, &req, "", Utc::now()).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn handle_telemetry_choice(State(st): State<BrokerState>, body: Bytes) -> Response {
+    st.telemetry.record_choice_hook(&body)
+}
+
+async fn handle_telemetry_compaction(State(st): State<BrokerState>, body: Bytes) -> Response {
+    st.telemetry.record_compaction(&body)
+}
+
+fn urlencoding(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn parse_go_duration(raw: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if let Some(m) = s.strip_suffix('m') {
+        let v: u64 = m.parse().map_err(|_| format!("invalid duration {raw:?}"))?;
+        return Ok(Duration::from_secs(v * 60));
+    }
+    if let Some(sec) = s.strip_suffix('s') {
+        let v: u64 = sec
+            .parse()
+            .map_err(|_| format!("invalid duration {raw:?}"))?;
+        return Ok(Duration::from_secs(v));
+    }
+    if let Some(h) = s.strip_suffix('h') {
+        let v: u64 = h.parse().map_err(|_| format!("invalid duration {raw:?}"))?;
+        return Ok(Duration::from_secs(v * 3600));
+    }
+    Err(format!("invalid duration {raw:?}"))
+}
+
+fn parse_opt_uid(raw: Option<String>, var_name: &str) -> Result<Option<u32>, String> {
+    match raw {
+        Some(v) if !v.trim().is_empty() => Ok(Some(
+            v.trim()
+                .parse::<u32>()
+                .map_err(|e| format!("invalid {var_name} {v:?}: {e}"))?,
+        )),
+        _ => Ok(None),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrokerConfig {
+    pub listen_addr: SocketAddr,
+    pub pod_raise_listen_addr: Option<SocketAddr>,
+    pub approval_window: Duration,
+    pub ledger_namespace: String,
+    pub pod_raise_namespace: String,
+    pub pod_raise_audience: String,
+    pub pod_raise_container: String,
+    pub pod_raise_thread_env: String,
+    pub pod_raise_max_memory: Option<u64>,
+    pub pod_raise_max_cpu_milli: Option<u64>,
+    pub local_node: String,
+    pub auto_raise: AutoRaisePolicy,
+    pub soft_overhead: SoftOverheadPolicy,
+    pub access_enabled: bool,
+    pub access_label: String,
+    pub access_annotation: String,
+    pub access_metrics_raw: Option<String>,
+    pub delegation_nodes: Vec<String>,
+    pub ssh_signer_socket: Option<String>,
+    pub ssh_signer_uid: Option<u32>,
+    pub ssh_signer_url: Option<String>,
+    pub ssh_external_nodes_json: Option<String>,
+    pub exec_enabled: bool,
+    pub exec_allowed_namespaces: Vec<String>,
+    pub lan_egress_enabled: bool,
+    pub lan_egress_config: LanEgressConfig,
+    pub fallback_readers_raw: Option<String>,
+    pub fallback_token_file: Option<PathBuf>,
+}
+
+impl BrokerConfig {
+    pub fn from_env<F>(get: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let listen_raw = get("LISTEN")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| ":8080".to_string());
+        let listen_addr =
+            parse_listen_addr(&listen_raw).map_err(|e| format!("invalid LISTEN: {e}"))?;
+
+        let pod_raise_listen_addr = match get("POD_RAISE_LISTEN") {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                parse_listen_addr(&raw).map_err(|e| format!("invalid POD_RAISE_LISTEN: {e}"))?,
+            ),
+            _ => None,
+        };
+
+        let approval_window = match get("APPROVAL_WINDOW") {
+            Some(raw) if !raw.trim().is_empty() => {
+                parse_go_duration(&raw).map_err(|e| format!("invalid APPROVAL_WINDOW: {e}"))?
+            }
+            _ => DEFAULT_APPROVAL_WINDOW,
+        };
+
+        let ledger_namespace = get("POD_NAMESPACE")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "agent-resource".to_string());
+        let pod_raise_namespace = get("POD_RAISE_NAMESPACE")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "agents".to_string());
+        let pod_raise_audience = get("POD_RAISE_AUDIENCE")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "agent-resource".to_string());
+        let pod_raise_container = get("POD_RAISE_CONTAINER")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "agent".to_string());
+        let pod_raise_thread_env = get("POD_RAISE_THREAD_ENV")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "T3CODE_THREAD_ID".to_string());
+
+        let pod_raise_max_memory = match get("POD_RAISE_MAX_MEMORY") {
+            Some(raw) if !raw.trim().is_empty() => {
+                let parsed = parse_size(&raw)
+                    .ok()
+                    .filter(|b| !b.inf)
+                    .map(|b| b.v)
+                    .or_else(|| agent_resource_broker::podraise::parse_quantity(&raw).ok())
+                    .ok_or_else(|| format!("invalid POD_RAISE_MAX_MEMORY {raw:?}"))?;
+                Some(parsed)
+            }
+            _ => None,
+        };
+        let pod_raise_max_cpu_milli = match get("POD_RAISE_MAX_CPU") {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(parse_milli_cpu(&raw).map_err(|e| format!("invalid POD_RAISE_MAX_CPU: {e}"))?)
+            }
+            _ => None,
+        };
+        let local_node = get("NODE_NAME")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let auto_raise = AutoRaisePolicy::from_env(&get)?;
+        let soft_overhead = SoftOverheadPolicy::from_env(&get)?;
+
+        let access_metrics_raw = get("POD_ACCESS_METRICS")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| get("ACCESS_METRICS_TARGETS").filter(|s| !s.trim().is_empty()));
+        let access_enabled = get("POD_ACCESS_ENABLED")
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "" | "false" | "0" | "no"
+                )
+            })
+            .unwrap_or(false)
+            || access_metrics_raw.is_some();
+        let access_label = get("POD_ACCESS_LABEL")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ACCESS_LABEL.to_string());
+        let access_annotation = get("POD_ACCESS_ANNOTATION")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ACCESS_ANNOTATION.to_string());
+
+        let delegation_nodes = get("T3_DELEGATION_NODES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let ssh_signer_socket = get("POD_SSH_SIGNER_SOCKET").filter(|s| !s.trim().is_empty());
+        let ssh_signer_uid = parse_opt_uid(get("POD_SSH_SIGNER_UID"), "POD_SSH_SIGNER_UID")?;
+        let ssh_signer_url = get("SSH_SIGNER_URL").filter(|s| !s.trim().is_empty());
+        let ssh_external_nodes_json =
+            get("SSH_EXTERNAL_NODES_JSON").filter(|s| !s.trim().is_empty());
+
+        let exec_enabled = get("POD_EXEC_ENABLED")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+            .unwrap_or(true);
+        let exec_ns_raw = get("POD_EXEC_ALLOWED_NAMESPACES")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| get("EXEC_ALLOWED_NAMESPACES"))
+            .unwrap_or_default();
+        let exec_allowed_namespaces = exec_ns_raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let lan_egress_allowed_raw = get("POD_LAN_EGRESS_ALLOWED_CIDRS")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_default();
+        let lan_egress_denied_raw = get("POD_LAN_EGRESS_DENIED_IPS")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_default();
+        let lan_egress_enabled = match get("POD_LAN_EGRESS_ENABLED") {
+            Some(v) if !v.trim().is_empty() => {
+                !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no")
+            }
+            _ => !lan_egress_allowed_raw.is_empty(),
+        };
+        let lan_egress_config = LanEgressConfig {
+            allowed_cidrs: parse_cidr_list(&lan_egress_allowed_raw)
+                .map_err(|e| format!("invalid POD_LAN_EGRESS_ALLOWED_CIDRS: {e}"))?,
+            denied_cidrs: parse_cidr_list(&lan_egress_denied_raw)
+                .map_err(|e| format!("invalid POD_LAN_EGRESS_DENIED_IPS: {e}"))?,
+        };
+
+        let fallback_readers_raw =
+            get("T3_APPROVAL_FALLBACK_READERS").filter(|s| !s.trim().is_empty());
+        if let Some(ref raw) = fallback_readers_raw {
+            parse_approval_readers(raw)
+                .map_err(|e| format!("invalid T3_APPROVAL_FALLBACK_READERS: {e}"))?;
+        }
+        let fallback_token_file = get("T3_APPROVAL_FALLBACK_TOKEN_FILE")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        Ok(Self {
+            listen_addr,
+            pod_raise_listen_addr,
+            approval_window,
+            ledger_namespace,
+            pod_raise_namespace,
+            pod_raise_audience,
+            pod_raise_container,
+            pod_raise_thread_env,
+            pod_raise_max_memory,
+            pod_raise_max_cpu_milli,
+            local_node,
+            auto_raise,
+            soft_overhead,
+            access_enabled,
+            access_label,
+            access_annotation,
+            access_metrics_raw,
+            delegation_nodes,
+            ssh_signer_socket,
+            ssh_signer_uid,
+            ssh_signer_url,
+            ssh_external_nodes_json,
+            exec_enabled,
+            exec_allowed_namespaces,
+            lan_egress_enabled,
+            lan_egress_config,
+            fallback_readers_raw,
+            fallback_token_file,
+        })
+    }
+}
+
+/// Entrypoint for `AGENT_TIER=broker` with default pluggable trait implementations.
+pub async fn run_broker() -> Result<(), String> {
+    run_broker_with_extensions(BrokerExtensions::default()).await
+}
+
+/// Extensible entrypoint for `AGENT_TIER=broker` allowing downstream deployments to inject
+/// custom `ApprovalMirror`, `ExternalNodePolicy`, `SecretGateClient`, `TelemetrySink`,
+/// `AccessKind`s, Axum routes, and Prometheus metrics.
+pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), String> {
+    let cfg = BrokerConfig::from_env(|k| std::env::var(k).ok())?;
+    let api = Arc::new(KubeApi::in_cluster().map_err(|e| format!("in-cluster kube api: {e}"))?);
+    let mut pod_raiser = PodRaiser::new(api.clone(), &cfg.pod_raise_namespace);
+    pod_raiser.audience = cfg.pod_raise_audience;
+    pod_raiser.container = cfg.pod_raise_container;
+    pod_raiser.thread_env = cfg.pod_raise_thread_env;
+    if let Some(m) = cfg.pod_raise_max_memory {
+        pod_raiser.max_memory_bytes = m;
+    }
+    if let Some(c) = cfg.pod_raise_max_cpu_milli {
+        pod_raiser.max_cpu_milli = c;
+    }
+    let pods = Arc::new(pod_raiser);
+    let ledger: Arc<dyn Ledger> = Arc::new(KubeLedger::new((*api).clone(), &cfg.ledger_namespace));
+    let thread_grants: Arc<dyn ThreadGrantStore> = Arc::new(KubeThreadGrantStore::new(
+        (*api).clone(),
+        &cfg.ledger_namespace,
+    ));
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+
+    let access = if cfg.access_enabled || !ext.extra_access_kinds.is_empty() {
+        let mut kinds = Vec::new();
+        if let Some(ref raw) = cfg.access_metrics_raw {
+            kinds.push(AccessKind::metrics_scrape(parse_access_metrics(raw)));
+        }
+        kinds.extend(ext.extra_access_kinds);
+        Some(Arc::new(AccessBroker::new(kinds)))
+    } else {
+        None
+    };
+
+    let external_nodes: Arc<dyn ExternalNodePolicy> = match ext.external_nodes {
+        Some(policy) => policy,
+        None => match cfg.ssh_external_nodes_json.as_deref() {
+            Some(raw) => Arc::new(StaticExternalNodePolicy::from_json(raw)?),
+            None => Arc::new(StaticExternalNodePolicy::empty()),
+        },
+    };
+
+    let ssh = if let Some(sock) = cfg.ssh_signer_socket {
+        let shadow = ShadowTee::from_env(http.clone());
+        let unix_signer = SocketSigner::new(&sock, cfg.ssh_signer_uid, false);
+        Some(Arc::new(
+            SshBroker::new(
+                sock,
+                http.clone(),
+                ledger.clone(),
+                Some(api.clone()),
+                shadow,
+            )
+            .with_unix_signer(unix_signer)
+            .with_external_nodes(external_nodes.clone()),
+        ))
+    } else {
+        cfg.ssh_signer_url.map(|url| {
+            let shadow = ShadowTee::from_env(http.clone());
+            Arc::new(
+                SshBroker::new(url, http.clone(), ledger.clone(), Some(api.clone()), shadow)
+                    .with_external_nodes(external_nodes.clone()),
+            )
+        })
+    };
+
+    let exec = if cfg.exec_enabled {
+        Some(Arc::new(ExecBroker::new(
+            api.clone(),
+            pods.clone(),
+            ledger.clone(),
+            cfg.exec_allowed_namespaces,
+        )))
+    } else {
+        None
+    };
+
+    let lan_egress = if cfg.lan_egress_enabled {
+        Some(Arc::new(LanEgressBroker::new(
+            api.clone(),
+            &pods.namespace,
+            cfg.lan_egress_config,
+        )))
+    } else {
+        None
+    };
+
+    let readers_map = match cfg.fallback_readers_raw.as_deref() {
+        Some(raw) => parse_approval_readers(raw)
+            .map_err(|e| format!("invalid T3_APPROVAL_FALLBACK_READERS: {e}"))?,
+        None => HashMap::new(),
+    };
+
+    let approvals = if ext.approval_mirror.is_none() && readers_map.is_empty() {
+        None
+    } else {
+        let mirror: Arc<dyn ApprovalMirror> = ext
+            .approval_mirror
+            .unwrap_or_else(|| Arc::new(NoopApprovalMirror));
+        Some(Arc::new(
+            ApprovalFailover::new(Some(mirror), readers_map.clone(), http.clone())
+                .with_reader_token_file(cfg.fallback_token_file.clone()),
+        ))
+    };
+
+    let delegation = if !cfg.delegation_nodes.is_empty() {
+        let dl = Arc::new(KubeDelegationLedger::new(
+            (*api).clone(),
+            &cfg.ledger_namespace,
+        ));
+        Some(Arc::new(DelegationBroker::new(
+            dl,
+            readers_map,
+            http.clone(),
+        )))
+    } else {
+        None
+    };
+
+    let telemetry: Arc<dyn TelemetrySink> = ext
+        .telemetry
+        .unwrap_or_else(|| Arc::new(PodTelemetry::new()));
+
+    let draining = Arc::new(AtomicBool::new(false));
+    let state = BrokerState {
+        pods,
+        ledger: ledger.clone(),
+        thread_grants: thread_grants.clone(),
+        approval_window: cfg.approval_window,
+        approvals,
+        secret_gate: ext.secret_gate,
+        access,
+        access_label: cfg.access_label,
+        access_annotation: cfg.access_annotation,
+        lan_egress: lan_egress.clone(),
+        delegation,
+        ssh: ssh.clone(),
+        exec,
+        telemetry,
+        thread_root_limiter: Arc::new(Mutex::new(ThreadRootRateLimiter::default())),
+        draining: draining.clone(),
+        auto_raise: cfg.auto_raise,
+        soft_overhead: cfg.soft_overhead,
+        host_pressure: default_host_pressure_provider(cfg.local_node.clone()),
+        extra_metrics: ext.extra_metrics,
+    };
+
+    let sweep_ledger = ledger.clone();
+    let sweep_thread_grants = thread_grants.clone();
+    let sweep_ssh = ssh.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(LEDGER_SWEEP_PERIOD);
+        loop {
+            tick.tick().await;
+            let now = Utc::now();
+            let _ = sweep_ledger.sweep(sweep_cutoff(now)).await;
+            let _ = sweep_thread_grants.sweep(now).await;
+            if let Some(ref s) = sweep_ssh {
+                s.sweep_expired(now);
+            }
+        }
+    });
+
+    if let Some(sweep_egress) = lan_egress {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(LAN_EGRESS_SWEEP_PERIOD);
+            loop {
+                tick.tick().await;
+                let _ = sweep_egress.sweep(Utc::now()).await;
+            }
+        });
+    }
+
+    let listener = TcpListener::bind(cfg.listen_addr)
+        .await
+        .map_err(|e| format!("bind {}: {e}", cfg.listen_addr))?;
+    let pod_listener = match cfg.pod_raise_listen_addr {
+        Some(addr) if addr != cfg.listen_addr => Some(
+            TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("bind {addr}: {e}"))?,
+        ),
+        _ => None,
+    };
+
+    let app = broker_router_with_extensions(state, ext.extra_routes);
+    let (tx, rx1) = tokio::sync::watch::channel(false);
+
+    let drain_flag = draining.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        drain_flag.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = tx.send(true);
+    });
+
+    if let Some(pod_ln) = pod_listener {
+        let mut rx2 = rx1.clone();
+        let pod_app = app.clone();
+        let pod_srv = axum::serve(pod_ln, pod_app).with_graceful_shutdown(async move {
+            let _ = rx2.wait_for(|v| *v).await;
+        });
+        let mut rx_main = rx1;
+        let main_srv = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = rx_main.wait_for(|v| *v).await;
+        });
+        let (r1, r2) = tokio::join!(main_srv, pod_srv);
+        r1.map_err(|e| format!("serve broker: {e}"))?;
+        r2.map_err(|e| format!("serve broker pod-raise: {e}"))
+    } else {
+        let mut rx_main = rx1;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx_main.wait_for(|v| *v).await;
+            })
+            .await
+            .map_err(|e| format!("serve broker: {e}"))
+    }
+}
+
+#[cfg(test)]
+#[path = "broker_routes_tests.rs"]
+mod broker_routes_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_map<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn broker_config_parses_fallback_token_file() {
+        let cfg = BrokerConfig::from_env(env_map(&[(
+            "T3_APPROVAL_FALLBACK_TOKEN_FILE",
+            " /var/run/approval-reader/token \n",
+        )]))
+        .expect("broker config");
+        assert_eq!(
+            cfg.fallback_token_file,
+            Some(PathBuf::from("/var/run/approval-reader/token"))
+        );
+
+        let blank = BrokerConfig::from_env(env_map(&[("T3_APPROVAL_FALLBACK_TOKEN_FILE", "   ")]))
+            .expect("blank fallback token");
+        assert_eq!(blank.fallback_token_file, None);
+
+        let unset = BrokerConfig::from_env(env_map(&[])).expect("unset fallback token");
+        assert_eq!(unset.fallback_token_file, None);
+    }
+
+    #[test]
+    fn broker_config_parses_access_and_delegation_env() {
+        let cfg = BrokerConfig::from_env(env_map(&[
+            ("APPROVAL_WINDOW", "10m"),
+            ("POD_ACCESS_ENABLED", "1"),
+            ("POD_ACCESS_LABEL", "agents.ergon.dev/access"),
+            ("POD_ACCESS_ANNOTATION", "agents.ergon.dev/access-grants"),
+            (
+                "POD_ACCESS_METRICS",
+                r#"{"metrics-target":[9090],"storage-target":[8081]}"#,
+            ),
+            ("T3_DELEGATION_NODES", "node-a,node-b"),
+        ]))
+        .expect("broker config");
+
+        assert_eq!(cfg.approval_window, Duration::from_secs(600));
+        assert!(cfg.access_enabled);
+        assert_eq!(cfg.access_label, "agents.ergon.dev/access");
+        assert_eq!(cfg.access_annotation, "agents.ergon.dev/access-grants");
+        assert_eq!(cfg.delegation_nodes, vec!["node-a", "node-b"]);
+    }
+
+    #[test]
+    fn broker_config_parses_lan_egress_env() {
+        let unset = BrokerConfig::from_env(env_map(&[])).expect("unset lan egress");
+        assert!(!unset.lan_egress_enabled);
+        assert!(unset.lan_egress_config.allowed_cidrs.is_empty());
+
+        let cfg = BrokerConfig::from_env(env_map(&[
+            ("POD_LAN_EGRESS_ENABLED", "1"),
+            ("POD_LAN_EGRESS_ALLOWED_CIDRS", "192.168.1.0/24"),
+            ("POD_LAN_EGRESS_DENIED_IPS", "192.168.1.1,192.168.1.5"),
+        ]))
+        .expect("lan egress config");
+        assert!(cfg.lan_egress_enabled);
+        assert_eq!(
+            cfg.lan_egress_config.allowed_cidr_strings(),
+            vec!["192.168.1.0/24"]
+        );
+        assert_eq!(
+            cfg.lan_egress_config.denied_cidr_strings(),
+            vec!["192.168.1.1/32", "192.168.1.5/32"]
+        );
+    }
+}

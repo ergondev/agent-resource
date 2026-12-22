@@ -29,6 +29,7 @@ pub struct AccessKind {
     pub max_minutes: i64,
     pub description: String,
     pub targets: Vec<String>,
+    pub require_owner_approval: bool,
 }
 
 impl AccessKind {
@@ -48,6 +49,7 @@ impl AccessKind {
             max_minutes: 60,
             description: "Read-only Prometheus-compatible metrics scrape access".to_string(),
             targets,
+            require_owner_approval: true,
         }
     }
 
@@ -67,7 +69,34 @@ impl AccessKind {
             max_minutes: 60,
             description: "Owner-approved read-only Postgres tenant/scope query access".to_string(),
             targets,
+            require_owner_approval: true,
         }
+    }
+
+    /// Controls whether grants of this kind require server-side owner approval.
+    pub fn with_require_owner_approval(mut self, require: bool) -> Self {
+        self.require_owner_approval = require;
+        self
+    }
+}
+
+/// Exact owner approval answers accepted for an access grant request.
+pub fn access_allow_answers(kind: &str, target: &str, minutes: i64) -> Vec<String> {
+    let target = target.trim();
+    if target.is_empty() {
+        vec![
+            format!("Allow {kind} ({minutes}m)"),
+            format!("Allow {kind}"),
+        ]
+    } else {
+        vec![
+            format!("Allow {kind} on {target} ({minutes}m)"),
+            format!("Allow {kind} on {target}"),
+            format!("Allow {kind} {target} ({minutes}m)"),
+            format!("Allow {kind} {target}"),
+            format!("Allow {kind} ({minutes}m)"),
+            format!("Allow {kind}"),
+        ]
     }
 }
 
