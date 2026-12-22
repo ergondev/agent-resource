@@ -243,7 +243,7 @@ mod tests {
             ("POD_EXEC_ALLOWED_NAMESPACES", "agent-workloads,default"),
             (
                 "T3_APPROVAL_FALLBACK_READERS",
-                "node-a=http://approval-reader-node-a.agent-resource.svc:8082",
+                r#"{"node-a":"http://approval-reader-node-a.agent-resource.svc:8082/approvals"}"#,
             ),
             (
                 "T3_APPROVAL_FALLBACK_TOKEN_FILE",
@@ -274,6 +274,25 @@ mod tests {
             cfg.fallback_token_file,
             Some(PathBuf::from("/var/run/approval-reader/token"))
         );
+    }
+
+    #[test]
+    fn broker_config_rejects_malformed_approval_readers() {
+        let bad = BrokerConfig::from_env(env_map(&[(
+            "T3_APPROVAL_FALLBACK_READERS",
+            "not-valid-json",
+        )]));
+        let err = bad.expect_err("malformed approval readers must fail closed");
+        assert!(
+            err.contains("T3_APPROVAL_FALLBACK_READERS"),
+            "unexpected error: {err}"
+        );
+
+        let bad_path = BrokerConfig::from_env(env_map(&[(
+            "T3_APPROVAL_FALLBACK_READERS",
+            r#"{"node-a":"http://reader:8082/wrong-path"}"#,
+        )]));
+        assert!(bad_path.is_err());
     }
 
     #[test]

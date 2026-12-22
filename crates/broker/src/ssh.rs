@@ -271,6 +271,13 @@ impl SshBroker {
             .collect()
     }
 
+    pub fn active_grant_for_pod(&self, pod_uid: &str, now: DateTime<Utc>) -> Option<SshGrant> {
+        let map = self.grants.lock().ok()?;
+        map.get(pod_uid)
+            .filter(|g| !g.cancelled && g.expires_at > now)
+            .cloned()
+    }
+
     pub fn sweep_expired(&self, now: DateTime<Utc>) -> usize {
         let Ok(mut map) = self.grants.lock() else {
             return 0;
@@ -479,14 +486,25 @@ impl SshBroker {
         })
     }
 
-    /// Renews an active SSH lease up to `SSH_EXTEND_CAP_MINUTES` (240m).
-    pub async fn renew(
+    /// Extends an active SSH lease up to `SSH_EXTEND_CAP_MINUTES` (240m) using a verified owner
+    /// `approval_id`.
+    pub async fn extend(
         &self,
         caller: &PodCaller,
         public_key: &str,
         add_minutes: u64,
+        approval_id: &str,
         now: DateTime<Utc>,
     ) -> Result<SshLeaseResponse, ApiError> {
+        let approval_id = approval_id.trim();
+        if approval_id.is_empty() {
+            self.inc("bad_request");
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "approvalId is required",
+            ));
+        }
         let existing = {
             let map = self.grants.lock().map_err(|_| {
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "lock", "lock poisoned")
@@ -518,9 +536,9 @@ impl SshBroker {
             public_key: public_key.to_string(),
             nodes: prev.nodes.clone(),
             minutes: mins,
-            reason: "renew".into(),
+            reason: "extend".into(),
             request_id: String::new(),
-            approval_id: prev.id.clone(),
+            approval_id: approval_id.to_string(),
         };
         let mut resp = self.lease(caller, &req, now).await?;
         resp.grant.total_minutes = prev.total_minutes + mins;
@@ -529,6 +547,19 @@ impl SshBroker {
             map.insert(caller.uid.clone(), resp.grant.clone());
         }
         Ok(resp)
+    }
+
+    /// Alias for [`Self::extend`].
+    pub async fn renew(
+        &self,
+        caller: &PodCaller,
+        public_key: &str,
+        add_minutes: u64,
+        approval_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<SshLeaseResponse, ApiError> {
+        self.extend(caller, public_key, add_minutes, approval_id, now)
+            .await
     }
 
     /// Re-attaches an active unexpired thread SSH authorization to a restarted pod (new UID,

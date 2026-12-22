@@ -12,7 +12,7 @@ Standalone, pluggable Rust workspace for agent cgroup management, memory and CPU
 | --- | --- | --- |
 | `agent-resource-core` | `crates/core` | Linux cgroup v2 readers, systemd limit validation, host memory/CPU headroom policies, `/proc` telemetry, Kubernetes API helpers, and optional SQLite state readers. |
 | `agent-resource-broker` | `crates/broker` | Generic broker subsystems: pod resize ledger, thread-scoped grants, SSH certificate leases and local signer, delegation admissions, network access grants, LAN egress grants, exec brokerage, approval failover, and pluggable trait boundaries. |
-| `agent-resource` | `crates/agent-resource` | Reusable library (`agent_resource`) and CLI/server binary (`agent-resource`) exposing host-agent, collector, broker, approval-reader, and SSH signer tiers with Axum router extension hooks. |
+| `agent-resource` | `crates/agent-resource` | Reusable library (`agent_resource`) and CLI/server binary (`agent-resource`) exposing `agent`, `collector`, `host-field-reader`, `approval-reader`, `approval-reader-db`, `ssh-signer`, and `broker` tiers with Axum router extension hooks. |
 
 ## Pluggable Traits
 
@@ -28,15 +28,15 @@ Standalone, pluggable Rust workspace for agent cgroup management, memory and CPU
 `agent_resource` exports builder and runner functions that let downstream binaries mount custom HTTP routes, custom `/secrets/request` handlers, extra Prometheus metrics, and custom approval-reader endpoints on top of the generic servers:
 
 - `broker_server::broker_router_with_extensions(state, extra_routes)` and `broker_server::run_broker_with_extensions(BrokerExtensions { ... })`: Merge custom Axum routes onto the broker router, inject pluggable trait implementations, and append custom metrics via `BrokerState::extra_metrics`. When `BrokerState::secret_gate` is `None`, `/secrets/request` is left unmounted so downstream callers can supply their own route.
-- `approval_reader::approval_db_router_with_extensions(state, extra_routes)` and `approval_reader::run_approval_reader_with_extensions(...)`: Mount custom read-only approval endpoints on the `approval-db-reader` tier and register additional proxy paths on the `approval-reader` tier.
-- `run_ssh_signer_with_policy(cfg, policy)`: Start the SSH certificate signer with a custom `ExternalNodePolicy`.
+- `approval_reader::approval_db_router_with_extensions(state, extra_routes)` and `approval_reader::run_approval_reader_with_extensions(...)`: Mount custom read-only approval endpoints on the `approval-reader-db` tier and register additional proxy paths on the `approval-reader` tier.
+- `run_ssh_signer_with_policy(policy)`: Start the SSH certificate signer with a custom `ExternalNodePolicy`.
 
 ## CLI and Server Tiers
 
 The `agent-resource` binary dispatches by CLI subcommand or `AGENT_TIER`:
 
-- Subcommands: `raise` (request pod or systemd limit raise), `self` (inspect local cgroup limits), `version`.
-- Server tiers (`AGENT_TIER`): `host-agent`, `collector`, `broker`, `approval-reader`, `approval-db-reader`, `ssh-signer`.
+- Subcommands: `approval-reader-probe` (`approval-reader-probe (live|ready) <service>`), `ssh-signer-health`.
+- Server tiers (`AGENT_TIER`): `agent` (default when unset), `collector`, `host-field-reader`, `approval-reader`, `approval-reader-db`, `ssh-signer`, `broker`.
 
 ## Core Feature Flags
 

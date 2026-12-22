@@ -14,20 +14,27 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use agent_resource_broker::access::{AccessBroker, AccessKind};
-use agent_resource_broker::approval_failover::ApprovalFailover;
+use agent_resource_broker::approval_failover::{ApprovalFailover, InMemoryApprovalMirror};
 use agent_resource_broker::common::PodCaller;
 use agent_resource_broker::delegation::DelegationBroker;
-use agent_resource_broker::delegation_ledger::MemDelegationLedger;
+use agent_resource_broker::delegation_evidence::{
+    DELEGATION_EVIDENCE_PATH, DelegationEvidenceRequest, DelegationEvidenceResponse,
+};
+use agent_resource_broker::delegation_ledger::{DelegationLedger, MemDelegationLedger};
 use agent_resource_broker::lan_egress::{LanEgressBroker, LanEgressConfig, parse_cidr_list};
 use agent_resource_broker::ledger::MemLedger;
 use agent_resource_broker::podraise::PodRaiser;
 use agent_resource_broker::secret_gate::{DisabledSecretGate, SecretGateClient};
+use agent_resource_broker::signer::SignResponse;
+use agent_resource_broker::ssh::SshBroker;
 use agent_resource_broker::telemetry::PodTelemetry;
-use agent_resource_broker::thread_grants::MemThreadGrantStore;
+use agent_resource_broker::thread_grants::{MemThreadGrantStore, ThreadGrantStore};
 use agent_resource_broker::thread_root::ThreadRootRateLimiter;
+use agent_resource_core::approval::Answer;
 use agent_resource_core::cgroup::Pressure;
 use agent_resource_core::kube::KubeApi;
 use agent_resource_core::memory_policy::{AutoRaisePolicy, HostMemorySnapshot, SoftOverheadPolicy};
+use chrono::Utc;
 
 use super::{
     BrokerState, DEFAULT_ACCESS_ANNOTATION, DEFAULT_ACCESS_LABEL, DEFAULT_APPROVAL_WINDOW,
@@ -88,6 +95,20 @@ async fn start_mock_kube(pod_annotations: Arc<Mutex<HashMap<String, String>>>) -
                             }
                         }
                     }))
+                } else if tok == "pod-token-2" {
+                    Json(json!({
+                        "status": {
+                            "authenticated": true,
+                            "audiences": auds,
+                            "user": {
+                                "username": "system:serviceaccount:agents:agent-pod",
+                                "extra": {
+                                    "authentication.kubernetes.io/pod-name": ["agent-2"],
+                                    "authentication.kubernetes.io/pod-uid": ["uid-agent-2"]
+                                }
+                            }
+                        }
+                    }))
                 } else {
                     Json(json!({ "status": { "authenticated": false, "error": "invalid" } }))
                 }
@@ -144,6 +165,36 @@ async fn start_mock_kube(pod_annotations: Arc<Mutex<HashMap<String, String>>>) -
             }),
         )
         .route(
+            "/api/v1/namespaces/agents/pods/agent-2",
+            get(|| async {
+                Json(json!({
+                    "metadata": {
+                        "name": "agent-2",
+                        "uid": "uid-agent-2",
+                        "resourceVersion": "43",
+                        "labels": {
+                            "agents.ergon.dev/session": "sess-2",
+                            "agents.ergon.dev/machine": "node-a"
+                        },
+                        "annotations": {}
+                    },
+                    "spec": {
+                        "nodeName": "node-a",
+                        "containers": [{
+                            "name": "agent",
+                            "resources": {
+                                "limits": {"memory": "8Gi", "cpu": "4"},
+                                "requests": {"memory": "4Gi", "cpu": "2"}
+                            },
+                            "env": [
+                                {"name": "T3CODE_THREAD_ID", "value": "thread-2"}
+                            ]
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
             "/api/v1/namespaces/agents/pods/agent-1/resize",
             patch(|| async { StatusCode::OK }),
         )
@@ -163,8 +214,10 @@ async fn start_mock_kube(pod_annotations: Arc<Mutex<HashMap<String, String>>>) -
 fn minimal_broker_state(kube_base: &str, kube_tok: &std::path::Path) -> BrokerState {
     let http = reqwest::Client::new();
     let api = Arc::new(KubeApi::new(kube_base, kube_tok, http));
+    let mut pods = PodRaiser::new(api, "agents");
+    pods.thread_env = "T3CODE_THREAD_ID".to_string();
     BrokerState {
-        pods: Arc::new(PodRaiser::new(api, "agents")),
+        pods: Arc::new(pods),
         ledger: Arc::new(MemLedger::default()),
         thread_grants: Arc::new(MemThreadGrantStore::default()),
         approval_window: DEFAULT_APPROVAL_WINDOW,
@@ -510,9 +563,11 @@ async fn pod_raise_auto_grants_under_low_pressure_and_falls_back_to_manual_under
         },
         psi_available: true,
     };
+    let mirror = Arc::new(InMemoryApprovalMirror::new());
+    mirror.register_node("node-a").await;
     let mut pressured_state = minimal_broker_state(&kube_base, &kube_tok);
     pressured_state.approvals = Some(Arc::new(ApprovalFailover::new(
-        None,
+        Some(mirror),
         HashMap::new(),
         http.clone(),
     )));
@@ -655,4 +710,414 @@ fn format_pod_raise_log_emits_structured_fields_for_grant_and_deny() {
     assert_eq!(granted["status"], 200);
     assert_eq!(granted["approvedBy"], "auto");
     assert!(granted["denyCode"].is_null());
+}
+
+#[tokio::test]
+async fn ssh_lease_and_extend_require_verified_owner_approval_and_block_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+
+    // Mock SSH signer.
+    let signer_app = Router::new().route(
+        "/sign",
+        post(|| async {
+            Json(SignResponse {
+                ok: true,
+                certificate: "ssh-ed25519-cert-v01@openssh.com AAAATEST".into(),
+                error: String::new(),
+            })
+        }),
+    );
+    let signer_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let signer_addr = signer_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(signer_ln, signer_app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let ledger = Arc::new(MemLedger::default());
+    let ssh = Arc::new(SshBroker::new(
+        format!("http://{signer_addr}"),
+        http.clone(),
+        ledger.clone(),
+        None,
+        None,
+    ));
+
+    // 1. No approval source configured -> fail closed with 503 even with a made-up approvalId.
+    let mut no_approval_state = minimal_broker_state(&kube_base, &kube_tok);
+    no_approval_state.ledger = ledger.clone();
+    no_approval_state.ssh = Some(ssh.clone());
+    let ln_no = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_no = ln_no.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln_no, broker_router(no_approval_state)).await;
+    });
+    let r = http
+        .post(format!("http://{addr_no}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 15,
+            "approvalId": "forged-approval-id"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 2. Approval source configured, but no owner approval -> made-up approvalId rejected with 403.
+    let mirror = Arc::new(InMemoryApprovalMirror::new());
+    mirror.register_node("node-a").await;
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.ledger = ledger.clone();
+    state.ssh = Some(ssh.clone());
+    state.approvals = Some(Arc::new(ApprovalFailover::new(
+        Some(mirror.clone()),
+        HashMap::new(),
+        http.clone(),
+    )));
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    let r_forged = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 15,
+            "approvalId": "forged-approval-id"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_forged.status(), StatusCode::FORBIDDEN);
+
+    // 3. Verified owner approval succeeds.
+    mirror
+        .insert_answers(
+            "node-a",
+            "thread-1",
+            vec![Answer {
+                id: "owner-ssh-allow-1".into(),
+                question: "Allow SSH on node-a for sess-1?".into(),
+                label: "Allow SSH on node-a (15m)".into(),
+                at: Utc::now(),
+                by_agent: false,
+            }],
+        )
+        .await;
+
+    let r_ok = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 15,
+            "approvalId": "owner-ssh-allow-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+
+    // 4. Replaying the same owner approval is rejected.
+    let r_replay = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 15,
+            "approvalId": "owner-ssh-allow-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_replay.status(), StatusCode::FORBIDDEN);
+
+    // 5. Extending the lease without an owner extend approval fails closed with 403.
+    let r_ext_denied = http
+        .post(format!("{base}/ssh/extend"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "minutes": 15
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ext_denied.status(), StatusCode::FORBIDDEN);
+
+    // 6. Extending with a verified owner extend approval succeeds.
+    mirror
+        .insert_answers(
+            "node-a",
+            "thread-1",
+            vec![Answer {
+                id: "owner-ssh-ext-1".into(),
+                question: "Extend SSH on node-a for sess-1?".into(),
+                label: "Extend SSH on node-a (+15m)".into(),
+                at: Utc::now(),
+                by_agent: false,
+            }],
+        )
+        .await;
+    let r_ext_ok = http
+        .post(format!("{base}/ssh/extend"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "minutes": 15
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ext_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn access_grant_requires_server_side_owner_approval_or_records_auto() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+    let http = reqwest::Client::new();
+
+    // 1. Owner-approved AccessKind fails closed without an approval source (503).
+    let mut no_app_state = minimal_broker_state(&kube_base, &kube_tok);
+    no_app_state.access = Some(Arc::new(AccessBroker::new(vec![
+        AccessKind::db_read(vec!["analytics".into()]),
+        AccessKind::metrics_scrape(vec!["prom".into()]).with_require_owner_approval(false),
+    ])));
+    let ln_no = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_no = ln_no.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln_no, broker_router(no_app_state)).await;
+    });
+
+    let r_unavail = http
+        .post(format!("http://{addr_no}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"kind": "db-read", "target": "analytics", "minutes": 15}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unavail.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Auto-granted kind succeeds and records approvedBy == "auto", never "owner".
+    let r_auto = http
+        .post(format!("http://{addr_no}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"kind": "metrics-scrape", "target": "prom", "minutes": 15}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_auto.status(), StatusCode::OK);
+    let auto_body: Value = r_auto.json().await.unwrap();
+    assert_eq!(auto_body["approvedBy"], "auto");
+
+    // 2. With approval mirror configured, owner-approved kind fails without owner answer (403)
+    // and succeeds once owner approves, recording approvedBy == "owner".
+    let mirror = Arc::new(InMemoryApprovalMirror::new());
+    mirror.register_node("node-a").await;
+    let thread_grants = Arc::new(MemThreadGrantStore::default());
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.thread_grants = thread_grants.clone();
+    state.access = Some(Arc::new(AccessBroker::new(vec![AccessKind::db_read(
+        vec!["analytics".into()],
+    )])));
+    state.approvals = Some(Arc::new(ApprovalFailover::new(
+        Some(mirror.clone()),
+        HashMap::new(),
+        http.clone(),
+    )));
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    let r_denied = http
+        .post(format!("{base}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"kind": "db-read", "target": "analytics", "minutes": 15}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_denied.status(), StatusCode::FORBIDDEN);
+
+    mirror
+        .insert_answers(
+            "node-a",
+            "thread-1",
+            vec![Answer {
+                id: "owner-db-allow-1".into(),
+                question: "Allow db-read on analytics for sess-1?".into(),
+                label: "Allow db-read on analytics (15m)".into(),
+                at: Utc::now(),
+                by_agent: false,
+            }],
+        )
+        .await;
+
+    let r_ok = http
+        .post(format!("{base}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"kind": "db-read", "target": "analytics", "minutes": 15}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    let ok_body: Value = r_ok.json().await.unwrap();
+    assert_eq!(ok_body["approvedBy"], "owner");
+    let grants = thread_grants
+        .list_for_thread("agents", "thread-1")
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].approved_by, "owner");
+}
+
+#[tokio::test]
+async fn pod_raise_fails_closed_when_no_approval_source_is_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    // approvals is None and host_pressure returns None -> auto-raise denied, must fail closed.
+    state.approvals = None;
+    state.host_pressure = Arc::new(|_| None);
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let http = reqwest::Client::new();
+
+    // CPU raise (never auto-granted) must fail closed with 503.
+    let r = http
+        .post(format!("http://{addr}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"cpu": "6"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn delegation_consume_rejects_releasing_another_pods_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+
+    // Mock approval reader serving delegation evidence for both threads.
+    let reader_app = Router::new().route(
+        DELEGATION_EVIDENCE_PATH,
+        post(|Json(req): Json<DelegationEvidenceRequest>| async move {
+            Json(DelegationEvidenceResponse {
+                ok: true,
+                environment: "node-a-env".into(),
+                found: true,
+                thread: req.thread.clone(),
+                parent: req.parent.clone(),
+                root: req.parent,
+                answers: vec![],
+                error: String::new(),
+            })
+        }),
+    );
+    let reader_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reader_addr = reader_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(reader_ln, reader_app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let ledger = Arc::new(MemDelegationLedger::default());
+    let mut reader_urls = HashMap::new();
+    reader_urls.insert("node-a".to_string(), format!("http://{reader_addr}"));
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.delegation = Some(Arc::new(DelegationBroker::new(
+        ledger.clone(),
+        reader_urls,
+        http.clone(),
+    )));
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // agent-1 reserves slot req-12345678.
+    let r1 = http
+        .post(format!("{base}/v1/delegate-admissions/reserve"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "node": "node-a",
+            "thread": "child-1",
+            "parentThread": "thread-1",
+            "requestId": "req-12345678"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(ledger.active_count("node-a", Utc::now()).await.unwrap(), 1);
+
+    // agent-2 attempts to consume/release agent-1's slot -> rejected with 403 and slot remains active.
+    let r2 = http
+        .post(format!("{base}/v1/delegate-admissions/consume"))
+        .bearer_auth("pod-token-2")
+        .json(&json!({
+            "node": "node-a",
+            "thread": "child-2",
+            "parentThread": "thread-2",
+            "requestId": "req-12345678"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+    assert_eq!(ledger.active_count("node-a", Utc::now()).await.unwrap(), 1);
+
+    // agent-1 can consume its own slot.
+    let r3 = http
+        .post(format!("{base}/v1/delegate-admissions/consume"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "node": "node-a",
+            "thread": "child-1",
+            "parentThread": "thread-1",
+            "requestId": "req-12345678"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
 }

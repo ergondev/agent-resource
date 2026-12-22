@@ -21,8 +21,25 @@ pub struct DelegationSlot {
     pub parent_session: String,
     pub child_session: String,
     pub thread: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner_uid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner_pod: String,
     pub acquired_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+}
+
+impl DelegationSlot {
+    /// Returns true if this slot is owned by the given caller identity.
+    pub fn is_owned_by(&self, owner_uid: &str, owner_pod: &str) -> bool {
+        if !self.owner_uid.is_empty() {
+            !owner_uid.is_empty() && self.owner_uid == owner_uid
+        } else if !self.owner_pod.is_empty() {
+            !owner_pod.is_empty() && self.owner_pod == owner_pod
+        } else {
+            false
+        }
+    }
 }
 
 /// Persisted state stored in the Lease annotation for one node.
@@ -37,6 +54,8 @@ pub enum DelegationLedgerError {
     LimitReached { node: String, limit: usize },
     #[error("delegation slot {id} already exists")]
     AlreadyExists { id: String },
+    #[error("delegation slot {id} is owned by another caller")]
+    Forbidden { id: String },
     #[error("delegation ledger conflict after retries")]
     Conflict,
     #[error("kubernetes error: {0}")]
@@ -60,6 +79,15 @@ pub trait DelegationLedger: Send + Sync {
         &self,
         node: &str,
         slot_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<usize, DelegationLedgerError>;
+
+    async fn release_owned(
+        &self,
+        node: &str,
+        slot_id: &str,
+        owner_uid: &str,
+        owner_pod: &str,
         now: DateTime<Utc>,
     ) -> Result<usize, DelegationLedgerError>;
 
@@ -305,6 +333,39 @@ impl DelegationLedger for KubeDelegationLedger {
         Err(DelegationLedgerError::Conflict)
     }
 
+    async fn release_owned(
+        &self,
+        node: &str,
+        slot_id: &str,
+        owner_uid: &str,
+        owner_pod: &str,
+        now: DateTime<Utc>,
+    ) -> Result<usize, DelegationLedgerError> {
+        let name = delegation_lease_name(node);
+        for _ in 0..DELEGATION_CAS_RETRIES {
+            let (existing, mut state) = self.read_or_empty(&name).await?;
+            let Some(lease) = existing else {
+                return Ok(0);
+            };
+            state.slots.retain(|s| s.expires_at > now);
+            if let Some(slot) = state.slots.iter().find(|s| s.id == slot_id)
+                && !slot.is_owned_by(owner_uid, owner_pod)
+            {
+                return Err(DelegationLedgerError::Forbidden {
+                    id: slot_id.to_string(),
+                });
+            }
+            state.slots.retain(|s| s.id != slot_id);
+            let active = state.slots.len();
+            match self.write_lease(&name, Some(lease), &state).await {
+                Ok(()) => return Ok(active),
+                Err(DelegationLedgerError::Kube(e)) if e.is_status(409) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(DelegationLedgerError::Conflict)
+    }
+
     async fn active_count(
         &self,
         node: &str,
@@ -364,6 +425,30 @@ impl DelegationLedger for MemDelegationLedger {
         Ok(state.slots.len())
     }
 
+    async fn release_owned(
+        &self,
+        node: &str,
+        slot_id: &str,
+        owner_uid: &str,
+        owner_pod: &str,
+        now: DateTime<Utc>,
+    ) -> Result<usize, DelegationLedgerError> {
+        let mut map = self.inner.lock().await;
+        let Some(state) = map.get_mut(node) else {
+            return Ok(0);
+        };
+        state.slots.retain(|s| s.expires_at > now);
+        if let Some(slot) = state.slots.iter().find(|s| s.id == slot_id)
+            && !slot.is_owned_by(owner_uid, owner_pod)
+        {
+            return Err(DelegationLedgerError::Forbidden {
+                id: slot_id.to_string(),
+            });
+        }
+        state.slots.retain(|s| s.id != slot_id);
+        Ok(state.slots.len())
+    }
+
     async fn active_count(
         &self,
         node: &str,
@@ -398,6 +483,8 @@ mod tests {
             parent_session: "p1".to_string(),
             child_session: "c1".to_string(),
             thread: "t1".to_string(),
+            owner_uid: "uid-1".to_string(),
+            owner_pod: "pod-1".to_string(),
             acquired_at: now,
             expires_at: now + TimeDelta::seconds(60),
         };
@@ -406,6 +493,8 @@ mod tests {
             parent_session: "p1".to_string(),
             child_session: "c2".to_string(),
             thread: "t2".to_string(),
+            owner_uid: "uid-1".to_string(),
+            owner_pod: "pod-1".to_string(),
             acquired_at: now,
             expires_at: now + TimeDelta::seconds(60),
         };

@@ -17,8 +17,8 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use agent_resource_broker::access::{
-    ACCESS_GRANTS_ANNOTATION, AccessBroker, AccessEntry, AccessKind, AccessRequest, active_entries,
-    entries_of_key, parse_access_metrics,
+    ACCESS_GRANTS_ANNOTATION, AccessBroker, AccessEntry, AccessKind, AccessRequest,
+    access_allow_answers, active_entries, entries_of_key, parse_access_metrics,
 };
 use agent_resource_broker::approval_failover::{
     ApprovalFailover, ApprovalMirror, NoopApprovalMirror,
@@ -28,7 +28,7 @@ use agent_resource_broker::approval_parent::{
 };
 use agent_resource_broker::common::{ApiError, PodCaller, approval_digest};
 use agent_resource_broker::delegation::{DelegationAdmitRequest, DelegationBroker};
-use agent_resource_broker::delegation_ledger::KubeDelegationLedger;
+use agent_resource_broker::delegation_ledger::{DelegationLedgerError, KubeDelegationLedger};
 use agent_resource_broker::exec::{ExecBroker, ExecRunRequest};
 use agent_resource_broker::lan_egress::{
     LAN_EGRESS_DEFAULT_MINUTES, LAN_EGRESS_MAX_MINUTES, LAN_EGRESS_MAX_PORTS,
@@ -47,8 +47,8 @@ use agent_resource_broker::signer::{
     ExternalNodePolicy, SSH_EXTEND_CAP_MINUTES, SocketSigner, StaticExternalNodePolicy,
 };
 use agent_resource_broker::ssh::{
-    SSH_DEFAULT_MINUTES, SSH_MAX_MINUTES, SshBroker, SshGrant, SshLeaseRequest, ssh_uid_for,
-    ssh_user_for,
+    SSH_DEFAULT_MINUTES, SSH_MAX_MINUTES, SshBroker, SshGrant, SshLeaseRequest, allow_answers,
+    extend_answers, ssh_uid_for, ssh_user_for, validate_ssh_nodes,
 };
 use agent_resource_broker::ssh_tee::ShadowTee;
 use agent_resource_broker::telemetry::{PodTelemetry, TelemetrySink};
@@ -57,7 +57,9 @@ use agent_resource_broker::thread_grants::{
     active_grants_for_lineage, effective_raise_for_grants, grants_cover_raise,
 };
 use agent_resource_broker::thread_root::{ThreadRootRateLimiter, fetch_thread_root_with_token};
-use agent_resource_core::approval::{Answer, THREAD_GRANT_WINDOW};
+use agent_resource_core::approval::{
+    Answer, Policy as ApprovalPolicy, THREAD_GRANT_WINDOW, newest,
+};
 use agent_resource_core::kube::{KubeApi, extract_bearer};
 use agent_resource_core::memory_policy::{
     AutoRaiseDecision, AutoRaisePolicy, HostMemorySnapshot, SoftOverheadPolicy,
@@ -273,11 +275,24 @@ async fn spent_answer_ids(
     ledger: &dyn Ledger,
     answers: &[Answer],
 ) -> Result<HashSet<String>, ApiError> {
+    spent_answer_ids_with_prefix(ledger, answers, None).await
+}
+
+async fn spent_answer_ids_with_prefix(
+    ledger: &dyn Ledger,
+    answers: &[Answer],
+    key_prefix: Option<&str>,
+) -> Result<HashSet<String>, ApiError> {
     let mut used = HashSet::new();
     for a in answers {
-        match ledger.get(&a.id).await {
+        let lookup_key = match key_prefix {
+            Some(prefix) => format!("{prefix}{}", a.id),
+            None => a.id.clone(),
+        };
+        match ledger.get(&lookup_key).await {
             Ok(Some(_)) => {
                 used.insert(a.id.clone());
+                continue;
             }
             Ok(None) => {}
             Err(e) => {
@@ -288,8 +303,110 @@ async fn spent_answer_ids(
                 ));
             }
         }
+        if key_prefix.is_some() {
+            match ledger.get(&a.id).await {
+                Ok(Some(_)) => {
+                    used.insert(a.id.clone());
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ledger_unavailable",
+                        format!("cannot read spent-approval ledger: {e}"),
+                    ));
+                }
+            }
+        }
     }
     Ok(used)
+}
+
+fn label_matches_any(label: &str, accepted: &[String]) -> bool {
+    let trimmed = label.trim();
+    let stripped = trimmed
+        .strip_prefix("(Recommended)")
+        .or_else(|| trimmed.strip_prefix("(recommended)"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    accepted
+        .iter()
+        .any(|opt| opt.eq_ignore_ascii_case(trimmed) || opt.eq_ignore_ascii_case(stripped))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_owner_approval_answer(
+    st: &BrokerState,
+    caller: &PodCaller,
+    accepted: &[String],
+    want: &str,
+    ledger_prefix: Option<&str>,
+    expected_approval_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Answer, ApiError> {
+    let since = now - TimeDelta::seconds(st.approval_window.as_secs() as i64);
+    let own_answers = read_thread_answers(st, &caller.node, &caller.thread, since, now).await?;
+    let own_used =
+        spent_answer_ids_with_prefix(st.ledger.as_ref(), &own_answers, ledger_prefix).await?;
+    let allow = |label: &str| label_matches_any(label, accepted);
+
+    let check_answers = |answers: &[Answer], used: &HashSet<String>, session: &str| {
+        let filtered: Vec<Answer> = match expected_approval_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(expected) => answers
+                .iter()
+                .filter(|a| a.id == expected || agent_resource_core::approval::is_deny(&a.label))
+                .cloned()
+                .collect(),
+            None => answers.to_vec(),
+        };
+        let pol = ApprovalPolicy {
+            now: Some(now),
+            window: Some(st.approval_window),
+            session,
+            allow: &allow,
+            used,
+            cover: None,
+            want,
+        };
+        newest(&filtered, &pol).cloned()
+    };
+
+    match check_answers(&own_answers, &own_used, &caller.session) {
+        Ok(ans) => Ok(ans),
+        Err(own_err) => {
+            if let Some(ref approvals) = st.approvals
+                && let Ok((Some(_), parent_ans)) = read_parent_approvals(
+                    approvals,
+                    &caller.node,
+                    &caller.thread,
+                    st.approval_window,
+                    now,
+                    |a| !a.is_empty(),
+                )
+                .await
+            {
+                let parent_used =
+                    spent_answer_ids_with_prefix(st.ledger.as_ref(), &parent_ans, ledger_prefix)
+                        .await
+                        .unwrap_or_default();
+                if let Ok(ans) = check_answers(&parent_ans, &parent_used, &caller.thread) {
+                    return Ok(ans);
+                }
+            }
+            Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "not_approved",
+                format!(
+                    "{own_err}. Ask the user with AskUserQuestion (options {:?} and \"Deny\") first, and name this session ({}) in the question",
+                    accepted.first().map(String::as_str).unwrap_or(want),
+                    caller.session
+                ),
+            ))
+        }
+    }
 }
 
 async fn read_thread_answers(
@@ -301,7 +418,7 @@ async fn read_thread_answers(
 ) -> Result<Vec<Answer>, ApiError> {
     let Some(ref approvals) = st.approvals else {
         return Err(ApiError::new(
-            StatusCode::CONFLICT,
+            StatusCode::SERVICE_UNAVAILABLE,
             "approval_unsupported",
             "no approval source is configured for pods",
         ));
@@ -1040,18 +1157,32 @@ async fn handle_pod_raise(
                     }
                 }
             }
-        } else if !owner_thread.is_empty() {
-            persist_pod_raise_grant(
-                &st,
-                &owner_thread,
-                &owner_thread,
-                mem_bytes,
-                cpu_milli,
-                "",
-                "owner",
-                now,
-            )
-            .await;
+        } else {
+            let mut msg = "no approval source is configured for pods".to_string();
+            if let Some(ref note) = auto_deny_note {
+                msg = format!("{msg} ({note})");
+            }
+            let err = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "approval_unsupported", msg);
+            log_pod_raise(&PodRaiseLog {
+                outcome: "denied",
+                status: err.status.as_u16(),
+                node: &id.caller.node,
+                pod: &id.caller.pod,
+                thread: &id.caller.thread,
+                owner_thread: &owner_thread,
+                from_bytes: id.mem_limit_bytes,
+                to_bytes: mem_bytes,
+                from_cpu_milli: id.cpu_limit_milli,
+                to_cpu_milli: cpu_milli,
+                approved_by: None,
+                inherited: false,
+                deny_code: Some(&err.code),
+                deny_reason: Some(&err.message),
+                auto_deny_code,
+                auto_deny_reason: auto_deny_reason.as_deref(),
+                host: host_snap,
+            });
+            return err.into_response();
         }
     }
 
@@ -1258,10 +1389,35 @@ async fn handle_delegation_common(
         Err(e) => return e.into_response(),
     };
     if consume && !req.request_id.trim().is_empty() {
-        let _ = delegation
+        match delegation
             .ledger
-            .release(&req.node, &req.request_id, Utc::now())
-            .await;
+            .release_owned(
+                &req.node,
+                &req.request_id,
+                &id.caller.uid,
+                &id.caller.pod,
+                Utc::now(),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(DelegationLedgerError::Forbidden { id: slot_id }) => {
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "slot_not_owned",
+                    format!("delegation slot {slot_id} is owned by another caller"),
+                )
+                .into_response();
+            }
+            Err(e) => {
+                return ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ledger_unavailable",
+                    format!("delegation ledger error: {e}"),
+                )
+                .into_response();
+            }
+        }
     }
     match delegation.admit(&id.caller, &req, Utc::now()).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
@@ -1322,8 +1478,46 @@ async fn handle_ssh_lease(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
+    if req.public_key.trim().is_empty() {
+        ssh.inc("bad_request");
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "publicKey is required",
+        )
+        .into_response();
+    }
+    let (nodes, mins) =
+        match validate_ssh_nodes(ssh.external_nodes.as_ref(), &req.nodes, req.minutes) {
+            Ok(v) => v,
+            Err(e) => {
+                ssh.inc("bad_request");
+                return e.into_response();
+            }
+        };
     let now = Utc::now();
-    match ssh.lease(&id.caller, &req, now).await {
+    let accepted = allow_answers(&nodes, mins);
+    let expected_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
+    let ans = match verify_owner_approval_answer(
+        &st,
+        &id.caller,
+        &accepted,
+        &format!("{:?}", accepted[0]),
+        Some("ssh:"),
+        expected_id,
+        now,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(e) => {
+            ssh.inc("not_approved");
+            return e.into_response();
+        }
+    };
+    let mut verified_req = req;
+    verified_req.approval_id = ans.id.clone();
+    match ssh.lease(&id.caller, &verified_req, now).await {
         Ok(resp) => {
             if !id.caller.thread.trim().is_empty() {
                 let lineage = resolve_caller_lineage(&st, &id.caller).await;
@@ -1346,11 +1540,7 @@ async fn handle_ssh_lease(
                     root_thread,
                     scope: GrantScope::SameThread,
                     payload,
-                    approval_id: if req.approval_id.is_empty() {
-                        resp.grant.id.clone()
-                    } else {
-                        req.approval_id.clone()
-                    },
+                    approval_id: ans.id,
                     approved_by: "owner".to_string(),
                     granted_at: resp.grant.issued_at,
                     expires_at: resp.grant.expires_at,
@@ -1371,6 +1561,8 @@ struct SshRenewRequest {
     public_key: String,
     #[serde(default)]
     minutes: u64,
+    #[serde(rename = "approvalId", default)]
+    approval_id: String,
 }
 
 async fn handle_ssh_renew(
@@ -1391,113 +1583,214 @@ async fn handle_ssh_renew(
         Err(e) => return e.into_response(),
     };
     let now = Utc::now();
+    let expected_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
+
+    if let Some(prev) = ssh.active_grant_for_pod(&id.caller.uid, now) {
+        let add_mins = if req.minutes == 0 {
+            SSH_DEFAULT_MINUTES
+        } else {
+            req.minutes.min(SSH_MAX_MINUTES)
+        };
+        let accepted = extend_answers(&prev.nodes, add_mins);
+        let ans = match verify_owner_approval_answer(
+            &st,
+            &id.caller,
+            &accepted,
+            &format!("{:?}", accepted[0]),
+            Some("ssh:"),
+            expected_id,
+            now,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                ssh.inc("not_approved");
+                return e.into_response();
+            }
+        };
+        return match ssh
+            .extend(&id.caller, &req.public_key, add_mins, &ans.id, now)
+            .await
+        {
+            Ok(resp) => {
+                if !id.caller.thread.trim().is_empty() {
+                    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+                    let root_thread = lineage
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| id.caller.thread.clone());
+                    let payload = ThreadGrantPayload::Ssh {
+                        nodes: resp.grant.nodes.clone(),
+                        total_minutes: resp.grant.total_minutes,
+                    };
+                    let grant = ThreadGrant {
+                        id: ThreadGrant::deterministic_id(
+                            &st.pods.namespace,
+                            id.caller.thread.trim(),
+                            &payload,
+                        ),
+                        namespace: st.pods.namespace.clone(),
+                        owner_thread: id.caller.thread.trim().to_string(),
+                        root_thread,
+                        scope: GrantScope::SameThread,
+                        payload,
+                        approval_id: ans.id,
+                        approved_by: "owner".to_string(),
+                        granted_at: resp.grant.issued_at,
+                        expires_at: resp.grant.expires_at,
+                        revoked: false,
+                        revoked_at: None,
+                    };
+                    let _ = st.thread_grants.upsert(grant).await;
+                }
+                (StatusCode::OK, Json(resp)).into_response()
+            }
+            Err(e) => e.into_response(),
+        };
+    }
+
+    if id.caller.thread.trim().is_empty() {
+        ssh.inc("no_grant");
+        return ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no_active_grant",
+            "no active SSH grant to renew",
+        )
+        .into_response();
+    }
+    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+    let durable =
+        active_grants_for_lineage(st.thread_grants.as_ref(), &st.pods.namespace, &lineage, now)
+            .await
+            .unwrap_or_default();
+    let Some(prev) = durable
+        .into_iter()
+        .find(|g| matches!(g.payload, ThreadGrantPayload::Ssh { .. }))
+    else {
+        ssh.inc("no_grant");
+        return ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no_active_grant",
+            "no active SSH grant to renew",
+        )
+        .into_response();
+    };
+    let ThreadGrantPayload::Ssh {
+        nodes,
+        total_minutes,
+    } = prev.payload.clone()
+    else {
+        ssh.inc("no_grant");
+        return ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no_active_grant",
+            "no active SSH grant to renew",
+        )
+        .into_response();
+    };
+    let (target_expires, new_total, claimed_id) = if req.minutes == 0 {
+        (prev.expires_at, total_minutes, None)
+    } else {
+        let add = req
+            .minutes
+            .min(SSH_MAX_MINUTES)
+            .max(SSH_DEFAULT_MINUTES.min(req.minutes));
+        if total_minutes + add > SSH_EXTEND_CAP_MINUTES as u64 {
+            ssh.inc("cap_exceeded");
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "extend_cap",
+                format!("total SSH duration exceeds {SSH_EXTEND_CAP_MINUTES}m cap"),
+            )
+            .into_response();
+        }
+        let accepted = extend_answers(&nodes, add);
+        let ans = match verify_owner_approval_answer(
+            &st,
+            &id.caller,
+            &accepted,
+            &format!("{:?}", accepted[0]),
+            Some("ssh:"),
+            expected_id,
+            now,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                ssh.inc("not_approved");
+                return e.into_response();
+            }
+        };
+        let ext = (now + TimeDelta::minutes(add as i64)).max(prev.expires_at);
+        let claim_id = format!("ssh:{}", ans.id);
+        let rec = SpentApproval {
+            id: claim_id.clone(),
+            use_kind: "ssh".to_string(),
+            pod_uid: id.caller.uid.clone(),
+            pod: id.caller.pod.clone(),
+            session: id.caller.session.clone(),
+            thread: id.caller.thread.clone(),
+            request_id: String::new(),
+            at: now,
+            keep_until: Some(ext),
+            review_node: nodes.first().cloned().unwrap_or_default(),
+            result: None,
+        };
+        if let Err(e) = st.ledger.claim(rec).await {
+            if matches!(e, LedgerError::ApprovalSpent) {
+                ssh.inc("spent");
+                return ApiError::new(
+                    StatusCode::CONFLICT,
+                    "approval_spent",
+                    "approval already spent",
+                )
+                .into_response();
+            }
+            ssh.inc("error");
+            return ApiError::new(StatusCode::BAD_GATEWAY, "ledger_error", e.to_string())
+                .into_response();
+        }
+        (ext, total_minutes + add, Some((claim_id, ans.id)))
+    };
+    let approval_ref = claimed_id
+        .as_ref()
+        .map(|(_, id)| id.as_str())
+        .unwrap_or(prev.approval_id.as_str());
     match ssh
-        .renew(&id.caller, &req.public_key, req.minutes, now)
+        .reattach(
+            &id.caller,
+            &req.public_key,
+            &nodes,
+            target_expires,
+            new_total,
+            approval_ref,
+            now,
+        )
         .await
     {
         Ok(resp) => {
-            if !id.caller.thread.trim().is_empty() {
-                let lineage = resolve_caller_lineage(&st, &id.caller).await;
-                let root_thread = lineage
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| id.caller.thread.clone());
-                let payload = ThreadGrantPayload::Ssh {
+            if req.minutes > 0 {
+                let mut updated = prev;
+                updated.expires_at = resp.grant.expires_at;
+                if let Some((_, aid)) = claimed_id {
+                    updated.approval_id = aid;
+                }
+                updated.payload = ThreadGrantPayload::Ssh {
                     nodes: resp.grant.nodes.clone(),
                     total_minutes: resp.grant.total_minutes,
                 };
-                let grant = ThreadGrant {
-                    id: ThreadGrant::deterministic_id(
-                        &st.pods.namespace,
-                        id.caller.thread.trim(),
-                        &payload,
-                    ),
-                    namespace: st.pods.namespace.clone(),
-                    owner_thread: id.caller.thread.trim().to_string(),
-                    root_thread,
-                    scope: GrantScope::SameThread,
-                    payload,
-                    approval_id: resp.grant.id.clone(),
-                    approved_by: "owner".to_string(),
-                    granted_at: resp.grant.issued_at,
-                    expires_at: resp.grant.expires_at,
-                    revoked: false,
-                    revoked_at: None,
-                };
-                let _ = st.thread_grants.upsert(grant).await;
+                let _ = st.thread_grants.upsert(updated).await;
             }
             (StatusCode::OK, Json(resp)).into_response()
         }
-        Err(e) if e.code == "no_active_grant" && !id.caller.thread.trim().is_empty() => {
-            let lineage = resolve_caller_lineage(&st, &id.caller).await;
-            let durable = active_grants_for_lineage(
-                st.thread_grants.as_ref(),
-                &st.pods.namespace,
-                &lineage,
-                now,
-            )
-            .await
-            .unwrap_or_default();
-            let Some(prev) = durable
-                .into_iter()
-                .find(|g| matches!(g.payload, ThreadGrantPayload::Ssh { .. }))
-            else {
-                return e.into_response();
-            };
-            let ThreadGrantPayload::Ssh {
-                nodes,
-                total_minutes,
-            } = prev.payload.clone()
-            else {
-                return e.into_response();
-            };
-            let (target_expires, new_total) = if req.minutes == 0 {
-                (prev.expires_at, total_minutes)
-            } else {
-                let add = req
-                    .minutes
-                    .min(SSH_MAX_MINUTES)
-                    .max(SSH_DEFAULT_MINUTES.min(req.minutes));
-                if total_minutes + add > SSH_EXTEND_CAP_MINUTES as u64 {
-                    ssh.inc("cap_exceeded");
-                    return ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "extend_cap",
-                        format!("total SSH duration exceeds {SSH_EXTEND_CAP_MINUTES}m cap"),
-                    )
-                    .into_response();
-                }
-                let ext = (now + TimeDelta::minutes(add as i64)).max(prev.expires_at);
-                (ext, total_minutes + add)
-            };
-            match ssh
-                .reattach(
-                    &id.caller,
-                    &req.public_key,
-                    &nodes,
-                    target_expires,
-                    new_total,
-                    &prev.approval_id,
-                    now,
-                )
-                .await
-            {
-                Ok(resp) => {
-                    if req.minutes > 0 {
-                        let mut updated = prev;
-                        updated.expires_at = resp.grant.expires_at;
-                        updated.payload = ThreadGrantPayload::Ssh {
-                            nodes: resp.grant.nodes.clone(),
-                            total_minutes: resp.grant.total_minutes,
-                        };
-                        let _ = st.thread_grants.upsert(updated).await;
-                    }
-                    (StatusCode::OK, Json(resp)).into_response()
-                }
-                Err(re) => re.into_response(),
+        Err(re) => {
+            if let Some((claim_id, _)) = claimed_id {
+                let _ = st.ledger.release(&claim_id).await;
             }
+            re.into_response()
         }
-        Err(e) => e.into_response(),
     }
 }
 
@@ -1686,9 +1979,76 @@ async fn handle_access_grant(
         .into_response();
     }
     let now = Utc::now();
-    let entry = match access.build_entry(&req, "", now) {
+    let mins = req.effective_minutes(&kind);
+    let (approval_value, approved_by, claimed_approval_id) = if kind.require_owner_approval {
+        let accepted = access_allow_answers(&kind.name, &req.target, mins);
+        let ans = match verify_owner_approval_answer(
+            &st,
+            &id.caller,
+            &accepted,
+            &format!("{:?}", accepted[0]),
+            None,
+            None,
+            now,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                let metric = if e.status == StatusCode::FORBIDDEN {
+                    "denied"
+                } else {
+                    "error"
+                };
+                access.record_request(&req.kind, metric).await;
+                return e.into_response();
+            }
+        };
+        let expires_at = now + TimeDelta::minutes(mins);
+        let spent = SpentApproval {
+            id: ans.id.clone(),
+            use_kind: format!("access:{}", kind.name),
+            pod_uid: id.caller.uid.clone(),
+            pod: id.caller.pod.clone(),
+            session: id.caller.session.clone(),
+            thread: id.caller.thread.clone(),
+            request_id: req.request_id.clone(),
+            at: now,
+            keep_until: Some(expires_at),
+            review_node: id.caller.node.clone(),
+            result: None,
+        };
+        if let Err(e) = st.ledger.claim(spent).await {
+            if matches!(e, LedgerError::ApprovalSpent) {
+                access.record_request(&req.kind, "denied").await;
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "not_approved",
+                    format!(
+                        "that approval was already used; ask again with AskUserQuestion (options {:?} and \"Deny\")",
+                        accepted[0]
+                    ),
+                )
+                .into_response();
+            }
+            access.record_request(&req.kind, "error").await;
+            return ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "ledger_unavailable",
+                format!("cannot record the spent approval: {e}"),
+            )
+            .into_response();
+        }
+        (approval_digest(&ans.id), "owner", Some(ans.id))
+    } else {
+        ("auto".to_string(), "auto", None)
+    };
+    let entry = match access.build_entry(&req, &approval_value, now) {
         Ok(e) => e,
         Err(e) => {
+            if let Some(ref aid) = claimed_approval_id {
+                let _ = st.ledger.release(aid).await;
+            }
             access.record_request(&req.kind, "rejected").await;
             return e.into_response();
         }
@@ -1721,6 +2081,9 @@ async fn handle_access_grant(
         )
         .await
     {
+        if let Some(ref aid) = claimed_approval_id {
+            let _ = st.ledger.release(aid).await;
+        }
         access.record_request(&req.kind, "error").await;
         return ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -1757,7 +2120,7 @@ async fn handle_access_grant(
             scope,
             payload,
             approval_id: entry.approval.clone(),
-            approved_by: "owner".to_string(),
+            approved_by: approved_by.to_string(),
             granted_at: entry.granted_at,
             expires_at: entry.expires_at,
             revoked: false,
@@ -1771,6 +2134,7 @@ async fn handle_access_grant(
             "ok": true,
             "kind": entry.kind,
             "target": entry.target,
+            "approvedBy": approved_by,
             "grantedAt": entry.granted_at,
             "expiresAt": entry.expires_at,
             "grant": entry,
@@ -2524,6 +2888,10 @@ impl BrokerConfig {
 
         let fallback_readers_raw =
             get("T3_APPROVAL_FALLBACK_READERS").filter(|s| !s.trim().is_empty());
+        if let Some(ref raw) = fallback_readers_raw {
+            parse_approval_readers(raw)
+                .map_err(|e| format!("invalid T3_APPROVAL_FALLBACK_READERS: {e}"))?;
+        }
         let fallback_token_file = get("T3_APPROVAL_FALLBACK_TOKEN_FILE")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -2659,11 +3027,11 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         None
     };
 
-    let readers_map = cfg
-        .fallback_readers_raw
-        .as_deref()
-        .and_then(|raw| parse_approval_readers(raw).ok())
-        .unwrap_or_default();
+    let readers_map = match cfg.fallback_readers_raw.as_deref() {
+        Some(raw) => parse_approval_readers(raw)
+            .map_err(|e| format!("invalid T3_APPROVAL_FALLBACK_READERS: {e}"))?,
+        None => HashMap::new(),
+    };
 
     let approvals = if ext.approval_mirror.is_none() && readers_map.is_empty() {
         None
