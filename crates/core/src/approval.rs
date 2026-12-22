@@ -116,7 +116,8 @@ pub fn session_named(question: &str, session: &str) -> bool {
         };
         let i = from + rel;
         let end = i + session.len();
-        from = i + 1;
+        let step = question[i..].chars().next().map_or(1, char::len_utf8);
+        from = i + step;
         if i > 0 && (is_name(q[i - 1]) || q[i - 1] == b'.') {
             continue;
         }
@@ -303,6 +304,14 @@ mod tests {
             "agent-1"
         ));
         assert!(!session_named("anything", ""));
+    }
+
+    #[test]
+    fn session_named_handles_non_ascii_session_names() {
+        assert!(session_named("Raise session α-1 to 16G?", "α-1"));
+        assert!(!session_named("Raise session α-1-child to 16G?", "α-1"));
+        assert!(session_named("Skip α-1-child and raise α-1 to 16G?", "α-1"));
+        assert!(!session_named("Raise xé-session to 16G?", "é-session"));
     }
 
     #[test]

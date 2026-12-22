@@ -26,6 +26,47 @@ pub struct DropInDefaults {
     pub drop_in_name: String,
 }
 
+fn validate_unit_name(unit: &str) -> Result<(), String> {
+    if unit.is_empty()
+        || unit == "."
+        || unit == ".."
+        || unit.contains("..")
+        || !unit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'@' | b'-'))
+    {
+        return Err(format!("invalid systemd unit name: {unit:?}"));
+    }
+    Ok(())
+}
+
+fn validate_drop_in_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'@' | b'-'))
+    {
+        return Err(format!("invalid drop-in filename: {name:?}"));
+    }
+    Ok(())
+}
+
+fn validate_property_kv(key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key.contains(['\n', '\r', '\0', '='])
+        || key.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(format!("invalid systemd property key: {key:?}"));
+    }
+    if value.contains(['\n', '\r', '\0']) {
+        return Err(format!("invalid systemd property value for {key:?}"));
+    }
+    Ok(())
+}
+
 impl DropInDefaults {
     pub fn new(dir: impl Into<PathBuf>, drop_in_name: impl Into<String>) -> Self {
         Self {
@@ -39,8 +80,9 @@ impl DropInDefaults {
         unit: &str,
         props: &HashMap<String, String>,
     ) -> Result<PathBuf, String> {
+        validate_unit_name(unit)?;
+        validate_drop_in_name(&self.drop_in_name)?;
         let unit_dir = self.dir.join(format!("{unit}.d"));
-        fs::create_dir_all(&unit_dir).map_err(|e| format!("create drop-in dir: {e}"))?;
         let mut keys: Vec<&String> = props.keys().collect();
         keys.sort();
         let mut content = String::from("[Slice]\n");
@@ -51,10 +93,12 @@ impl DropInDefaults {
         }
         for k in keys {
             let v = &props[k];
+            validate_property_kv(k, v)?;
             if !v.is_empty() {
                 content.push_str(&format!("{k}={v}\n"));
             }
         }
+        fs::create_dir_all(&unit_dir).map_err(|e| format!("create drop-in dir: {e}"))?;
         let target = unit_dir.join(&self.drop_in_name);
         let tmp = unit_dir.join(format!(".{}.tmp", self.drop_in_name));
         fs::write(&tmp, content).map_err(|e| format!("write drop-in: {e}"))?;
@@ -129,5 +173,52 @@ mod tests {
             .write_env(&HashMap::from([("AGENT_MEM_HIGH".into(), "8G".into())]))
             .unwrap();
         assert_eq!(env_store.read_env().unwrap()["AGENT_MEM_HIGH"], "8G");
+    }
+
+    #[test]
+    fn dropin_rejects_unit_path_traversal_and_unsafe_names() {
+        let dir = tempdir().unwrap();
+        let dropins = DropInDefaults::new(dir.path(), "50-agent-resource.conf");
+        let props = HashMap::from([("MemoryHigh".into(), "8G".into())]);
+
+        for bad_unit in [
+            "",
+            ".",
+            "..",
+            "../evil.service",
+            "sub/unit.service",
+            "sub\\unit.service",
+            "evil..unit.service",
+            "bad\0unit.service",
+            "bad\nunit.service",
+            "bad unit.service",
+        ] {
+            assert!(
+                dropins.write_unit(bad_unit, &props).is_err(),
+                "expected error for unit {bad_unit:?}"
+            );
+        }
+
+        let bad_dropin = DropInDefaults::new(dir.path(), "../escape.conf");
+        assert!(bad_dropin.write_unit("agents.slice", &props).is_err());
+    }
+
+    #[test]
+    fn dropin_rejects_newline_and_nul_injection_in_properties() {
+        let dir = tempdir().unwrap();
+        let dropins = DropInDefaults::new(dir.path(), "50-agent-resource.conf");
+
+        let newline_val =
+            HashMap::from([("MemoryHigh".into(), "8G\nExecStartPre=/bin/true".into())]);
+        assert!(dropins.write_unit("agents.service", &newline_val).is_err());
+
+        let cr_val = HashMap::from([("MemoryHigh".into(), "8G\rExecStartPre=/bin/true".into())]);
+        assert!(dropins.write_unit("agents.service", &cr_val).is_err());
+
+        let nul_val = HashMap::from([("MemoryHigh".into(), "8G\0".into())]);
+        assert!(dropins.write_unit("agents.service", &nul_val).is_err());
+
+        let newline_key = HashMap::from([("MemoryHigh\nExecStartPre".into(), "8G".into())]);
+        assert!(dropins.write_unit("agents.service", &newline_key).is_err());
     }
 }

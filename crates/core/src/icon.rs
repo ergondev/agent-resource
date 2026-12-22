@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Maps a host-visible path prefix to a container-mounted path prefix.
@@ -45,7 +46,7 @@ pub fn resolve_icon(project_path: &str, roots: &[PathMap]) -> Option<ProjectIcon
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    let mapped: PathBuf = roots.iter().find_map(|pm| {
+    let (canon_base, mapped): (PathBuf, PathBuf) = roots.iter().find_map(|pm| {
         let rest = trimmed.strip_prefix(&pm.from)?;
         if !rest.is_empty() && !rest.starts_with('/') {
             return None;
@@ -60,7 +61,7 @@ pub fn resolve_icon(project_path: &str, roots: &[PathMap]) -> Option<ProjectIcon
         let canon_base = fs::canonicalize(base).ok()?;
         let canon_cand = fs::canonicalize(&candidate).ok()?;
         if canon_cand.starts_with(&canon_base) {
-            Some(canon_cand)
+            Some((canon_base, canon_cand))
         } else {
             None
         }
@@ -74,10 +75,34 @@ pub fn resolve_icon(project_path: &str, roots: &[PathMap]) -> Option<ProjectIcon
         ("icon.png", "image/png"),
     ] {
         let p = mapped.join(name);
-        if let Ok(meta) = fs::metadata(&p)
-            && meta.is_file()
-            && meta.len() <= MAX_ICON_BYTES
-            && let Ok(bytes) = fs::read(&p)
+        let Ok(canon_icon) = fs::canonicalize(&p) else {
+            continue;
+        };
+        if !canon_icon.starts_with(&canon_base) || !canon_icon.starts_with(&mapped) {
+            continue;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let Ok(file) = opts.open(&canon_icon) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_ICON_BYTES {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if file
+            .take(MAX_ICON_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && (bytes.len() as u64) <= MAX_ICON_BYTES
         {
             return Some(ProjectIcon {
                 content_type: mime,
@@ -105,5 +130,23 @@ mod tests {
         assert_eq!(icon.content_type, "image/svg+xml");
         assert_eq!(icon.bytes, b"<svg/>");
         assert!(resolve_icon("/host/repos/../etc", &roots).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_icon_outside_project_root() {
+        use std::os::unix::fs::symlink;
+
+        let allowed = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.svg");
+        fs::write(&secret, b"<svg>secret</svg>").unwrap();
+
+        let proj = allowed.path().join("my-app");
+        fs::create_dir_all(&proj).unwrap();
+        symlink(&secret, proj.join("favicon.svg")).unwrap();
+
+        let roots = parse_icon_roots(&format!("/host/repos={}", allowed.path().display()));
+        assert!(resolve_icon("/host/repos/my-app", &roots).is_none());
     }
 }

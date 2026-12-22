@@ -497,7 +497,7 @@ pub fn parse_approval_readers(raw: &str) -> Result<HashMap<String, String>, Stri
         let u = Url::parse(address).map_err(|_| format!("invalid approval reader for {node:?}"))?;
         if node.is_empty()
             || node.len() > 253
-            || u.scheme() != "http"
+            || (u.scheme() != "http" && u.scheme() != "https")
             || u.host_str().unwrap_or("").is_empty()
             || !u.username().is_empty()
             || u.password().is_some()
@@ -770,8 +770,11 @@ mod tests {
         let ok =
             parse_approval_readers(r#"{"node-1":"http://reader-node-1:8082/approvals"}"#).unwrap();
         assert_eq!(ok["node-1"], "http://reader-node-1:8082/approvals");
+        let ok_https =
+            parse_approval_readers(r#"{"node-1":"https://reader-node-1:8082/approvals"}"#).unwrap();
+        assert_eq!(ok_https["node-1"], "https://reader-node-1:8082/approvals");
         assert!(
-            parse_approval_readers(r#"{"node-1":"https://reader-node-1:8082/approvals"}"#).is_err()
+            parse_approval_readers(r#"{"node-1":"ftp://reader-node-1:8082/approvals"}"#).is_err()
         );
         assert!(parse_approval_readers(r#"{"node-1":"http://reader-node-1:8082/other"}"#).is_err());
     }

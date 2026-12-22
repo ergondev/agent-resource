@@ -52,14 +52,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Check for internal references
+      - name: Check public repository hygiene
         shell: bash
+        env:
+          HYGIENE_DENY_REGEX: ${{ vars.HYGIENE_DENY_REGEX }}
         run: |
           set -euo pipefail
-          PATTERN='dynacom\.dev|dynacom\.svc|DynacomSolutions|/home/thomas|\bhq0\b|\bhq1\b|\beu2\b|\beu3\b|\beu4\b'
-          if git ls-files -z -- ':!.github/workflows/ci.yml' | xargs -0 grep -En "$PATTERN"; then
-            echo "::error::Internal reference detected in tracked files."
+          GENERIC_PATTERN='(/home/[a-zA-Z0-9._-]+/|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|://[A-Za-z0-9._-]+\.(internal|local)\b|[A-Za-z0-9-]+\.(internal|local):[0-9]+)'
+          if git ls-files -z -- ':!.github/workflows/ci.yml' | xargs -0 grep -En "$GENERIC_PATTERN"; then
+            echo "::error::Disallowed path, private key header, or internal endpoint detected in tracked files."
             exit 1
+          fi
+          if [[ -n "${HYGIENE_DENY_REGEX:-}" ]]; then
+            set +e
+            rg -n --hidden --glob '!.git' --glob '!.github/workflows/ci.yml' -- "$HYGIENE_DENY_REGEX" .
+            rc=$?
+            set -e
+            if [[ "$rc" -eq 0 ]]; then
+              echo "::error::Custom hygiene deny pattern matched in tracked files."
+              exit 1
+            elif [[ "$rc" -ne 1 ]]; then
+              echo "::error::Hygiene regex check failed with exit code $rc."
+              exit "$rc"
+            fi
           fi
 
   rust:
