@@ -4,18 +4,41 @@
 
 # agent-resource
 
-Standalone, pluggable Rust crate for agent cgroup management, memory and CPU headroom governance, and host resource safety under [Agent Foundry](https://github.com/ergondev/agent-foundry).
+Standalone, pluggable Rust workspace for agent cgroup management, memory and CPU headroom governance, brokered capability grants, and host resource safety under [Agent Foundry](https://github.com/ergondev/agent-foundry).
 
-## Overview
+## Workspace Crates
 
-`agent-resource-core` provides deterministic resource guardrails for autonomous agent workloads on shared Linux hosts:
+| Crate | Path | Purpose |
+| --- | --- | --- |
+| `agent-resource-core` | `crates/core` | Linux cgroup v2 readers, systemd limit validation, host memory/CPU headroom policies, `/proc` telemetry, Kubernetes API helpers, and optional SQLite state readers. |
+| `agent-resource-broker` | `crates/broker` | Generic broker subsystems: pod resize ledger, thread-scoped grants, SSH certificate leases and local signer, delegation admissions, network access grants, LAN egress grants, exec brokerage, approval failover, and pluggable trait boundaries. |
+| `agent-resource` | `crates/agent-resource` | Reusable library (`agent_resource`) and CLI/server binary (`agent-resource`) exposing host-agent, collector, broker, approval-reader, and SSH signer tiers with Axum router extension hooks. |
 
-- **Cgroup v2 governance:** Read cgroup memory, CPU, and PSI counters, and validate or apply systemd resource limits via D-Bus or drop-in files.
-- **Headroom policies:** Evaluate host RAM, swap, PSI pressure, and CPU reserves before admitting or raising limits on heavy workloads.
-- **Process and node telemetry:** Walk `/proc` process trees and host cgroup hierarchies, and export Prometheus metrics (`agent_resource_*`).
-- **Pluggable integrations:** Enable or disable Kubernetes, SQLite orchestrator state, and Unix-socket enrichers with Cargo feature flags.
+## Pluggable Traits
 
-## Feature Flags
+`agent-resource-broker` defines trait boundaries so downstream deployments can attach custom storage, policy, telemetry, or secret backends without forking the workspace:
+
+- `ApprovalMirror` (`agent_resource_broker::approval_mirror`): Mirror answered owner approvals from an external database or state store. Ships with `NoopApprovalMirror`.
+- `ExternalNodePolicy` (`agent_resource_broker::ssh_policy`): Authorize external SSH nodes outside Kubernetes and map allowed principals. Ships with `StaticExternalNodePolicy` (configurable via `SSH_EXTERNAL_NODES_JSON`).
+- `SecretGateClient` (`agent_resource_broker::secret_gate`): Forward authenticated pod `/secrets/request` calls to a secret gate service. Ships with `DisabledSecretGate` (returns `503 Service Unavailable`).
+- `TelemetrySink` (`agent_resource_broker::telemetry`): Record choice-hook and compaction events and render Prometheus exposition lines. Ships with `PodTelemetry`.
+
+## Axum Router Extension Hooks
+
+`agent_resource` exports builder and runner functions that let downstream binaries mount custom HTTP routes, custom `/secrets/request` handlers, extra Prometheus metrics, and custom approval-reader endpoints on top of the generic servers:
+
+- `broker_server::broker_router_with_extensions(state, extra_routes)` and `broker_server::run_broker_with_extensions(BrokerExtensions { ... })`: Merge custom Axum routes onto the broker router, inject pluggable trait implementations, and append custom metrics via `BrokerState::extra_metrics`. When `BrokerState::secret_gate` is `None`, `/secrets/request` is left unmounted so downstream callers can supply their own route.
+- `approval_reader::approval_db_router_with_extensions(state, extra_routes)` and `approval_reader::run_approval_reader_with_extensions(...)`: Mount custom read-only approval endpoints on the `approval-db-reader` tier and register additional proxy paths on the `approval-reader` tier.
+- `run_ssh_signer_with_policy(cfg, policy)`: Start the SSH certificate signer with a custom `ExternalNodePolicy`.
+
+## CLI and Server Tiers
+
+The `agent-resource` binary dispatches by CLI subcommand or `AGENT_TIER`:
+
+- Subcommands: `raise` (request pod or systemd limit raise), `self` (inspect local cgroup limits), `version`.
+- Server tiers (`AGENT_TIER`): `host-agent`, `collector`, `broker`, `approval-reader`, `approval-db-reader`, `ssh-signer`.
+
+## Core Feature Flags
 
 `agent-resource-core` enables all features by default. Disable default features for a minimal Linux cgroup and policy crate.
 
@@ -27,14 +50,15 @@ Standalone, pluggable Rust crate for agent cgroup management, memory and CPU hea
 
 ## Quick Usage
 
-Add `agent-resource-core` to your `Cargo.toml`:
+Add the crates you need to `Cargo.toml`:
 
 ```toml
 [dependencies]
-# Full feature set (default)
 agent-resource-core = { git = "https://github.com/ergondev/agent-resource", package = "agent-resource-core" }
+agent-resource-broker = { git = "https://github.com/ergondev/agent-resource", package = "agent-resource-broker" }
+agent-resource = { git = "https://github.com/ergondev/agent-resource", package = "agent-resource" }
 
-# Minimal core without Kubernetes or SQLite dependencies
+# Minimal core without Kubernetes or SQLite dependencies:
 # agent-resource-core = { git = "https://github.com/ergondev/agent-resource", package = "agent-resource-core", default-features = false }
 ```
 
