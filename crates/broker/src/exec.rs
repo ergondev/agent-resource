@@ -186,8 +186,17 @@ impl ExecBroker {
                 "namespace, pod, and command are required",
             ));
         }
-        if !self.allowed_namespaces.is_empty()
-            && !self.allowed_namespaces.iter().any(|n| n == &req.namespace)
+        let approval_id = approval_id.trim();
+        if approval_id.is_empty() {
+            self.inc("bad_request");
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "approval_id is required",
+            ));
+        }
+        if self.allowed_namespaces.is_empty()
+            || !self.allowed_namespaces.iter().any(|n| n == &req.namespace)
         {
             self.inc("denied");
             return Err(ApiError::new(
@@ -212,17 +221,7 @@ impl ExecBroker {
             return Err(err);
         }
 
-        let claim_id = if !approval_id.is_empty() {
-            format!("exec:{approval_id}")
-        } else if !req.request_id.is_empty() {
-            format!("exec:{}:{}", caller.uid, req.request_id)
-        } else {
-            format!(
-                "exec:{}:{}",
-                caller.uid,
-                now.timestamp_nanos_opt().unwrap_or(0)
-            )
-        };
+        let claim_id = format!("exec:{approval_id}");
 
         let mut rec = SpentApproval {
             id: claim_id.clone(),
@@ -272,7 +271,9 @@ impl ExecBroker {
         {
             Ok(r) => r,
             Err(e) => {
-                let _ = self.ledger.release(&claim_id).await;
+                if e.failed_before_start() {
+                    let _ = self.ledger.release(&claim_id).await;
+                }
                 self.inc("exec_failed");
                 return Err(ApiError::new(
                     StatusCode::BAD_GATEWAY,
@@ -310,5 +311,135 @@ impl ExecBroker {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::MemLedger;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn test_caller() -> PodCaller {
+        PodCaller {
+            pod: "agent-1".into(),
+            uid: "pod-uid-1".into(),
+            session: "sess-1".into(),
+            node: "node-a".into(),
+            thread: "thread-1".into(),
+            machine: "node-a".into(),
+        }
+    }
+
+    fn test_req() -> ExecRunRequest {
+        ExecRunRequest {
+            namespace: "workloads".into(),
+            pod: "target-pod".into(),
+            container: "app".into(),
+            command: vec!["echo".into(), "ok".into()],
+            reason: "check status".into(),
+            request_id: String::new(),
+            timeout_seconds: 1,
+            owner_thread_id: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_rejects_empty_approval_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("token");
+        std::fs::write(&tok, "test-token").unwrap();
+
+        let api = Arc::new(KubeApi::new(
+            "http://127.0.0.1:1",
+            &tok,
+            reqwest::Client::new(),
+        ));
+        let pods = Arc::new(PodRaiser::new(api.clone(), "workloads"));
+        let ledger = Arc::new(MemLedger::default());
+        let broker = ExecBroker::new(api, pods, ledger, vec!["workloads".into()]);
+
+        for bad_id in ["", "   \t\n "] {
+            let err = broker
+                .run(&test_caller(), &test_req(), bad_id, Utc::now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "bad_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_fails_closed_when_allowed_namespaces_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("token");
+        std::fs::write(&tok, "test-token").unwrap();
+
+        let api = Arc::new(KubeApi::new(
+            "http://127.0.0.1:1",
+            &tok,
+            reqwest::Client::new(),
+        ));
+        let pods = Arc::new(PodRaiser::new(api.clone(), "workloads"));
+        let ledger = Arc::new(MemLedger::default());
+        let broker = ExecBroker::new(api, pods, ledger, vec![]);
+
+        let err = broker
+            .run(&test_caller(), &test_req(), "appr-exec-1", Utc::now())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "namespace_not_allowed");
+    }
+
+    #[tokio::test]
+    async fn run_timeout_keeps_ledger_claim_spent_and_blocks_replay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\n\
+                          Upgrade: websocket\r\n\
+                          Connection: Upgrade\r\n\r\n",
+                    )
+                    .await;
+                // Keep the socket open past the 1s exec timeout so the remote command times out.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("token");
+        std::fs::write(&tok, "test-token").unwrap();
+
+        let api = Arc::new(KubeApi::new(
+            format!("http://{addr}"),
+            &tok,
+            reqwest::Client::new(),
+        ));
+        let pods = Arc::new(PodRaiser::new(api.clone(), "workloads"));
+        let ledger = Arc::new(MemLedger::default());
+        let broker = ExecBroker::new(api, pods, ledger, vec!["workloads".into()]);
+
+        let now = Utc::now();
+        let err = broker
+            .run(&test_caller(), &test_req(), "appr-timeout-1", now)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.code, "exec_failed");
+
+        // Replaying the same approval_id must fail with approval_spent.
+        let replay_err = broker
+            .run(&test_caller(), &test_req(), "appr-timeout-1", now)
+            .await
+            .unwrap_err();
+        assert_eq!(replay_err.status, StatusCode::CONFLICT);
+        assert_eq!(replay_err.code, "approval_spent");
     }
 }

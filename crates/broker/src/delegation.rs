@@ -154,6 +154,15 @@ impl DelegationBroker {
                 "node and thread are required",
             ));
         }
+        let caller_thread = caller.thread.trim();
+        if caller_thread.is_empty() {
+            self.count("denied").await;
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "no_caller_thread",
+                "caller thread is required for delegation admission",
+            ));
+        }
         if !req.request_id.is_empty() && !is_valid_request_id(&req.request_id) {
             self.count("rejected").await;
             return Err(ApiError::new(
@@ -183,11 +192,7 @@ impl DelegationBroker {
                 format!("thread {:?} not found on node {:?}", req.thread, req.node),
             ));
         }
-        if !caller.thread.is_empty()
-            && ev.parent != caller.thread
-            && ev.root != caller.thread
-            && ev.thread != caller.thread
-        {
+        if ev.parent != caller_thread && ev.root != caller_thread && ev.thread != caller_thread {
             self.count("denied").await;
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -352,9 +357,23 @@ mod tests {
         // Wrong caller thread is denied.
         let alien_caller = PodCaller {
             thread: "unrelated-thread".to_string(),
-            ..caller
+            ..caller.clone()
         };
         let err = broker.admit(&alien_caller, &req2, now).await.unwrap_err();
         assert_eq!(err.code, "lineage_mismatch");
+
+        // Empty or whitespace caller thread is denied (cannot bypass lineage check).
+        for empty_thread in ["", "   "] {
+            let no_thread_caller = PodCaller {
+                thread: empty_thread.to_string(),
+                ..caller.clone()
+            };
+            let err = broker
+                .admit(&no_thread_caller, &req2, now)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.code, "no_caller_thread");
+        }
     }
 }

@@ -192,34 +192,23 @@ where
         }
         None => vec![thread_id.to_string()],
     };
+    if lineage.is_empty() {
+        return Err(format!("no approval source available for node {node:?}"));
+    }
     let mut merged: Vec<Answer> = Vec::new();
     let mut sources: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut any_ok = false;
-    let mut last_err: Option<String> = None;
 
     for tid in &lineage {
-        match failover
+        let ans = failover
             .answers_with_failover(node, tid, since, now, &settles)
-            .await
-        {
-            Ok(ans) => {
-                any_ok = true;
-                for a in &ans {
-                    sources.entry(a.id.clone()).or_insert_with(|| tid.clone());
-                }
-                merged = merge_answers(merged, ans);
-            }
-            Err(e) => {
-                last_err = Some(e);
-            }
+            .await?;
+        for a in &ans {
+            sources.entry(a.id.clone()).or_insert_with(|| tid.clone());
         }
+        merged = merge_answers(merged, ans);
     }
 
-    if any_ok {
-        Ok((lineage, merged, sources))
-    } else {
-        Err(last_err.unwrap_or_else(|| format!("no approval source available for node {node:?}")))
-    }
+    Ok((lineage, merged, sources))
 }
 
 /// Reads and merges approval answers across `thread_id` and all of its ancestor threads.
@@ -309,5 +298,73 @@ mod tests {
         assert_eq!(parent.as_deref(), Some("parent-t1"));
         assert_eq!(ans.len(), 1);
         assert_eq!(ans[0].id, "p-ans-1");
+    }
+
+    #[tokio::test]
+    async fn read_lineage_approvals_fails_closed_when_child_read_errors() {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+
+        let app = Router::new()
+            .route(
+                "/parent",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    if params.get("thread").map(String::as_str) == Some("child-t1") {
+                        Json(serde_json::json!({
+                            "found": true,
+                            "parent": "parent-t1"
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "found": false,
+                            "parent": ""
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/approvals",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    if params.get("thread").map(String::as_str) == Some("child-t1") {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": "child store failed" })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "found": true,
+                            "answers": [{
+                                "id": "p-allow-1",
+                                "question": "Allow 16G?",
+                                "label": "Allow 16G",
+                                "at": "2026-12-19T10:05:00Z",
+                                "byAgent": false
+                            }]
+                        })),
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut readers = HashMap::new();
+        readers.insert("node-a".to_string(), format!("http://{addr}"));
+        let fo = ApprovalFailover::new(None, readers, reqwest::Client::new());
+        let err = read_lineage_approvals_with_sources(
+            &fo,
+            "node-a",
+            "child-t1",
+            DateTime::<Utc>::UNIX_EPOCH,
+            Utc::now(),
+            |a| !a.is_empty(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("HTTP 500"), "got: {err}");
     }
 }

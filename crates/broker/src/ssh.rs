@@ -76,10 +76,10 @@ pub struct SshLeaseResponse {
     pub ca_public_key: String,
 }
 
-/// Deterministic POSIX username for a pod UID (`agent-<8 hex>`).
+/// Deterministic POSIX username for a pod UID (`agent-<10 hex>`).
 pub fn ssh_user_for(pod_uid: &str) -> String {
     let sum = Sha256::digest(pod_uid.as_bytes());
-    format!("agent-{}", &hex::encode(sum)[..8])
+    format!("agent-{}", &hex::encode(sum)[..10])
 }
 
 /// Deterministic non-system UID for a pod UID in `[20000, 60000)`.
@@ -313,6 +313,15 @@ impl SshBroker {
                 "publicKey is required",
             ));
         }
+        let approval_id = req.approval_id.trim();
+        if approval_id.is_empty() {
+            self.inc("bad_request");
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "approvalId is required",
+            ));
+        }
         let (nodes, mins) =
             validate_ssh_nodes(self.external_nodes.as_ref(), &req.nodes, req.minutes)?;
         let user = if nodes.len() == 1
@@ -327,22 +336,17 @@ impl SshBroker {
             .serial
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let expires_at = now + TimeDelta::minutes(mins as i64);
-        let approval = if req.approval_id.is_empty() {
-            req.request_id.as_str()
-        } else {
-            req.approval_id.as_str()
-        };
         let key_id = ssh_key_id(
             &user,
             &caller.thread,
             &caller.pod,
             &caller.session,
-            approval,
+            approval_id,
             expires_at.timestamp(),
             &nodes,
         );
 
-        let claim_id = format!("ssh:{}:{serial}", caller.uid);
+        let claim_id = format!("ssh:{approval_id}");
         let rec = SpentApproval {
             id: claim_id.clone(),
             use_kind: SSH_USE_KIND.to_string(),
@@ -730,7 +734,7 @@ mod tests {
         let u2 = ssh_user_for("pod-uid-abc");
         assert_eq!(u1, u2);
         assert!(u1.starts_with("agent-"));
-        assert_eq!(u1.len(), 14);
+        assert_eq!(u1.len(), 16);
 
         let uid = ssh_uid_for("pod-uid-abc");
         assert!((SSH_UID_BASE..SSH_UID_BASE + SSH_UID_SPAN).contains(&uid));
@@ -746,6 +750,82 @@ mod tests {
         );
         assert!(kid.starts_with("v1,u=agent-"));
         assert!(kid.ends_with(",n=node-a+node-b"));
+    }
+
+    #[tokio::test]
+    async fn lease_rejects_empty_approval_id_and_blocks_replay() {
+        use crate::ledger::MemLedger;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/sign",
+            post(|| async {
+                Json(SignResponse {
+                    ok: true,
+                    certificate: "ssh-ed25519-cert-v01@openssh.com AAAATEST".into(),
+                    error: String::new(),
+                })
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ledger = Arc::new(MemLedger::default());
+        let broker = SshBroker::new(
+            format!("http://{addr}"),
+            reqwest::Client::new(),
+            ledger,
+            None,
+            None,
+        );
+        let caller = PodCaller {
+            pod: "agent-1".into(),
+            uid: "pod-uid-1".into(),
+            session: "sess-1".into(),
+            node: "node-a".into(),
+            thread: "thread-1".into(),
+            machine: "node-a".into(),
+        };
+        let now = Utc::now();
+
+        // Empty and whitespace-only approval_id must be rejected.
+        for bad_id in ["", "   \t\n "] {
+            let req = SshLeaseRequest {
+                public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host".into(),
+                nodes: vec!["node-a".into()],
+                minutes: 15,
+                reason: "inspect host".into(),
+                request_id: "req-12345678".into(),
+                approval_id: bad_id.into(),
+            };
+            let err = broker.lease(&caller, &req, now).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "bad_request");
+        }
+
+        // First lease with a valid approval_id succeeds.
+        let req = SshLeaseRequest {
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host".into(),
+            nodes: vec!["node-a".into()],
+            minutes: 15,
+            reason: "inspect host".into(),
+            request_id: "req-12345678".into(),
+            approval_id: "appr-ssh-1".into(),
+        };
+        let resp = broker.lease(&caller, &req, now).await.unwrap();
+        assert_eq!(resp.grant.id, "ssh:appr-ssh-1");
+        assert!(resp.grant.user.starts_with("agent-"));
+        assert_eq!(resp.grant.user.len(), 16);
+
+        // Reusing the same approval_id must fail with approval_spent.
+        let err = broker.lease(&caller, &req, now).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "approval_spent");
     }
 
     #[test]

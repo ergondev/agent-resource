@@ -130,6 +130,19 @@ impl AccessRequest {
                 format!("access kind {:?} is not configured", self.kind),
             )
         })?;
+        if !kind.targets.is_empty() {
+            let target = self.target.trim();
+            if target.is_empty() || !kind.targets.iter().any(|t| t == target) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_target",
+                    format!(
+                        "target {:?} is not allowed for access kind {:?}",
+                        self.target, self.kind
+                    ),
+                ));
+            }
+        }
         if self.minutes < 0 || self.minutes > kind.max_minutes {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -329,7 +342,7 @@ impl AccessBroker {
         let mins = req.effective_minutes(kind);
         Ok(AccessEntry {
             kind: kind.name.clone(),
-            target: req.target.clone(),
+            target: req.target.trim().to_string(),
             granted_at: now,
             expires_at: now + TimeDelta::minutes(mins),
             approval: approval_digest.to_string(),
@@ -449,5 +462,40 @@ mod tests {
         );
         assert!(text.contains("agent_access_grants_issued_total{kind=\"metrics-scrape\"} 1"));
         assert!(text.contains("agent_access_grants_active{kind=\"metrics-scrape\"} 2"));
+    }
+
+    #[test]
+    fn validate_rejects_unallowed_or_missing_target_when_targets_configured() {
+        let broker = AccessBroker::new(vec![AccessKind::metrics_scrape(vec![
+            "metrics-a".into(),
+            "metrics-b".into(),
+        ])]);
+        let now = Utc::now();
+
+        let bad_req = AccessRequest {
+            kind: "metrics-scrape".into(),
+            target: "unallowed-target".into(),
+            minutes: 15,
+            reason: "scrape".into(),
+            request_id: String::new(),
+        };
+        let err = broker.build_entry(&bad_req, "digest", now).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "invalid_target");
+
+        let empty_req = AccessRequest {
+            target: "   ".into(),
+            ..bad_req.clone()
+        };
+        let err = broker.build_entry(&empty_req, "digest", now).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "invalid_target");
+
+        let ok_req = AccessRequest {
+            target: "metrics-a".into(),
+            ..bad_req
+        };
+        let entry = broker.build_entry(&ok_req, "digest", now).unwrap();
+        assert_eq!(entry.target, "metrics-a");
     }
 }

@@ -41,6 +41,16 @@ pub enum ExecK8sError {
     Protocol(String),
 }
 
+impl ExecK8sError {
+    /// Returns true only when execution failed strictly before the remote command could start.
+    pub fn failed_before_start(&self) -> bool {
+        matches!(
+            self,
+            Self::Url(_) | Self::Token(_) | Self::Tls(_) | Self::Upgrade(_)
+        )
+    }
+}
+
 fn contains_header_control_chars(s: &str) -> bool {
     s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }

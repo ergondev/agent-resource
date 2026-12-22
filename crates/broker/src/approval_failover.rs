@@ -276,16 +276,18 @@ impl ApprovalFailover {
         F: Fn(&[Answer]) -> bool,
     {
         let mut mirror_answers: Option<Vec<Answer>> = None;
+        let mut mirror_trusted = false;
         let fallback_reason: Option<FailoverReason>;
 
         if let Some(mirror) = &self.mirror {
             if mirror.has_source(node) {
                 match mirror.read_answers(node, thread_id, since).await {
                     Ok(res) => {
-                        if settles(&res.answers) {
+                        let stale = res.head_lag.is_some_and(|lag| lag > self.max_mirror_lag);
+                        if !stale && res.settled && settles(&res.answers) {
                             return Ok(res.answers);
                         }
-                        let stale = res.head_lag.is_some_and(|lag| lag > self.max_mirror_lag);
+                        mirror_trusted = !stale && res.settled;
                         mirror_answers = Some(res.answers);
                         fallback_reason = Some(if stale {
                             FailoverReason::MirrorStale
@@ -315,14 +317,19 @@ impl ApprovalFailover {
                         });
                     }
                     Err(reader_err) => {
-                        if let Some(m_ans) = mirror_answers {
+                        if mirror_trusted && let Some(m_ans) = mirror_answers {
                             return Ok(m_ans);
                         }
                         return Err(reader_err);
                     }
                 }
-            } else if let Some(m_ans) = mirror_answers {
+            } else if mirror_trusted && let Some(m_ans) = mirror_answers {
                 return Ok(m_ans);
+            } else if !mirror_trusted && mirror_answers.is_some() {
+                return Err(format!(
+                    "approval mirror for node {node:?} is {} and no approval reader is configured",
+                    reason.as_str()
+                ));
             }
         }
 
@@ -499,6 +506,108 @@ mod tests {
             .unwrap();
         assert_eq!(ans.len(), 1);
         assert_eq!(ans[0].id, "m-1");
+    }
+
+    #[tokio::test]
+    async fn stale_or_unsettled_mirror_allow_is_rejected_and_falls_back_to_reader() {
+        let at_allow = DateTime::parse_from_rfc3339("2026-12-19T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let since = DateTime::parse_from_rfc3339("2026-12-19T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // 1. Stale mirror with Allow and no reader must fail closed.
+        let stale_mirror = Arc::new(InMemoryApprovalMirror::new());
+        stale_mirror
+            .insert_answers(
+                "node-a",
+                "thread-1",
+                vec![Answer {
+                    id: "m-allow".into(),
+                    question: "Allow 16G?".into(),
+                    label: "Allow 16G".into(),
+                    at: at_allow,
+                    by_agent: false,
+                }],
+            )
+            .await;
+        stale_mirror
+            .set_head_lag("node-a", DEFAULT_MIRROR_MAX_LAG + Duration::from_secs(5))
+            .await;
+        let fo_no_reader = ApprovalFailover::new(
+            Some(stale_mirror.clone()),
+            HashMap::new(),
+            reqwest::Client::new(),
+        );
+        let err = fo_no_reader
+            .answers_with_failover("node-a", "thread-1", since, Utc::now(), |a| !a.is_empty())
+            .await
+            .unwrap_err();
+        assert!(err.contains("mirror_stale"), "got: {err}");
+
+        // 2. Unsettled mirror with Allow and no reader must fail closed.
+        let unsettled_mirror = Arc::new(InMemoryApprovalMirror::new());
+        unsettled_mirror
+            .insert_answers(
+                "node-a",
+                "thread-1",
+                vec![Answer {
+                    id: "m-allow".into(),
+                    question: "Allow 16G?".into(),
+                    label: "Allow 16G".into(),
+                    at: at_allow,
+                    by_agent: false,
+                }],
+            )
+            .await;
+        unsettled_mirror.set_settled("node-a", false).await;
+        let fo_unsettled = ApprovalFailover::new(
+            Some(unsettled_mirror),
+            HashMap::new(),
+            reqwest::Client::new(),
+        );
+        let err = fo_unsettled
+            .answers_with_failover("node-a", "thread-1", since, Utc::now(), |a| !a.is_empty())
+            .await
+            .unwrap_err();
+        assert!(err.contains("mirror_unsettled"), "got: {err}");
+
+        // 3. Stale mirror with Allow falls back to reader so a newer Deny is not bypassed.
+        let app = Router::new().route(
+            "/approvals",
+            get(|| async {
+                Json(serde_json::json!({
+                    "found": true,
+                    "answers": [{
+                        "id": "r-deny",
+                        "question": "Allow 16G?",
+                        "label": "Deny",
+                        "at": "2026-12-19T10:06:00Z",
+                        "byAgent": false
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut readers = HashMap::new();
+        readers.insert("node-a".to_string(), format!("http://{addr}"));
+        let fo_with_reader =
+            ApprovalFailover::new(Some(stale_mirror), readers, reqwest::Client::new());
+        let ans = fo_with_reader
+            .answers_with_failover("node-a", "thread-1", since, Utc::now(), |a| !a.is_empty())
+            .await
+            .unwrap();
+        assert_eq!(ans.len(), 2);
+        assert_eq!(ans[1].id, "r-deny");
+        assert_eq!(ans[1].label, "Deny");
+        let metrics = fo_with_reader.render_metrics().await;
+        assert!(metrics.contains("reason=\"mirror_stale\""));
     }
 
     #[tokio::test]
