@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.sha }}")
+          elif [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" || -z "${{ github.event.before }}" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            CHANGED=$(git diff --name-only "${{ github.event.before }}..${{ github.sha }}")
+          fi
+
+          if grep -Eq '^(Cargo\.toml|Cargo\.lock|crates/|\.github/workflows/ci\.yml)' <<< "$CHANGED"; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  hygiene:
+    name: Public repo hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check public repository hygiene
+        shell: bash
+        env:
+          HYGIENE_DENY_REGEX: ${{ vars.HYGIENE_DENY_REGEX }}
+        run: |
+          set -euo pipefail
+          GENERIC_PATTERN='(/home/[a-zA-Z0-9._-]+/|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|://[A-Za-z0-9._-]+\.(internal|local)\b|[A-Za-z0-9-]+\.(internal|local):[0-9]+)'
+          if git ls-files -z -- ':!.github/workflows/ci.yml' | xargs -0 grep -En "$GENERIC_PATTERN"; then
+            echo "::error::Disallowed path, private key header, or internal endpoint detected in tracked files."
+            exit 1
+          fi
+          if [[ -n "${HYGIENE_DENY_REGEX:-}" ]]; then
+            set +e
+            rg -n --hidden --glob '!.git' --glob '!.github/workflows/ci.yml' -- "$HYGIENE_DENY_REGEX" .
+            rc=$?
+            set -e
+            if [[ "$rc" -eq 0 ]]; then
+              echo "::error::Custom hygiene deny pattern matched in tracked files."
+              exit 1
+            elif [[ "$rc" -ne 1 ]]; then
+              echo "::error::Hygiene regex check failed with exit code $rc."
+              exit "$rc"
+            fi
+          fi
+
+  rust:
+    name: Rust fmt, clippy, and test
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy (no default features)
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
+      - name: Test (all features)
+        run: cargo test --workspace --all-features
+
+      - name: Test (no default features)
+        run: cargo test --workspace --no-default-features
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, hygiene, rust]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ needs.changes.result }}" != "success" ]]; then
+            echo "changes job failed: ${{ needs.changes.result }}"
+            exit 1
+          fi
+          if [[ "${{ needs.hygiene.result }}" != "success" ]]; then
+            echo "hygiene job failed: ${{ needs.hygiene.result }}"
+            exit 1
+          fi
+          if [[ "${{ needs.rust.result }}" != "success" && "${{ needs.rust.result }}" != "skipped" ]]; then
+            echo "rust job failed: ${{ needs.rust.result }}"
+            exit 1
+          fi
