@@ -1,0 +1,862 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+
+use agent_resource_core::kube::{KubeApi, KubeError};
+
+use crate::ledger::label_value;
+
+pub const THREAD_GRANT_PREFIX: &str = "tgrant-";
+pub const THREAD_GRANT_LABEL_STATE: &str = "agent-resource.ergon.dev/thread-grant";
+pub const THREAD_GRANT_LABEL_KIND: &str = "agent-resource.ergon.dev/grant-kind";
+pub const THREAD_GRANT_LABEL_THREAD: &str = "agent-resource.ergon.dev/thread-hash";
+pub const THREAD_GRANT_LABEL_NS: &str = "agent-resource.ergon.dev/grant-ns";
+pub const THREAD_GRANT_ANNOTATION: &str = "agent-resource.ergon.dev/thread-grant-data";
+
+/// Inheritance scope for a durable thread grant.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum GrantScope {
+    /// Covers the owning thread and all descendant child threads whose verified lineage
+    /// contains `owner_thread`.
+    ThreadTree,
+    /// Covers only pods whose own verified thread equals `owner_thread` (enables pod-restart
+    /// survival across new pod UIDs while preserving child isolation).
+    SameThread,
+}
+
+/// Durable, credential-free authorization payload persisted across pod and broker restarts.
+///
+/// Never stores private keys, signed certificates, database passwords, or secret values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ThreadGrantPayload {
+    /// Memory and/or CPU raise ceiling approved for a thread tree.
+    PodRaise {
+        #[serde(
+            rename = "memoryBytes",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        memory_bytes: Option<u64>,
+        #[serde(rename = "cpuMilli", default, skip_serializing_if = "Option::is_none")]
+        cpu_milli: Option<u64>,
+    },
+    /// Access grant (`metrics-scrape` or `db-read`) re-attached with its original expiry.
+    Access {
+        #[serde(rename = "accessKind")]
+        access_kind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        target: String,
+    },
+    /// SSH authorization metadata (targets and original expiry only; fresh certs are minted
+    /// for each pod's own keypair and UID).
+    Ssh {
+        nodes: Vec<String>,
+        #[serde(rename = "totalMinutes")]
+        total_minutes: u64,
+    },
+}
+
+impl ThreadGrantPayload {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::PodRaise { .. } => "pod-raise",
+            Self::Access { .. } => "access",
+            Self::Ssh { .. } => "ssh",
+        }
+    }
+
+    pub fn key_suffix(&self) -> String {
+        match self {
+            Self::PodRaise { .. } => "pod-raise".to_string(),
+            Self::Access {
+                access_kind,
+                target,
+            } => format!("access:{access_kind}:{target}"),
+            Self::Ssh { .. } => "ssh".to_string(),
+        }
+    }
+}
+
+/// One durable grant record keyed by `(namespace, owner_thread, payload kind/target)` rather
+/// than an ephemeral pod UID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadGrant {
+    pub id: String,
+    pub namespace: String,
+    #[serde(rename = "ownerThread")]
+    pub owner_thread: String,
+    #[serde(
+        rename = "rootThread",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub root_thread: String,
+    pub scope: GrantScope,
+    pub payload: ThreadGrantPayload,
+    #[serde(
+        rename = "approvalId",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub approval_id: String,
+    #[serde(
+        rename = "approvedBy",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub approved_by: String,
+    #[serde(rename = "grantedAt")]
+    pub granted_at: DateTime<Utc>,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(rename = "revokedAt", default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl ThreadGrant {
+    /// Computes the deterministic grant id for `(namespace, owner_thread, payload)`.
+    pub fn deterministic_id(
+        namespace: &str,
+        owner_thread: &str,
+        payload: &ThreadGrantPayload,
+    ) -> String {
+        format!(
+            "{}:{}:{}",
+            namespace.trim(),
+            owner_thread.trim(),
+            payload.key_suffix()
+        )
+    }
+
+    /// Returns true while this grant is neither revoked nor expired at `now`.
+    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+        !self.revoked && self.expires_at > now
+    }
+
+    /// Returns true if a pod with verified `lineage` (`[caller_thread, parent, ..., root]`)
+    /// is authorized to inherit this grant under its `scope`.
+    pub fn matches_lineage(&self, lineage: &[String]) -> bool {
+        let Some(caller_thread) = lineage.first() else {
+            return false;
+        };
+        if self.owner_thread.trim().is_empty() {
+            return false;
+        }
+        match self.scope {
+            GrantScope::ThreadTree => lineage.iter().any(|t| t == &self.owner_thread),
+            GrantScope::SameThread => caller_thread == &self.owner_thread,
+        }
+    }
+}
+
+/// Deterministic Kubernetes Lease name for a grant id (`tgrant-<sha256[:32]>`).
+pub fn grant_lease_name(id: &str) -> String {
+    let sum = Sha256::digest(id.as_bytes());
+    format!("{THREAD_GRANT_PREFIX}{}", &hex::encode(sum)[..32])
+}
+
+/// Deterministic 16-hex-char label value for indexing grants by `owner_thread`.
+pub fn thread_hash(owner_thread: &str) -> String {
+    let sum = Sha256::digest(owner_thread.as_bytes());
+    hex::encode(sum)[..16].to_string()
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ThreadGrantError {
+    #[error("kubernetes error: {0}")]
+    Kube(#[from] KubeError),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Durable store for thread-scoped grants (backed by Kubernetes Leases or an in-memory map).
+#[async_trait]
+pub trait ThreadGrantStore: Send + Sync {
+    async fn upsert(&self, grant: ThreadGrant) -> Result<(), ThreadGrantError>;
+    async fn get(&self, id: &str) -> Result<Option<ThreadGrant>, ThreadGrantError>;
+    async fn revoke(&self, id: &str) -> Result<bool, ThreadGrantError>;
+    async fn list_for_thread(
+        &self,
+        namespace: &str,
+        owner_thread: &str,
+    ) -> Result<Vec<ThreadGrant>, ThreadGrantError>;
+    async fn sweep(&self, now: DateTime<Utc>) -> Result<usize, ThreadGrantError>;
+}
+
+/// Returns all active, unexpired grants in `namespace` matching the caller's verified `lineage`.
+pub async fn active_grants_for_lineage(
+    store: &dyn ThreadGrantStore,
+    namespace: &str,
+    lineage: &[String],
+    now: DateTime<Utc>,
+) -> Result<Vec<ThreadGrant>, ThreadGrantError> {
+    if lineage.is_empty() || namespace.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tid in lineage {
+        let trimmed = tid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let grants = store.list_for_thread(namespace, trimmed).await?;
+        for g in grants {
+            if g.namespace == namespace
+                && g.is_active(now)
+                && g.matches_lineage(lineage)
+                && seen.insert(g.id.clone())
+            {
+                out.push(g);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Aggregated effective memory/CPU raise ceiling from active `PodRaise` grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveRaiseGrant {
+    pub memory_bytes: Option<u64>,
+    pub cpu_milli: Option<u64>,
+    pub owner_thread: String,
+    pub granted_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub approval_id: String,
+    pub approved_by: String,
+}
+
+/// Computes the highest active `PodRaise` memory/CPU ceiling across `grants`.
+pub fn effective_raise_for_grants(grants: &[ThreadGrant]) -> Option<EffectiveRaiseGrant> {
+    let mut max_mem: Option<u64> = None;
+    let mut max_cpu: Option<u64> = None;
+    let mut best_owner = String::new();
+    let mut latest_granted: Option<DateTime<Utc>> = None;
+    let mut latest_expires: Option<DateTime<Utc>> = None;
+    let mut best_approval = String::new();
+    let mut best_approved_by = String::new();
+
+    for g in grants {
+        if let ThreadGrantPayload::PodRaise {
+            memory_bytes,
+            cpu_milli,
+        } = g.payload
+        {
+            if let Some(m) = memory_bytes
+                && m > 0
+            {
+                max_mem = Some(max_mem.map_or(m, |cur| cur.max(m)));
+            }
+            if let Some(c) = cpu_milli
+                && c > 0
+            {
+                max_cpu = Some(max_cpu.map_or(c, |cur| cur.max(c)));
+            }
+            if latest_granted.is_none_or(|cur| g.granted_at >= cur) {
+                latest_granted = Some(g.granted_at);
+                latest_expires = Some(g.expires_at);
+                best_owner = g.owner_thread.clone();
+                best_approval = g.approval_id.clone();
+                best_approved_by = g.approved_by.clone();
+            }
+        }
+    }
+
+    if max_mem.is_none() && max_cpu.is_none() {
+        return None;
+    }
+    Some(EffectiveRaiseGrant {
+        memory_bytes: max_mem,
+        cpu_milli: max_cpu,
+        owner_thread: best_owner,
+        granted_at: latest_granted?,
+        expires_at: latest_expires?,
+        approval_id: best_approval,
+        approved_by: best_approved_by,
+    })
+}
+
+/// Returns `Some(EffectiveRaiseGrant)` if the active `PodRaise` grants cover the requested
+/// `(need_mem_bytes, need_cpu_milli)`.
+pub fn grants_cover_raise(
+    grants: &[ThreadGrant],
+    need_mem_bytes: Option<u64>,
+    need_cpu_milli: Option<u64>,
+) -> Option<EffectiveRaiseGrant> {
+    let eff = effective_raise_for_grants(grants)?;
+    if let Some(need_mem) = need_mem_bytes
+        && need_mem > 0
+        && eff.memory_bytes.is_none_or(|m| m < need_mem)
+    {
+        return None;
+    }
+    if let Some(need_cpu) = need_cpu_milli
+        && need_cpu > 0
+        && eff.cpu_milli.is_none_or(|c| c < need_cpu)
+    {
+        return None;
+    }
+    Some(eff)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LeaseObj {
+    #[serde(rename = "apiVersion", default = "lease_api_ver")]
+    api_version: String,
+    #[serde(default = "lease_kind")]
+    kind: String,
+    metadata: LeaseMeta,
+    #[serde(default)]
+    spec: serde_json::Value,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LeaseMeta {
+    name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    namespace: String,
+    #[serde(
+        rename = "resourceVersion",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    resource_version: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    labels: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    annotations: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LeaseList {
+    #[serde(default)]
+    items: Vec<LeaseObj>,
+}
+
+fn lease_api_ver() -> String {
+    "coordination.k8s.io/v1".to_string()
+}
+
+fn lease_kind() -> String {
+    "Lease".to_string()
+}
+
+/// Configurable Kubernetes label and annotation keys for `KubeThreadGrantStore`.
+#[derive(Debug, Clone)]
+pub struct ThreadGrantLabels {
+    pub state: String,
+    pub kind: String,
+    pub thread: String,
+    pub ns: String,
+    pub data_annotation: String,
+}
+
+impl Default for ThreadGrantLabels {
+    fn default() -> Self {
+        Self {
+            state: THREAD_GRANT_LABEL_STATE.to_string(),
+            kind: THREAD_GRANT_LABEL_KIND.to_string(),
+            thread: THREAD_GRANT_LABEL_THREAD.to_string(),
+            ns: THREAD_GRANT_LABEL_NS.to_string(),
+            data_annotation: THREAD_GRANT_ANNOTATION.to_string(),
+        }
+    }
+}
+
+impl ThreadGrantLabels {
+    pub fn from_prefix(prefix: &str) -> Self {
+        let p = prefix.trim().trim_end_matches('/');
+        Self {
+            state: format!("{p}/thread-grant"),
+            kind: format!("{p}/grant-kind"),
+            thread: format!("{p}/thread-hash"),
+            ns: format!("{p}/grant-ns"),
+            data_annotation: format!("{p}/thread-grant-data"),
+        }
+    }
+}
+
+/// Kubernetes Lease-backed durable thread grant store.
+///
+/// Reuses the broker's existing `coordination.k8s.io/leases` RBAC in `ledger_namespace`.
+#[derive(Clone)]
+pub struct KubeThreadGrantStore {
+    api: KubeApi,
+    namespace: String,
+    timeout: Duration,
+    labels: ThreadGrantLabels,
+}
+
+impl KubeThreadGrantStore {
+    pub fn new(api: KubeApi, namespace: impl Into<String>) -> Self {
+        Self {
+            api,
+            namespace: namespace.into(),
+            timeout: Duration::from_secs(10),
+            labels: ThreadGrantLabels::default(),
+        }
+    }
+
+    pub fn with_label_prefix(mut self, prefix: &str) -> Self {
+        self.labels = ThreadGrantLabels::from_prefix(prefix);
+        self
+    }
+
+    fn lease_path(&self, name: &str) -> String {
+        format!(
+            "/apis/coordination.k8s.io/v1/namespaces/{}/leases/{name}",
+            self.namespace
+        )
+    }
+
+    fn collection_path(&self) -> String {
+        format!(
+            "/apis/coordination.k8s.io/v1/namespaces/{}/leases",
+            self.namespace
+        )
+    }
+
+    fn build_lease(
+        &self,
+        grant: &ThreadGrant,
+        resource_version: String,
+    ) -> Result<LeaseObj, ThreadGrantError> {
+        let mut labels = HashMap::new();
+        labels.insert(
+            self.labels.state.clone(),
+            if grant.revoked {
+                "revoked".to_string()
+            } else {
+                "active".to_string()
+            },
+        );
+        labels.insert(
+            self.labels.kind.clone(),
+            grant.payload.kind_label().to_string(),
+        );
+        labels.insert(self.labels.thread.clone(), thread_hash(&grant.owner_thread));
+        let ns_label = label_value(&grant.namespace);
+        if !ns_label.is_empty() {
+            labels.insert(self.labels.ns.clone(), ns_label);
+        }
+
+        let mut annotations = HashMap::new();
+        annotations.insert(
+            self.labels.data_annotation.clone(),
+            serde_json::to_string(grant)?,
+        );
+        Ok(LeaseObj {
+            api_version: lease_api_ver(),
+            kind: lease_kind(),
+            metadata: LeaseMeta {
+                name: grant_lease_name(&grant.id),
+                namespace: self.namespace.clone(),
+                resource_version,
+                labels,
+                annotations,
+            },
+            spec: serde_json::json!({}),
+        })
+    }
+}
+
+#[async_trait]
+impl ThreadGrantStore for KubeThreadGrantStore {
+    async fn upsert(&self, grant: ThreadGrant) -> Result<(), ThreadGrantError> {
+        let name = grant_lease_name(&grant.id);
+        match self
+            .api
+            .do_json::<(), LeaseObj>(
+                Method::GET,
+                &self.lease_path(&name),
+                None,
+                None,
+                Some(self.timeout),
+            )
+            .await
+        {
+            Ok(existing) => {
+                let lease = self.build_lease(&grant, existing.metadata.resource_version)?;
+                self.api
+                    .do_empty(
+                        Method::PUT,
+                        &self.lease_path(&name),
+                        Some("application/json"),
+                        Some(&lease),
+                        Some(self.timeout),
+                    )
+                    .await?;
+                Ok(())
+            }
+            Err(e) if e.is_status(404) => {
+                let lease = self.build_lease(&grant, String::new())?;
+                match self
+                    .api
+                    .do_empty(
+                        Method::POST,
+                        &self.collection_path(),
+                        Some("application/json"),
+                        Some(&lease),
+                        Some(self.timeout),
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(ce) if ce.is_status(409) => {
+                        let existing: LeaseObj = self
+                            .api
+                            .do_json::<(), LeaseObj>(
+                                Method::GET,
+                                &self.lease_path(&name),
+                                None,
+                                None,
+                                Some(self.timeout),
+                            )
+                            .await?;
+                        let updated =
+                            self.build_lease(&grant, existing.metadata.resource_version)?;
+                        self.api
+                            .do_empty(
+                                Method::PUT,
+                                &self.lease_path(&name),
+                                Some("application/json"),
+                                Some(&updated),
+                                Some(self.timeout),
+                            )
+                            .await?;
+                        Ok(())
+                    }
+                    Err(e) => Err(ThreadGrantError::Kube(e)),
+                }
+            }
+            Err(e) => Err(ThreadGrantError::Kube(e)),
+        }
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<ThreadGrant>, ThreadGrantError> {
+        match self
+            .api
+            .do_json::<(), LeaseObj>(
+                Method::GET,
+                &self.lease_path(&grant_lease_name(id)),
+                None,
+                None,
+                Some(self.timeout),
+            )
+            .await
+        {
+            Ok(lease) => {
+                let Some(raw) = lease.metadata.annotations.get(&self.labels.data_annotation) else {
+                    return Ok(None);
+                };
+                Ok(Some(serde_json::from_str(raw)?))
+            }
+            Err(e) if e.is_status(404) => Ok(None),
+            Err(e) => Err(ThreadGrantError::Kube(e)),
+        }
+    }
+
+    async fn revoke(&self, id: &str) -> Result<bool, ThreadGrantError> {
+        match self
+            .api
+            .do_empty::<()>(
+                Method::DELETE,
+                &self.lease_path(&grant_lease_name(id)),
+                None,
+                None,
+                Some(self.timeout),
+            )
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(e) if e.is_status(404) => Ok(false),
+            Err(e) => Err(ThreadGrantError::Kube(e)),
+        }
+    }
+
+    async fn list_for_thread(
+        &self,
+        namespace: &str,
+        owner_thread: &str,
+    ) -> Result<Vec<ThreadGrant>, ThreadGrantError> {
+        let th = thread_hash(owner_thread);
+        let selector = format!("{}=active,{}={th}", self.labels.state, self.labels.thread);
+        let path = format!("{}?labelSelector={selector}", self.collection_path());
+        let list: LeaseList = self
+            .api
+            .do_json::<(), LeaseList>(Method::GET, &path, None, None, Some(self.timeout))
+            .await?;
+        let mut out = Vec::new();
+        for item in list.items {
+            if let Some(raw) = item.metadata.annotations.get(&self.labels.data_annotation)
+                && let Ok(grant) = serde_json::from_str::<ThreadGrant>(raw)
+                && grant.namespace == namespace
+                && grant.owner_thread == owner_thread
+            {
+                out.push(grant);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn sweep(&self, now: DateTime<Utc>) -> Result<usize, ThreadGrantError> {
+        let path = format!(
+            "{}?labelSelector={}",
+            self.collection_path(),
+            self.labels.state
+        );
+        let list: LeaseList = self
+            .api
+            .do_json::<(), LeaseList>(Method::GET, &path, None, None, Some(self.timeout))
+            .await?;
+        let mut removed = 0;
+        for item in list.items {
+            if let Some(raw) = item.metadata.annotations.get(&self.labels.data_annotation)
+                && let Ok(grant) = serde_json::from_str::<ThreadGrant>(raw)
+                && !grant.is_active(now)
+            {
+                match self
+                    .api
+                    .do_empty::<()>(
+                        Method::DELETE,
+                        &self.lease_path(&item.metadata.name),
+                        None,
+                        None,
+                        Some(self.timeout),
+                    )
+                    .await
+                {
+                    Ok(()) => removed += 1,
+                    Err(e) if e.is_status(404) => {}
+                    Err(e) => return Err(ThreadGrantError::Kube(e)),
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// In-memory thread grant store for unit tests and local development.
+#[derive(Clone, Default)]
+pub struct MemThreadGrantStore {
+    grants: Arc<Mutex<HashMap<String, ThreadGrant>>>,
+}
+
+#[async_trait]
+impl ThreadGrantStore for MemThreadGrantStore {
+    async fn upsert(&self, grant: ThreadGrant) -> Result<(), ThreadGrantError> {
+        self.grants.lock().await.insert(grant.id.clone(), grant);
+        Ok(())
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<ThreadGrant>, ThreadGrantError> {
+        Ok(self.grants.lock().await.get(id).cloned())
+    }
+
+    async fn revoke(&self, id: &str) -> Result<bool, ThreadGrantError> {
+        Ok(self.grants.lock().await.remove(id).is_some())
+    }
+
+    async fn list_for_thread(
+        &self,
+        namespace: &str,
+        owner_thread: &str,
+    ) -> Result<Vec<ThreadGrant>, ThreadGrantError> {
+        Ok(self
+            .grants
+            .lock()
+            .await
+            .values()
+            .filter(|g| g.namespace == namespace && g.owner_thread == owner_thread)
+            .cloned()
+            .collect())
+    }
+
+    async fn sweep(&self, now: DateTime<Utc>) -> Result<usize, ThreadGrantError> {
+        let mut map = self.grants.lock().await;
+        let before = map.len();
+        map.retain(|_, g| g.is_active(now));
+        Ok(before - map.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+
+    fn sample_raise(
+        ns: &str,
+        owner_thread: &str,
+        mem_gib: u64,
+        expires_at: DateTime<Utc>,
+    ) -> ThreadGrant {
+        let payload = ThreadGrantPayload::PodRaise {
+            memory_bytes: Some(mem_gib * (1 << 30)),
+            cpu_milli: None,
+        };
+        ThreadGrant {
+            id: ThreadGrant::deterministic_id(ns, owner_thread, &payload),
+            namespace: ns.to_string(),
+            owner_thread: owner_thread.to_string(),
+            root_thread: owner_thread.to_string(),
+            scope: GrantScope::ThreadTree,
+            payload,
+            approval_id: "ans-1".to_string(),
+            approved_by: "owner".to_string(),
+            granted_at: expires_at - TimeDelta::hours(1),
+            expires_at,
+            revoked: false,
+            revoked_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_tree_grant_inherited_by_children_and_rejects_unrelated_or_other_ns() {
+        let store = MemThreadGrantStore::default();
+        let now = Utc::now();
+        let grant = sample_raise("agent-workloads", "root-1", 16, now + TimeDelta::hours(24));
+        store.upsert(grant).await.unwrap();
+
+        // Root thread matches.
+        let root_hits =
+            active_grants_for_lineage(&store, "agent-workloads", &["root-1".into()], now)
+                .await
+                .unwrap();
+        assert_eq!(root_hits.len(), 1);
+
+        // Child and grandchild threads inherit root grant.
+        let child_hits = active_grants_for_lineage(
+            &store,
+            "agent-workloads",
+            &["grandchild-1".into(), "child-1".into(), "root-1".into()],
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(child_hits.len(), 1);
+        assert!(grants_cover_raise(&child_hits, Some(16 << 30), None).is_some());
+        assert!(grants_cover_raise(&child_hits, Some(24 << 30), None).is_none());
+
+        // Unrelated thread is rejected.
+        let unrelated =
+            active_grants_for_lineage(&store, "agent-workloads", &["other-thread".into()], now)
+                .await
+                .unwrap();
+        assert!(unrelated.is_empty());
+
+        // Different namespace is rejected.
+        let wrong_ns = active_grants_for_lineage(
+            &store,
+            "other-ns",
+            &["child-1".into(), "root-1".into()],
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(wrong_ns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_thread_scope_survives_restart_but_isolates_children() {
+        let store = MemThreadGrantStore::default();
+        let now = Utc::now();
+        let payload = ThreadGrantPayload::Ssh {
+            nodes: vec!["node-a".into()],
+            total_minutes: 15,
+        };
+        let grant = ThreadGrant {
+            id: ThreadGrant::deterministic_id("agent-workloads", "root-1", &payload),
+            namespace: "agent-workloads".into(),
+            owner_thread: "root-1".into(),
+            root_thread: "root-1".into(),
+            scope: GrantScope::SameThread,
+            payload,
+            approval_id: "ans-ssh".into(),
+            approved_by: "owner".into(),
+            granted_at: now - TimeDelta::minutes(2),
+            expires_at: now + TimeDelta::minutes(13),
+            revoked: false,
+            revoked_at: None,
+        };
+        store.upsert(grant).await.unwrap();
+
+        // Same thread (e.g., restarted pod with new UID) matches.
+        let same = active_grants_for_lineage(&store, "agent-workloads", &["root-1".into()], now)
+            .await
+            .unwrap();
+        assert_eq!(same.len(), 1);
+
+        // Child thread does NOT inherit SameThread SSH grant.
+        let child = active_grants_for_lineage(
+            &store,
+            "agent-workloads",
+            &["child-1".into(), "root-1".into()],
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(child.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expiry_revocation_and_sweep_work_cleanly() {
+        let store = MemThreadGrantStore::default();
+        let now = Utc::now();
+
+        let active = sample_raise(
+            "agent-workloads",
+            "t-active",
+            16,
+            now + TimeDelta::minutes(30),
+        );
+        let expired = sample_raise(
+            "agent-workloads",
+            "t-expired",
+            16,
+            now - TimeDelta::seconds(1),
+        );
+        store.upsert(active.clone()).await.unwrap();
+        store.upsert(expired.clone()).await.unwrap();
+
+        assert!(
+            active_grants_for_lineage(&store, "agent-workloads", &["t-expired".into()], now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.sweep(now).await.unwrap(), 1);
+        assert!(store.get(&expired.id).await.unwrap().is_none());
+        assert!(store.get(&active.id).await.unwrap().is_some());
+
+        assert!(store.revoke(&active.id).await.unwrap());
+        assert!(!store.revoke(&active.id).await.unwrap());
+        assert!(
+            active_grants_for_lineage(&store, "agent-workloads", &["t-active".into()], now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn lease_name_and_thread_hash_are_valid_k8s_identifiers() {
+        let name = grant_lease_name("agent-workloads:thread-1:pod-raise");
+        assert!(name.starts_with(THREAD_GRANT_PREFIX));
+        assert_eq!(name.len(), THREAD_GRANT_PREFIX.len() + 32);
+        let th = thread_hash("thread-1");
+        assert_eq!(th.len(), 16);
+        assert!(th.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+}
