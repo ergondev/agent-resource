@@ -1,0 +1,45 @@
+[package]
+name = "agent-resource-core"
+description = "Core cgroup v2, memory/CPU headroom governance, and host resource safety primitives for autonomous agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["kube", "t3-state", "herdr"]
+kube = [
+    "dep:base64",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:tokio",
+    "dep:x509-parser",
+]
+t3-state = ["dep:rusqlite", "dep:sha2", "dep:url"]
+herdr = []
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["net", "time", "fs", "sync"], optional = true }
+url = { version = "2", optional = true }
+x509-parser = { version = "0.17", optional = true }
+
+[dev-dependencies]
+axum = "0.8"
+rcgen = "0.13"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
