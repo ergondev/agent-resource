@@ -326,6 +326,8 @@ pub struct LanEgressGrantRequest {
     pub reason: String,
     #[serde(rename = "requestId", default)]
     pub request_id: String,
+    #[serde(rename = "approvalId", alias = "approval_id", default)]
+    pub approval_id: String,
 }
 
 /// Validated, canonicalized LAN egress grant parameters.
@@ -1297,6 +1299,7 @@ mod tests {
             minutes: 0,
             reason: "ADB debug on Android TV".into(),
             request_id: "req-12345678".into(),
+            approval_id: String::new(),
         }
         .validate(&cfg)
         .unwrap();
@@ -1310,6 +1313,7 @@ mod tests {
             minutes: 30,
             reason: "test".into(),
             request_id: String::new(),
+            approval_id: String::new(),
         }
         .validate(&cfg)
         .unwrap_err();
@@ -1322,6 +1326,7 @@ mod tests {
             minutes: 30,
             reason: "test".into(),
             request_id: String::new(),
+            approval_id: String::new(),
         }
         .validate(&cfg)
         .unwrap_err();
@@ -1334,6 +1339,7 @@ mod tests {
             minutes: 121,
             reason: "test".into(),
             request_id: String::new(),
+            approval_id: String::new(),
         }
         .validate(&cfg)
         .unwrap_err();
@@ -1346,6 +1352,7 @@ mod tests {
             minutes: 30,
             reason: "   ".into(),
             request_id: String::new(),
+            approval_id: String::new(),
         }
         .validate(&cfg)
         .unwrap_err();
@@ -1358,6 +1365,7 @@ mod tests {
             minutes: 30,
             reason: "test".into(),
             request_id: String::new(),
+            approval_id: String::new(),
         }
         .validate(&cfg)
         .unwrap_err();

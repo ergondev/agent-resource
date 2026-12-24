@@ -60,7 +60,7 @@ pub struct SshLeaseRequest {
     pub reason: String,
     #[serde(rename = "requestId", default)]
     pub request_id: String,
-    #[serde(rename = "approvalId", default)]
+    #[serde(rename = "approvalId", alias = "approval_id", default)]
     pub approval_id: String,
 }
 

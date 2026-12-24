@@ -138,6 +138,8 @@ pub struct AccessRequest {
     pub reason: String,
     #[serde(rename = "requestId", default)]
     pub request_id: String,
+    #[serde(rename = "approvalId", alias = "approval_id", default)]
+    pub approval_id: String,
 }
 
 impl AccessRequest {
@@ -507,6 +509,7 @@ mod tests {
             minutes: 15,
             reason: "scrape".into(),
             request_id: String::new(),
+            approval_id: String::new(),
         };
         let err = broker.build_entry(&bad_req, "digest", now).unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);

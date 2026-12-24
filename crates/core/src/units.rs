@@ -135,6 +135,15 @@ pub fn parse_size(input: &str) -> Result<Bytes, UnitError> {
     }
     let mult =
         size_suffix_mult(suffix).ok_or_else(|| UnitError::InvalidSizeUnit(input.to_string()))?;
+    if mult == 1 && !num.contains('.') {
+        let v: u64 = num
+            .parse()
+            .map_err(|_| UnitError::InvalidSize(input.to_string()))?;
+        if v == INFINITY {
+            return Err(UnitError::SizeTooLarge(input.to_string()));
+        }
+        return Ok(Bytes::finite(v));
+    }
     let f: f64 = num
         .parse()
         .map_err(|_| UnitError::InvalidSize(input.to_string()))?;

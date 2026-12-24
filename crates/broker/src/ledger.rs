@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -66,6 +68,8 @@ pub enum LedgerError {
     Kube(#[from] KubeError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Abstract spent-approval ledger (backed by Kubernetes Leases or in-memory map).
@@ -687,6 +691,190 @@ impl Ledger for MemLedger {
     }
 }
 
+/// Persisted JSON file-backed spent-approval ledger (atomic temp-file + rename writes).
+#[derive(Clone)]
+pub struct FileLedger {
+    inner: Arc<Mutex<FileLedgerState>>,
+}
+
+#[derive(Debug)]
+struct FileLedgerState {
+    path: PathBuf,
+    records: HashMap<String, SpentApproval>,
+    epoch: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FileLedgerSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch: Option<DateTime<Utc>>,
+    #[serde(default)]
+    records: HashMap<String, SpentApproval>,
+}
+
+static FILE_LEDGER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl FileLedger {
+    /// Opens an existing ledger file or initializes a new empty ledger at `path`.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, LedgerError> {
+        let path = path.into();
+        let snapshot = match std::fs::read_to_string(&path) {
+            Ok(raw) if raw.trim().is_empty() => FileLedgerSnapshot::default(),
+            Ok(raw) => serde_json::from_str::<FileLedgerSnapshot>(&raw)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileLedgerSnapshot::default(),
+            Err(e) => return Err(LedgerError::Io(e)),
+        };
+        Ok(Self {
+            inner: Arc::new(Mutex::new(FileLedgerState {
+                path,
+                records: snapshot.records,
+                epoch: snapshot.epoch,
+            })),
+        })
+    }
+
+    fn persist(st: &mut FileLedgerState) -> Result<(), LedgerError> {
+        let now = Utc::now();
+        let cutoff = sweep_cutoff(now);
+        st.records.retain(|_, r| !ledger_expired(r, cutoff, now));
+
+        if let Some(parent) = st.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let snap = FileLedgerSnapshot {
+            epoch: st.epoch,
+            records: st.records.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&snap)?;
+        let seq = FILE_LEDGER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = st
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ledger.json");
+        let tmp_path = st
+            .path
+            .with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp_path, &st.path)?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(LedgerError::Io(e));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Ledger for FileLedger {
+    async fn claim(&self, rec: SpentApproval) -> Result<(), LedgerError> {
+        let mut st = self.inner.lock().await;
+        if st.records.contains_key(&rec.id) {
+            return Err(LedgerError::ApprovalSpent);
+        }
+        st.records.insert(rec.id.clone(), rec);
+        Self::persist(&mut st)
+    }
+
+    async fn release(&self, id: &str) -> Result<(), LedgerError> {
+        let mut st = self.inner.lock().await;
+        if st.records.remove(id).is_some() {
+            Self::persist(&mut st)?;
+        }
+        Ok(())
+    }
+
+    async fn update(&self, rec: SpentApproval) -> Result<(), LedgerError> {
+        let mut st = self.inner.lock().await;
+        if !st.records.contains_key(&rec.id) {
+            return Err(LedgerError::Conflict);
+        }
+        st.records.insert(rec.id.clone(), rec);
+        Self::persist(&mut st)
+    }
+
+    async fn takeover(&self, rec: SpentApproval) -> Result<(), LedgerError> {
+        let mut st = self.inner.lock().await;
+        st.records.insert(rec.id.clone(), rec);
+        Self::persist(&mut st)
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<SpentApproval>, LedgerError> {
+        Ok(self.inner.lock().await.records.get(id).cloned())
+    }
+
+    async fn for_pod(&self, pod_uid: &str) -> Result<Vec<SpentApproval>, LedgerError> {
+        Ok(self
+            .inner
+            .lock()
+            .await
+            .records
+            .values()
+            .filter(|r| r.pod_uid == pod_uid)
+            .cloned()
+            .collect())
+    }
+
+    async fn for_review(
+        &self,
+        use_kind: &str,
+        review_node: &str,
+    ) -> Result<Vec<SpentApproval>, LedgerError> {
+        Ok(self
+            .inner
+            .lock()
+            .await
+            .records
+            .values()
+            .filter(|r| {
+                (use_kind.is_empty() || r.use_kind == use_kind)
+                    && (review_node.is_empty() || r.review_node == review_node)
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn sweep(&self, cutoff: DateTime<Utc>) -> Result<usize, LedgerError> {
+        let mut st = self.inner.lock().await;
+        let now = Utc::now();
+        let before = st.records.len();
+        st.records.retain(|_, r| !ledger_expired(r, cutoff, now));
+        let removed = before - st.records.len();
+        if removed > 0 {
+            Self::persist(&mut st)?;
+        }
+        Ok(removed)
+    }
+
+    async fn epoch(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, LedgerError> {
+        let mut st = self.inner.lock().await;
+        if let Some(t) = st.epoch {
+            return Ok(t);
+        }
+        st.epoch = Some(now);
+        Self::persist(&mut st)?;
+        Ok(now)
+    }
+}
+
 /// Convenience helper: computes the default sweep cutoff (`now - LEDGER_KEEP`).
 pub fn sweep_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
     now - TimeDelta::seconds(LEDGER_KEEP.as_secs() as i64)
@@ -742,5 +930,65 @@ mod tests {
         let removed = ledger.sweep(sweep_cutoff(now)).await.unwrap();
         assert_eq!(removed, 1);
         assert!(ledger.get("ans-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn file_ledger_persists_across_reopen_and_sweeps_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("host-ledger.json");
+        let now = Utc::now();
+
+        let ledger1 = FileLedger::open(&path).unwrap();
+        let ep1 = ledger1.epoch(now).await.unwrap();
+
+        let fresh = SpentApproval {
+            id: "host-raise:appr-fresh".into(),
+            use_kind: "host-raise".into(),
+            pod_uid: String::new(),
+            pod: String::new(),
+            session: String::new(),
+            thread: String::new(),
+            request_id: String::new(),
+            at: now,
+            keep_until: None,
+            review_node: "node-a".into(),
+            result: None,
+        };
+        ledger1.claim(fresh.clone()).await.unwrap();
+
+        // Reopen from disk and verify replay is rejected and epoch persisted.
+        let ledger2 = FileLedger::open(&path).unwrap();
+        assert_eq!(
+            ledger2.epoch(now + TimeDelta::minutes(5)).await.unwrap(),
+            ep1
+        );
+        assert!(matches!(
+            ledger2.claim(fresh).await,
+            Err(LedgerError::ApprovalSpent)
+        ));
+
+        // Claim an already-expired record; on-write sweep cleans it up.
+        let expired = SpentApproval {
+            id: "host-raise:appr-old".into(),
+            use_kind: "host-raise".into(),
+            pod_uid: String::new(),
+            pod: String::new(),
+            session: String::new(),
+            thread: String::new(),
+            request_id: String::new(),
+            at: now - TimeDelta::days(10),
+            keep_until: None,
+            review_node: "node-a".into(),
+            result: None,
+        };
+        ledger2.claim(expired).await.unwrap();
+        assert!(ledger2.get("host-raise:appr-old").await.unwrap().is_none());
+        assert!(
+            ledger2
+                .get("host-raise:appr-fresh")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }
