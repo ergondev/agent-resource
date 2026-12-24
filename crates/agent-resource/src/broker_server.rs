@@ -20,6 +20,10 @@ use agent_resource_broker::access::{
     ACCESS_GRANTS_ANNOTATION, AccessBroker, AccessEntry, AccessKind, AccessRequest,
     access_allow_answers, active_entries, entries_of_key, parse_access_metrics,
 };
+use agent_resource_broker::approval_backend::{
+    ApprovalBackend, CallbackDecisionCache, DEFAULT_CALLBACK_MAX_SKEW, HttpApprovalBackend,
+    verify_callback_signature,
+};
 use agent_resource_broker::approval_failover::{
     ApprovalFailover, ApprovalMirror, NoopApprovalMirror,
 };
@@ -51,6 +55,12 @@ use agent_resource_broker::ssh::{
     extend_answers, ssh_uid_for, ssh_user_for, validate_ssh_nodes,
 };
 use agent_resource_broker::ssh_tee::ShadowTee;
+use agent_resource_broker::structured_approvals::{
+    approval_required_response, build_access_grant_request, build_lan_egress_request,
+    build_pod_exec_request, build_pod_raise_request, build_ssh_extend_request,
+    build_ssh_lease_request, clamp_memory_to_live_headroom, duration_secs_to_minutes_ceil,
+    verify_decision,
+};
 use agent_resource_broker::telemetry::{PodTelemetry, TelemetrySink};
 use agent_resource_broker::thread_grants::{
     GrantScope, KubeThreadGrantStore, ThreadGrant, ThreadGrantPayload, ThreadGrantStore,
@@ -59,6 +69,10 @@ use agent_resource_broker::thread_grants::{
 use agent_resource_broker::thread_root::{ThreadRootRateLimiter, fetch_thread_root_with_token};
 use agent_resource_core::approval::{
     Answer, Policy as ApprovalPolicy, THREAD_GRANT_WINDOW, newest,
+};
+use agent_resource_core::approval_contract::{
+    APPROVAL_CONTRACT_VERSION, DecisionActorKind, DecisionStatus, StructuredApprovalDecision,
+    StructuredApprovalRequest, ValidatedGrant,
 };
 use agent_resource_core::kube::{KubeApi, extract_bearer};
 use agent_resource_core::memory_policy::{
@@ -96,6 +110,8 @@ pub fn default_host_pressure_provider(local_node: String) -> HostPressureFn {
 #[derive(Default)]
 pub struct BrokerExtensions {
     pub approval_mirror: Option<Arc<dyn ApprovalMirror>>,
+    pub approval_backend: Option<Arc<dyn ApprovalBackend>>,
+    pub approval_callback_hmac_secret_file: Option<PathBuf>,
     pub external_nodes: Option<Arc<dyn ExternalNodePolicy>>,
     pub secret_gate: Option<Arc<dyn SecretGateClient>>,
     pub telemetry: Option<Arc<dyn TelemetrySink>>,
@@ -111,6 +127,9 @@ pub struct BrokerState {
     pub thread_grants: Arc<dyn ThreadGrantStore>,
     pub approval_window: Duration,
     pub approvals: Option<Arc<ApprovalFailover>>,
+    pub approval_backend: Option<Arc<dyn ApprovalBackend>>,
+    pub approval_callback_hmac_secret_file: Option<PathBuf>,
+    pub approval_callback_cache: CallbackDecisionCache,
     pub secret_gate: Option<Arc<dyn SecretGateClient>>,
     pub access: Option<Arc<AccessBroker>>,
     pub access_label: String,
@@ -141,6 +160,7 @@ pub fn broker_router(state: BrokerState) -> Router {
 /// via `extra_routes` without route collisions.
 pub fn broker_router_with_extensions(state: BrokerState, extra_routes: Option<Router>) -> Router {
     let mount_secret_gate = state.secret_gate.is_some();
+    let mount_approval_callback = state.approval_callback_hmac_secret_file.is_some();
     let mut router = Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz))
@@ -188,6 +208,12 @@ pub fn broker_router_with_extensions(state: BrokerState, extra_routes: Option<Ro
         router = router.route(
             "/secrets/request",
             post(handle_secret_request).layer(DefaultBodyLimit::max(MAX_SECRET_BODY_BYTES)),
+        );
+    }
+    if mount_approval_callback {
+        router = router.route(
+            "/v1/approvals/callback",
+            post(handle_approval_callback).layer(DefaultBodyLimit::max(BROKER_MAX_BODY_BYTES)),
         );
     }
 
@@ -251,6 +277,193 @@ async fn handle_metrics(State(st): State<BrokerState>) -> impl IntoResponse {
         out.push_str(&extra());
     }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], out)
+}
+
+async fn handle_approval_callback(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(ref secret_path) = st.approval_callback_hmac_secret_file else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "callback_unconfigured",
+            "approval callback HMAC secret is not configured",
+        )
+        .into_response();
+    };
+    let secret = match tokio::fs::read_to_string(secret_path).await {
+        Ok(raw) => raw.trim().to_string(),
+        Err(e) => {
+            return ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "callback_secret_unreadable",
+                format!("cannot read callback HMAC secret: {e}"),
+            )
+            .into_response();
+        }
+    };
+    if secret.is_empty() {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "callback_secret_empty",
+            "approval callback HMAC secret file is empty",
+        )
+        .into_response();
+    }
+    let Some(timestamp) = headers
+        .get("x-approval-timestamp")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing_timestamp",
+            "X-Approval-Timestamp header is required",
+        )
+        .into_response();
+    };
+    let Some(signature) = headers
+        .get("x-approval-signature")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "missing_signature",
+            "X-Approval-Signature header is required",
+        )
+        .into_response();
+    };
+    if let Err(reason) = verify_callback_signature(
+        secret.as_bytes(),
+        timestamp,
+        signature,
+        &body,
+        Utc::now(),
+        DEFAULT_CALLBACK_MAX_SKEW,
+    ) {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "invalid_signature", reason)
+            .into_response();
+    }
+    let decision: StructuredApprovalDecision = match serde_json::from_slice(&body) {
+        Ok(d) => d,
+        Err(e) => {
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("invalid StructuredApprovalDecision JSON: {e}"),
+            )
+            .into_response();
+        }
+    };
+    if decision.schema_version != APPROVAL_CONTRACT_VERSION {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unsupported_schema_version",
+            format!(
+                "unsupported approval schema version {} (expected {})",
+                decision.schema_version, APPROVAL_CONTRACT_VERSION
+            ),
+        )
+        .into_response();
+    }
+    if decision.actor_kind != DecisionActorKind::Owner {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_owner",
+            format!("decision actor {:?} is not an owner", decision.actor_kind),
+        )
+        .into_response();
+    }
+    if !decision.settled {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "approval_not_settled",
+            "callback decision must be settled",
+        )
+        .into_response();
+    }
+    if decision.approval_id.trim().is_empty() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "approval_id is required",
+        )
+        .into_response();
+    }
+    let id = decision.approval_id.clone();
+    st.approval_callback_cache.insert(decision).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "approval_id": id })),
+    )
+        .into_response()
+}
+
+/// Checks the callback cache first and then the configured `ApprovalBackend` for a
+/// structured decision matching `approval_req`.
+///
+/// - `Ok(Some(grant))` => verified owner approval ready to apply.
+/// - `Ok(None)` => no structured decision found yet.
+/// - `Err(api_err)` => fail-closed validation or backend error (do not fall back to v0.2).
+async fn lookup_structured_grant(
+    st: &BrokerState,
+    approval_req: &StructuredApprovalRequest,
+    explicit_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<ValidatedGrant>, ApiError> {
+    let mut decision = st
+        .approval_callback_cache
+        .get(&approval_req.approval_id)
+        .await;
+    if decision.is_none()
+        && let Some(ref backend) = st.approval_backend
+    {
+        decision = match backend.get_decision(&approval_req.approval_id).await {
+            Ok(Some(d)) => Some(d),
+            Ok(None) if explicit_id.is_some() => backend
+                .get_decision_by_id(&approval_req.approval_id)
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "approval_backend_error",
+                        format!("cannot read structured approval: {e}"),
+                    )
+                })?,
+            Ok(None) => None,
+            Err(e) => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "approval_backend_error",
+                    format!("cannot read structured approval: {e}"),
+                ));
+            }
+        };
+    }
+    match decision {
+        Some(dec) => verify_decision(approval_req, &dec, now, st.approval_window).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Submits `approval_req` to `st.approval_backend` and returns the standard `403 approval_required`
+/// response. Returns `None` if no `ApprovalBackend` is configured.
+async fn maybe_submit_approval_required(
+    st: &BrokerState,
+    approval_req: &StructuredApprovalRequest,
+) -> Option<Response> {
+    let backend = st.approval_backend.as_ref()?;
+    match backend.submit(approval_req).await {
+        Ok(receipt) => Some(approval_required_response(approval_req, Some(&receipt))),
+        Err(e) => Some(
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "approval_backend_error",
+                format!("cannot submit structured approval: {e}"),
+            )
+            .into_response(),
+        ),
+    }
 }
 
 fn bearer_from_headers(headers: &HeaderMap) -> Result<&str, ApiError> {
@@ -590,6 +803,26 @@ async fn maybe_reapply_pod_raise(
                 ThreadGrant::deterministic_id(&st.pods.namespace, &eff.owner_thread, &key_payload);
             let _ = st.thread_grants.revoke(&gid).await;
         }
+        return (id.mem_limit_bytes, id.cpu_limit_milli, false);
+    }
+    if let Some(ref backend) = st.approval_backend
+        && let Ok(decisions) = backend
+            .list_lineage_decisions(lineage, eff.granted_at)
+            .await
+        && decisions.iter().any(|d| {
+            d.actor_kind == DecisionActorKind::Owner
+                && d.settled
+                && d.decision == DecisionStatus::Declined
+                && d.decided_at > eff.granted_at
+        })
+    {
+        let key_payload = ThreadGrantPayload::PodRaise {
+            memory_bytes: None,
+            cpu_milli: None,
+        };
+        let gid =
+            ThreadGrant::deterministic_id(&st.pods.namespace, &eff.owner_thread, &key_payload);
+        let _ = st.thread_grants.revoke(&gid).await;
         return (id.mem_limit_bytes, id.cpu_limit_milli, false);
     }
 
@@ -1049,140 +1282,296 @@ async fn handle_pod_raise(
         }
     }
 
+    let mut effective_mem = mem_bytes;
+    let mut effective_cpu = cpu_milli;
+    let mut granted_bytes_meta: Option<u64> = None;
+    let mut applied_bytes_meta: Option<u64> = None;
+    let mut clamped_meta = false;
+
     if approved_by != "auto" {
-        if let Some(ref approvals) = st.approvals {
-            match verify_pod_raise_approval_with_lineage(
-                approvals, &id.caller, mem_bytes, cpu_milli, now,
-            )
-            .await
-            {
-                Ok(verified) => {
-                    let root_thread = verified
-                        .lineage
-                        .last()
-                        .cloned()
-                        .unwrap_or_else(|| verified.owner_thread.clone());
-                    owner_thread = verified.owner_thread.clone();
-                    persist_pod_raise_grant(
-                        &st,
-                        &verified.owner_thread,
-                        &root_thread,
-                        verified.approved_memory_bytes.or(mem_bytes),
-                        verified.approved_cpu_milli.or(cpu_milli),
-                        &verified.answer.id,
-                        "owner",
-                        verified.answer.at,
-                    )
-                    .await;
-                }
-                Err(mut e) => {
-                    let explicit_deny =
-                        e.code == "not_approved" && e.message.contains("the user answered");
-                    if explicit_deny {
-                        if !id.caller.thread.trim().is_empty() {
-                            let key_payload = ThreadGrantPayload::PodRaise {
-                                memory_bytes: None,
-                                cpu_milli: None,
-                            };
-                            let gid = ThreadGrant::deterministic_id(
-                                &st.pods.namespace,
-                                id.caller.thread.trim(),
-                                &key_payload,
-                            );
-                            let _ = st.thread_grants.revoke(&gid).await;
+        let lineage = resolve_caller_lineage(&st, &id.caller).await;
+        let explicit_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
+        let approval_req = build_pod_raise_request(
+            &id.caller,
+            &st.pods.namespace,
+            lineage.clone(),
+            id.mem_limit_bytes,
+            mem_bytes,
+            st.pods.max_memory_bytes,
+            id.cpu_limit_milli,
+            cpu_milli,
+            st.pods.max_cpu_milli,
+            host_snap.as_ref(),
+            st.auto_raise.min_free_ratio,
+            &req.reason,
+            explicit_id,
+            now,
+            st.approval_window,
+        );
+
+        let mut resolved_via_structured = false;
+        match lookup_structured_grant(&st, &approval_req, explicit_id, now).await {
+            Ok(Some(grant)) => {
+                let granted_mem = grant.granted.memory_bytes;
+                let granted_cpu = grant.granted.cpu_millis;
+                if let Some(gm) = granted_mem {
+                    let live_snap = (st.host_pressure)(&id.caller.node);
+                    let min_bytes = id
+                        .mem_limit_bytes
+                        .max(256 << 20)
+                        .min(st.pods.max_memory_bytes);
+                    match clamp_memory_to_live_headroom(
+                        gm,
+                        id.mem_limit_bytes,
+                        min_bytes,
+                        live_snap.as_ref(),
+                        st.auto_raise.min_free_ratio,
+                    ) {
+                        Ok(clamped) => {
+                            granted_bytes_meta = Some(clamped.granted_bytes);
+                            applied_bytes_meta = Some(clamped.applied_bytes);
+                            clamped_meta = clamped.clamped;
+                            effective_mem = Some(clamped.applied_bytes);
                         }
-                        if let Some(ref note) = auto_deny_note {
-                            e.message = format!("{} ({note})", e.message);
+                        Err(e) => {
+                            log_pod_raise(&PodRaiseLog {
+                                outcome: "denied",
+                                status: e.status.as_u16(),
+                                node: &id.caller.node,
+                                pod: &id.caller.pod,
+                                thread: &id.caller.thread,
+                                owner_thread: &owner_thread,
+                                from_bytes: id.mem_limit_bytes,
+                                to_bytes: Some(gm),
+                                from_cpu_milli: id.cpu_limit_milli,
+                                to_cpu_milli: granted_cpu,
+                                approved_by: None,
+                                inherited: false,
+                                deny_code: Some(&e.code),
+                                deny_reason: Some(&e.message),
+                                auto_deny_code,
+                                auto_deny_reason: auto_deny_reason.as_deref(),
+                                host: live_snap,
+                            });
+                            return e.into_response();
                         }
-                        log_pod_raise(&PodRaiseLog {
-                            outcome: "denied",
-                            status: e.status.as_u16(),
-                            node: &id.caller.node,
-                            pod: &id.caller.pod,
-                            thread: &id.caller.thread,
-                            owner_thread: &owner_thread,
-                            from_bytes: id.mem_limit_bytes,
-                            to_bytes: mem_bytes,
-                            from_cpu_milli: id.cpu_limit_milli,
-                            to_cpu_milli: cpu_milli,
-                            approved_by: None,
-                            inherited: false,
-                            deny_code: Some(&e.code),
-                            deny_reason: Some(&e.message),
-                            auto_deny_code,
-                            auto_deny_reason: auto_deny_reason.as_deref(),
-                            host: host_snap,
-                        });
-                        return e.into_response();
                     }
-                    let lineage = resolve_caller_lineage(&st, &id.caller).await;
-                    let durable = active_grants_for_lineage(
-                        st.thread_grants.as_ref(),
+                }
+                if let Some(gc) = granted_cpu {
+                    effective_cpu = Some(gc);
+                }
+                let root_thread = lineage
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| owner_thread.clone());
+                persist_pod_raise_grant(
+                    &st,
+                    &owner_thread,
+                    &root_thread,
+                    granted_mem,
+                    granted_cpu,
+                    &grant.approval_id,
+                    "owner",
+                    grant.decided_at,
+                )
+                .await;
+                resolved_via_structured = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if e.code == "owner_declined" && !id.caller.thread.trim().is_empty() {
+                    let key_payload = ThreadGrantPayload::PodRaise {
+                        memory_bytes: None,
+                        cpu_milli: None,
+                    };
+                    let gid = ThreadGrant::deterministic_id(
                         &st.pods.namespace,
-                        &lineage,
-                        now,
-                    )
-                    .await
-                    .unwrap_or_default();
-                    if let Some(eff) = grants_cover_raise(&durable, mem_bytes, cpu_milli) {
-                        owner_thread = eff.owner_thread;
-                        inherited_from_store = true;
-                        if eff.approved_by == "auto" || eff.approval_id == "auto" {
-                            approved_by = "auto";
+                        id.caller.thread.trim(),
+                        &key_payload,
+                    );
+                    let _ = st.thread_grants.revoke(&gid).await;
+                }
+                log_pod_raise(&PodRaiseLog {
+                    outcome: "denied",
+                    status: e.status.as_u16(),
+                    node: &id.caller.node,
+                    pod: &id.caller.pod,
+                    thread: &id.caller.thread,
+                    owner_thread: &owner_thread,
+                    from_bytes: id.mem_limit_bytes,
+                    to_bytes: mem_bytes,
+                    from_cpu_milli: id.cpu_limit_milli,
+                    to_cpu_milli: cpu_milli,
+                    approved_by: None,
+                    inherited: false,
+                    deny_code: Some(&e.code),
+                    deny_reason: Some(&e.message),
+                    auto_deny_code,
+                    auto_deny_reason: auto_deny_reason.as_deref(),
+                    host: host_snap,
+                });
+                return e.into_response();
+            }
+        }
+
+        if !resolved_via_structured {
+            if let Some(ref approvals) = st.approvals {
+                match verify_pod_raise_approval_with_lineage(
+                    approvals, &id.caller, mem_bytes, cpu_milli, now,
+                )
+                .await
+                {
+                    Ok(verified) => {
+                        let root_thread = verified
+                            .lineage
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| verified.owner_thread.clone());
+                        owner_thread = verified.owner_thread.clone();
+                        persist_pod_raise_grant(
+                            &st,
+                            &verified.owner_thread,
+                            &root_thread,
+                            verified.approved_memory_bytes.or(mem_bytes),
+                            verified.approved_cpu_milli.or(cpu_milli),
+                            &verified.answer.id,
+                            "owner",
+                            verified.answer.at,
+                        )
+                        .await;
+                    }
+                    Err(mut e) => {
+                        let explicit_deny =
+                            e.code == "not_approved" && e.message.contains("the user answered");
+                        if explicit_deny {
+                            if !id.caller.thread.trim().is_empty() {
+                                let key_payload = ThreadGrantPayload::PodRaise {
+                                    memory_bytes: None,
+                                    cpu_milli: None,
+                                };
+                                let gid = ThreadGrant::deterministic_id(
+                                    &st.pods.namespace,
+                                    id.caller.thread.trim(),
+                                    &key_payload,
+                                );
+                                let _ = st.thread_grants.revoke(&gid).await;
+                            }
+                            if let Some(ref note) = auto_deny_note {
+                                e.message = format!("{} ({note})", e.message);
+                            }
+                            log_pod_raise(&PodRaiseLog {
+                                outcome: "denied",
+                                status: e.status.as_u16(),
+                                node: &id.caller.node,
+                                pod: &id.caller.pod,
+                                thread: &id.caller.thread,
+                                owner_thread: &owner_thread,
+                                from_bytes: id.mem_limit_bytes,
+                                to_bytes: mem_bytes,
+                                from_cpu_milli: id.cpu_limit_milli,
+                                to_cpu_milli: cpu_milli,
+                                approved_by: None,
+                                inherited: false,
+                                deny_code: Some(&e.code),
+                                deny_reason: Some(&e.message),
+                                auto_deny_code,
+                                auto_deny_reason: auto_deny_reason.as_deref(),
+                                host: host_snap,
+                            });
+                            return e.into_response();
                         }
-                    } else {
-                        if let Some(ref note) = auto_deny_note {
-                            e.message = format!("{} ({note})", e.message);
+                        let durable = active_grants_for_lineage(
+                            st.thread_grants.as_ref(),
+                            &st.pods.namespace,
+                            &lineage,
+                            now,
+                        )
+                        .await
+                        .unwrap_or_default();
+                        if let Some(eff) = grants_cover_raise(&durable, mem_bytes, cpu_milli) {
+                            owner_thread = eff.owner_thread;
+                            inherited_from_store = true;
+                            if eff.approved_by == "auto" || eff.approval_id == "auto" {
+                                approved_by = "auto";
+                            }
+                        } else if let Some(resp) =
+                            maybe_submit_approval_required(&st, &approval_req).await
+                        {
+                            return resp;
+                        } else {
+                            if let Some(ref note) = auto_deny_note {
+                                e.message = format!("{} ({note})", e.message);
+                            }
+                            log_pod_raise(&PodRaiseLog {
+                                outcome: "denied",
+                                status: e.status.as_u16(),
+                                node: &id.caller.node,
+                                pod: &id.caller.pod,
+                                thread: &id.caller.thread,
+                                owner_thread: &owner_thread,
+                                from_bytes: id.mem_limit_bytes,
+                                to_bytes: mem_bytes,
+                                from_cpu_milli: id.cpu_limit_milli,
+                                to_cpu_milli: cpu_milli,
+                                approved_by: None,
+                                inherited: false,
+                                deny_code: Some(&e.code),
+                                deny_reason: Some(&e.message),
+                                auto_deny_code,
+                                auto_deny_reason: auto_deny_reason.as_deref(),
+                                host: host_snap,
+                            });
+                            return e.into_response();
                         }
-                        log_pod_raise(&PodRaiseLog {
-                            outcome: "denied",
-                            status: e.status.as_u16(),
-                            node: &id.caller.node,
-                            pod: &id.caller.pod,
-                            thread: &id.caller.thread,
-                            owner_thread: &owner_thread,
-                            from_bytes: id.mem_limit_bytes,
-                            to_bytes: mem_bytes,
-                            from_cpu_milli: id.cpu_limit_milli,
-                            to_cpu_milli: cpu_milli,
-                            approved_by: None,
-                            inherited: false,
-                            deny_code: Some(&e.code),
-                            deny_reason: Some(&e.message),
-                            auto_deny_code,
-                            auto_deny_reason: auto_deny_reason.as_deref(),
-                            host: host_snap,
-                        });
-                        return e.into_response();
                     }
                 }
+            } else {
+                let durable = active_grants_for_lineage(
+                    st.thread_grants.as_ref(),
+                    &st.pods.namespace,
+                    &lineage,
+                    now,
+                )
+                .await
+                .unwrap_or_default();
+                if let Some(eff) = grants_cover_raise(&durable, mem_bytes, cpu_milli) {
+                    owner_thread = eff.owner_thread;
+                    inherited_from_store = true;
+                    if eff.approved_by == "auto" || eff.approval_id == "auto" {
+                        approved_by = "auto";
+                    }
+                } else if let Some(resp) = maybe_submit_approval_required(&st, &approval_req).await
+                {
+                    return resp;
+                } else {
+                    let mut msg = "no approval source is configured for pods".to_string();
+                    if let Some(ref note) = auto_deny_note {
+                        msg = format!("{msg} ({note})");
+                    }
+                    let err =
+                        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "approval_unsupported", msg);
+                    log_pod_raise(&PodRaiseLog {
+                        outcome: "denied",
+                        status: err.status.as_u16(),
+                        node: &id.caller.node,
+                        pod: &id.caller.pod,
+                        thread: &id.caller.thread,
+                        owner_thread: &owner_thread,
+                        from_bytes: id.mem_limit_bytes,
+                        to_bytes: mem_bytes,
+                        from_cpu_milli: id.cpu_limit_milli,
+                        to_cpu_milli: cpu_milli,
+                        approved_by: None,
+                        inherited: false,
+                        deny_code: Some(&err.code),
+                        deny_reason: Some(&err.message),
+                        auto_deny_code,
+                        auto_deny_reason: auto_deny_reason.as_deref(),
+                        host: host_snap,
+                    });
+                    return err.into_response();
+                }
             }
-        } else {
-            let mut msg = "no approval source is configured for pods".to_string();
-            if let Some(ref note) = auto_deny_note {
-                msg = format!("{msg} ({note})");
-            }
-            let err = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "approval_unsupported", msg);
-            log_pod_raise(&PodRaiseLog {
-                outcome: "denied",
-                status: err.status.as_u16(),
-                node: &id.caller.node,
-                pod: &id.caller.pod,
-                thread: &id.caller.thread,
-                owner_thread: &owner_thread,
-                from_bytes: id.mem_limit_bytes,
-                to_bytes: mem_bytes,
-                from_cpu_milli: id.cpu_limit_milli,
-                to_cpu_milli: cpu_milli,
-                approved_by: None,
-                inherited: false,
-                deny_code: Some(&err.code),
-                deny_reason: Some(&err.message),
-                auto_deny_code,
-                auto_deny_reason: auto_deny_reason.as_deref(),
-                host: host_snap,
-            });
-            return err.into_response();
         }
     }
 
@@ -1190,8 +1579,8 @@ async fn handle_pod_raise(
         .pods
         .resize_patch_with_overhead(
             &id.caller.pod,
-            mem_bytes,
-            cpu_milli,
+            effective_mem,
+            effective_cpu,
             id.is_guaranteed_qos(),
             &st.soft_overhead,
         )
@@ -1208,8 +1597,8 @@ async fn handle_pod_raise(
                     &st,
                     &owner_thread,
                     &root_thread,
-                    mem_bytes,
-                    cpu_milli,
+                    effective_mem,
+                    effective_cpu,
                     "auto",
                     "auto",
                     now,
@@ -1224,9 +1613,9 @@ async fn handle_pod_raise(
                 thread: &id.caller.thread,
                 owner_thread: &owner_thread,
                 from_bytes: id.mem_limit_bytes,
-                to_bytes: mem_bytes,
+                to_bytes: effective_mem,
                 from_cpu_milli: id.cpu_limit_milli,
-                to_cpu_milli: cpu_milli,
+                to_cpu_milli: effective_cpu,
                 approved_by: Some(approved_by),
                 inherited: inherited_from_store,
                 deny_code: None,
@@ -1238,12 +1627,19 @@ async fn handle_pod_raise(
             let mut resp = serde_json::json!({
                 "ok": true,
                 "pod": id.caller.pod,
-                "memoryBytes": mem_bytes,
-                "cpuMilli": cpu_milli,
+                "memoryBytes": effective_mem,
+                "cpuMilli": effective_cpu,
                 "approvedBy": approved_by,
                 "ownerThread": owner_thread,
                 "inherited": inherited_from_store,
             });
+            if let Some(gb) = granted_bytes_meta {
+                resp["grantedBytes"] = serde_json::json!(gb);
+            }
+            if let Some(ab) = applied_bytes_meta {
+                resp["appliedBytes"] = serde_json::json!(ab);
+                resp["clamped"] = serde_json::json!(clamped_meta);
+            }
             if let Some(soft) = applied_soft {
                 resp["memoryHighBytes"] = serde_json::json!(soft.memory_high);
                 resp["softOverheadBytes"] = serde_json::json!(soft.overhead_bytes);
@@ -1496,27 +1892,82 @@ async fn handle_ssh_lease(
             }
         };
     let now = Utc::now();
-    let accepted = allow_answers(&nodes, mins);
+    let max_mins = nodes
+        .iter()
+        .filter_map(|n| ssh.external_nodes.get(n))
+        .map(|ext| (ext.max_minutes.max(1) as u64).min(SSH_MAX_MINUTES))
+        .min()
+        .unwrap_or(SSH_MAX_MINUTES);
+    let lineage = resolve_caller_lineage(&st, &id.caller).await;
     let expected_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
-    let ans = match verify_owner_approval_answer(
-        &st,
+    let approval_req = build_ssh_lease_request(
         &id.caller,
-        &accepted,
-        &format!("{:?}", accepted[0]),
-        Some("ssh:"),
+        &st.pods.namespace,
+        lineage,
+        &nodes,
+        mins,
+        max_mins,
+        &req.reason,
         expected_id,
         now,
-    )
-    .await
-    {
-        Ok(a) => a,
-        Err(e) => {
-            ssh.inc("not_approved");
-            return e.into_response();
-        }
-    };
+        st.approval_window,
+    );
+
+    let (approval_id, effective_mins) =
+        match lookup_structured_grant(&st, &approval_req, expected_id, now).await {
+            Ok(Some(grant)) => {
+                let granted_secs = grant.granted.duration_seconds.unwrap_or(mins * 60);
+                let eff = duration_secs_to_minutes_ceil(granted_secs).min(max_mins);
+                (grant.approval_id, eff)
+            }
+            Ok(None) => {
+                let accepted = allow_answers(&nodes, mins);
+                if st.approvals.is_some() {
+                    match verify_owner_approval_answer(
+                        &st,
+                        &id.caller,
+                        &accepted,
+                        &format!("{:?}", accepted[0]),
+                        Some("ssh:"),
+                        expected_id,
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(a) => (a.id, mins),
+                        Err(e) => {
+                            if let Some(resp) =
+                                maybe_submit_approval_required(&st, &approval_req).await
+                            {
+                                ssh.inc("not_approved");
+                                return resp;
+                            }
+                            ssh.inc("not_approved");
+                            return e.into_response();
+                        }
+                    }
+                } else if let Some(resp) = maybe_submit_approval_required(&st, &approval_req).await
+                {
+                    ssh.inc("not_approved");
+                    return resp;
+                } else {
+                    ssh.inc("not_approved");
+                    return ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "approval_unsupported",
+                        "no approval source is configured for pods",
+                    )
+                    .into_response();
+                }
+            }
+            Err(e) => {
+                ssh.inc("not_approved");
+                return e.into_response();
+            }
+        };
     let mut verified_req = req;
-    verified_req.approval_id = ans.id.clone();
+    verified_req.minutes = effective_mins;
+    verified_req.approval_id = approval_id.clone();
     match ssh.lease(&id.caller, &verified_req, now).await {
         Ok(resp) => {
             if !id.caller.thread.trim().is_empty() {
@@ -1540,7 +1991,7 @@ async fn handle_ssh_lease(
                     root_thread,
                     scope: GrantScope::SameThread,
                     payload,
-                    approval_id: ans.id,
+                    approval_id,
                     approved_by: "owner".to_string(),
                     granted_at: resp.grant.issued_at,
                     expires_at: resp.grant.expires_at,
@@ -1561,8 +2012,10 @@ struct SshRenewRequest {
     public_key: String,
     #[serde(default)]
     minutes: u64,
-    #[serde(rename = "approvalId", default)]
+    #[serde(rename = "approvalId", alias = "approval_id", default)]
     approval_id: String,
+    #[serde(default)]
+    reason: String,
 }
 
 async fn handle_ssh_renew(
@@ -1586,31 +2039,97 @@ async fn handle_ssh_renew(
     let expected_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
 
     if let Some(prev) = ssh.active_grant_for_pod(&id.caller.uid, now) {
+        let remaining_cap = (SSH_EXTEND_CAP_MINUTES as u64).saturating_sub(prev.total_minutes);
+        if remaining_cap == 0 {
+            ssh.inc("cap_exceeded");
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "extend_cap",
+                format!("total SSH duration exceeds {SSH_EXTEND_CAP_MINUTES}m cap"),
+            )
+            .into_response();
+        }
         let add_mins = if req.minutes == 0 {
             SSH_DEFAULT_MINUTES
         } else {
             req.minutes.min(SSH_MAX_MINUTES)
         };
-        let accepted = extend_answers(&prev.nodes, add_mins);
-        let ans = match verify_owner_approval_answer(
-            &st,
+        let lineage = resolve_caller_lineage(&st, &id.caller).await;
+        let approval_req = build_ssh_extend_request(
             &id.caller,
-            &accepted,
-            &format!("{:?}", accepted[0]),
-            Some("ssh:"),
+            &st.pods.namespace,
+            lineage,
+            &prev.nodes,
+            add_mins,
+            remaining_cap,
+            &req.reason,
             expected_id,
             now,
-        )
-        .await
-        {
-            Ok(a) => a,
-            Err(e) => {
-                ssh.inc("not_approved");
-                return e.into_response();
-            }
-        };
+            st.approval_window,
+        );
+        let (approval_id, effective_add_mins) =
+            match lookup_structured_grant(&st, &approval_req, expected_id, now).await {
+                Ok(Some(grant)) => {
+                    let granted_secs = grant.granted.duration_seconds.unwrap_or(add_mins * 60);
+                    let eff = duration_secs_to_minutes_ceil(granted_secs)
+                        .min(remaining_cap)
+                        .min(SSH_MAX_MINUTES);
+                    (grant.approval_id, eff)
+                }
+                Ok(None) => {
+                    let accepted = extend_answers(&prev.nodes, add_mins);
+                    if st.approvals.is_some() {
+                        match verify_owner_approval_answer(
+                            &st,
+                            &id.caller,
+                            &accepted,
+                            &format!("{:?}", accepted[0]),
+                            Some("ssh:"),
+                            expected_id,
+                            now,
+                        )
+                        .await
+                        {
+                            Ok(a) => (a.id, add_mins),
+                            Err(e) => {
+                                if let Some(resp) =
+                                    maybe_submit_approval_required(&st, &approval_req).await
+                                {
+                                    ssh.inc("not_approved");
+                                    return resp;
+                                }
+                                ssh.inc("not_approved");
+                                return e.into_response();
+                            }
+                        }
+                    } else if let Some(resp) =
+                        maybe_submit_approval_required(&st, &approval_req).await
+                    {
+                        ssh.inc("not_approved");
+                        return resp;
+                    } else {
+                        ssh.inc("not_approved");
+                        return ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "approval_unsupported",
+                            "no approval source is configured for pods",
+                        )
+                        .into_response();
+                    }
+                }
+                Err(e) => {
+                    ssh.inc("not_approved");
+                    return e.into_response();
+                }
+            };
         return match ssh
-            .extend(&id.caller, &req.public_key, add_mins, &ans.id, now)
+            .extend(
+                &id.caller,
+                &req.public_key,
+                effective_add_mins,
+                &approval_id,
+                now,
+            )
             .await
         {
             Ok(resp) => {
@@ -1635,7 +2154,7 @@ async fn handle_ssh_renew(
                         root_thread,
                         scope: GrantScope::SameThread,
                         payload,
-                        approval_id: ans.id,
+                        approval_id,
                         approved_by: "owner".to_string(),
                         granted_at: resp.grant.issued_at,
                         expires_at: resp.grant.expires_at,
@@ -1692,11 +2211,12 @@ async fn handle_ssh_renew(
     let (target_expires, new_total, claimed_id) = if req.minutes == 0 {
         (prev.expires_at, total_minutes, None)
     } else {
+        let remaining_cap = (SSH_EXTEND_CAP_MINUTES as u64).saturating_sub(total_minutes);
         let add = req
             .minutes
             .min(SSH_MAX_MINUTES)
             .max(SSH_DEFAULT_MINUTES.min(req.minutes));
-        if total_minutes + add > SSH_EXTEND_CAP_MINUTES as u64 {
+        if total_minutes + add > SSH_EXTEND_CAP_MINUTES as u64 || remaining_cap == 0 {
             ssh.inc("cap_exceeded");
             return ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -1705,26 +2225,75 @@ async fn handle_ssh_renew(
             )
             .into_response();
         }
-        let accepted = extend_answers(&nodes, add);
-        let ans = match verify_owner_approval_answer(
-            &st,
+        let approval_req = build_ssh_extend_request(
             &id.caller,
-            &accepted,
-            &format!("{:?}", accepted[0]),
-            Some("ssh:"),
+            &st.pods.namespace,
+            lineage.clone(),
+            &nodes,
+            add,
+            remaining_cap,
+            &req.reason,
             expected_id,
             now,
-        )
-        .await
-        {
-            Ok(a) => a,
-            Err(e) => {
-                ssh.inc("not_approved");
-                return e.into_response();
-            }
-        };
-        let ext = (now + TimeDelta::minutes(add as i64)).max(prev.expires_at);
-        let claim_id = format!("ssh:{}", ans.id);
+            st.approval_window,
+        );
+        let (approval_id, effective_add) =
+            match lookup_structured_grant(&st, &approval_req, expected_id, now).await {
+                Ok(Some(grant)) => {
+                    let granted_secs = grant.granted.duration_seconds.unwrap_or(add * 60);
+                    let eff = duration_secs_to_minutes_ceil(granted_secs)
+                        .min(remaining_cap)
+                        .min(SSH_MAX_MINUTES);
+                    (grant.approval_id, eff)
+                }
+                Ok(None) => {
+                    let accepted = extend_answers(&nodes, add);
+                    if st.approvals.is_some() {
+                        match verify_owner_approval_answer(
+                            &st,
+                            &id.caller,
+                            &accepted,
+                            &format!("{:?}", accepted[0]),
+                            Some("ssh:"),
+                            expected_id,
+                            now,
+                        )
+                        .await
+                        {
+                            Ok(a) => (a.id, add),
+                            Err(e) => {
+                                if let Some(resp) =
+                                    maybe_submit_approval_required(&st, &approval_req).await
+                                {
+                                    ssh.inc("not_approved");
+                                    return resp;
+                                }
+                                ssh.inc("not_approved");
+                                return e.into_response();
+                            }
+                        }
+                    } else if let Some(resp) =
+                        maybe_submit_approval_required(&st, &approval_req).await
+                    {
+                        ssh.inc("not_approved");
+                        return resp;
+                    } else {
+                        ssh.inc("not_approved");
+                        return ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "approval_unsupported",
+                            "no approval source is configured for pods",
+                        )
+                        .into_response();
+                    }
+                }
+                Err(e) => {
+                    ssh.inc("not_approved");
+                    return e.into_response();
+                }
+            };
+        let ext = (now + TimeDelta::minutes(effective_add as i64)).max(prev.expires_at);
+        let claim_id = format!("ssh:{approval_id}");
         let rec = SpentApproval {
             id: claim_id.clone(),
             use_kind: "ssh".to_string(),
@@ -1752,7 +2321,11 @@ async fn handle_ssh_renew(
             return ApiError::new(StatusCode::BAD_GATEWAY, "ledger_error", e.to_string())
                 .into_response();
         }
-        (ext, total_minutes + add, Some((claim_id, ans.id)))
+        (
+            ext,
+            total_minutes + effective_add,
+            Some((claim_id, approval_id)),
+        )
     };
     let approval_ref = claimed_id
         .as_ref()
@@ -1979,40 +2552,105 @@ async fn handle_access_grant(
         .into_response();
     }
     let now = Utc::now();
-    let mins = req.effective_minutes(&kind);
+    let mut effective_req = req;
+    let mins = effective_req.effective_minutes(&kind);
     let (approval_value, approved_by, claimed_approval_id) = if kind.require_owner_approval {
-        let accepted = access_allow_answers(&kind.name, &req.target, mins);
-        let ans = match verify_owner_approval_answer(
-            &st,
+        let lineage = resolve_caller_lineage(&st, &id.caller).await;
+        let explicit_id = (!effective_req.approval_id.trim().is_empty())
+            .then_some(effective_req.approval_id.as_str());
+        let approval_req = build_access_grant_request(
             &id.caller,
-            &accepted,
-            &format!("{:?}", accepted[0]),
-            None,
-            None,
+            &st.pods.namespace,
+            lineage,
+            &kind,
+            &effective_req.target,
+            mins,
+            &effective_req.reason,
+            explicit_id,
             now,
-        )
-        .await
-        {
-            Ok(a) => a,
-            Err(e) => {
-                let metric = if e.status == StatusCode::FORBIDDEN {
-                    "denied"
-                } else {
-                    "error"
-                };
-                access.record_request(&req.kind, metric).await;
-                return e.into_response();
-            }
-        };
-        let expires_at = now + TimeDelta::minutes(mins);
+            st.approval_window,
+        );
+        let (raw_approval_id, effective_mins, claim_id, is_structured) =
+            match lookup_structured_grant(&st, &approval_req, explicit_id, now).await {
+                Ok(Some(grant)) => {
+                    let granted_secs = grant
+                        .granted
+                        .duration_seconds
+                        .unwrap_or((mins.max(1) as u64) * 60);
+                    let eff = duration_secs_to_minutes_ceil(granted_secs)
+                        .min(kind.max_minutes.max(1) as u64) as i64;
+                    let cid = format!("access:{}:{}", kind.name, grant.approval_id);
+                    (grant.approval_id, eff, cid, true)
+                }
+                Ok(None) => {
+                    let accepted = access_allow_answers(&kind.name, &effective_req.target, mins);
+                    if st.approvals.is_some() {
+                        match verify_owner_approval_answer(
+                            &st,
+                            &id.caller,
+                            &accepted,
+                            &format!("{:?}", accepted[0]),
+                            None,
+                            None,
+                            now,
+                        )
+                        .await
+                        {
+                            Ok(a) => {
+                                let cid = a.id.clone();
+                                (a.id, mins, cid, false)
+                            }
+                            Err(e) => {
+                                if let Some(resp) =
+                                    maybe_submit_approval_required(&st, &approval_req).await
+                                {
+                                    access.record_request(&effective_req.kind, "denied").await;
+                                    return resp;
+                                }
+                                let metric = if e.status == StatusCode::FORBIDDEN {
+                                    "denied"
+                                } else {
+                                    "error"
+                                };
+                                access.record_request(&effective_req.kind, metric).await;
+                                return e.into_response();
+                            }
+                        }
+                    } else if let Some(resp) =
+                        maybe_submit_approval_required(&st, &approval_req).await
+                    {
+                        access.record_request(&effective_req.kind, "denied").await;
+                        return resp;
+                    } else {
+                        access.record_request(&effective_req.kind, "error").await;
+                        return ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "approval_unsupported",
+                            "no approval source is configured for pods",
+                        )
+                        .into_response();
+                    }
+                }
+                Err(e) => {
+                    let metric = if e.status == StatusCode::FORBIDDEN {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    access.record_request(&effective_req.kind, metric).await;
+                    return e.into_response();
+                }
+            };
+        effective_req.minutes = effective_mins;
+        let expires_at = now + TimeDelta::minutes(effective_mins);
         let spent = SpentApproval {
-            id: ans.id.clone(),
+            id: claim_id.clone(),
             use_kind: format!("access:{}", kind.name),
             pod_uid: id.caller.uid.clone(),
             pod: id.caller.pod.clone(),
             session: id.caller.session.clone(),
             thread: id.caller.thread.clone(),
-            request_id: req.request_id.clone(),
+            request_id: effective_req.request_id.clone(),
             at: now,
             keep_until: Some(expires_at),
             review_node: id.caller.node.clone(),
@@ -2020,7 +2658,16 @@ async fn handle_access_grant(
         };
         if let Err(e) = st.ledger.claim(spent).await {
             if matches!(e, LedgerError::ApprovalSpent) {
-                access.record_request(&req.kind, "denied").await;
+                access.record_request(&effective_req.kind, "denied").await;
+                if is_structured {
+                    return ApiError::new(
+                        StatusCode::CONFLICT,
+                        "approval_spent",
+                        "approval already spent",
+                    )
+                    .into_response();
+                }
+                let accepted = access_allow_answers(&kind.name, &effective_req.target, mins);
                 return ApiError::new(
                     StatusCode::FORBIDDEN,
                     "not_approved",
@@ -2031,7 +2678,7 @@ async fn handle_access_grant(
                 )
                 .into_response();
             }
-            access.record_request(&req.kind, "error").await;
+            access.record_request(&effective_req.kind, "error").await;
             return ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "ledger_unavailable",
@@ -2039,17 +2686,17 @@ async fn handle_access_grant(
             )
             .into_response();
         }
-        (approval_digest(&ans.id), "owner", Some(ans.id))
+        (approval_digest(&raw_approval_id), "owner", Some(claim_id))
     } else {
         ("auto".to_string(), "auto", None)
     };
-    let entry = match access.build_entry(&req, &approval_value, now) {
+    let entry = match access.build_entry(&effective_req, &approval_value, now) {
         Ok(e) => e,
         Err(e) => {
             if let Some(ref aid) = claimed_approval_id {
                 let _ = st.ledger.release(aid).await;
             }
-            access.record_request(&req.kind, "rejected").await;
+            access.record_request(&effective_req.kind, "rejected").await;
             return e.into_response();
         }
     };
@@ -2084,7 +2731,7 @@ async fn handle_access_grant(
         if let Some(ref aid) = claimed_approval_id {
             let _ = st.ledger.release(aid).await;
         }
-        access.record_request(&req.kind, "error").await;
+        access.record_request(&effective_req.kind, "error").await;
         return ApiError::new(
             StatusCode::BAD_GATEWAY,
             "patch_failed",
@@ -2092,7 +2739,7 @@ async fn handle_access_grant(
         )
         .into_response();
     }
-    access.record_request(&req.kind, "issued").await;
+    access.record_request(&effective_req.kind, "issued").await;
     if !id.caller.thread.trim().is_empty() {
         let lineage = resolve_caller_lineage(&st, &id.caller).await;
         let root_thread = lineage
@@ -2369,91 +3016,158 @@ async fn handle_lan_egress_grant(
     }
 
     let now = Utc::now();
-    let since = now - TimeDelta::seconds(st.approval_window.as_secs() as i64);
-    let own_answers =
-        match read_thread_answers(&st, &id.caller.node, &id.caller.thread, since, now).await {
-            Ok(a) => a,
-            Err(e) => {
-                lan_egress.record_request("error").await;
-                return e.into_response();
-            }
-        };
-    let own_used = match spent_answer_ids(st.ledger.as_ref(), &own_answers).await {
-        Ok(u) => u,
-        Err(e) => {
-            lan_egress.record_request("error").await;
-            return e.into_response();
-        }
-    };
-    let approved = match lan_egress_approved(
-        &own_answers,
+    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+    let explicit_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
+    let approval_req = build_lan_egress_request(
+        &id.caller,
+        &st.pods.namespace,
+        lineage,
         validated.ip,
         &validated.ports,
         validated.minutes,
-        &id.caller.session,
-        &own_used,
+        &validated.reason,
+        explicit_id,
         now,
         st.approval_window,
-    ) {
-        Ok(a) => Ok(a.clone()),
-        Err(own_err) => {
-            if let Some(ref approvals) = st.approvals
-                && let Ok((Some(_), parent_ans)) = read_parent_approvals(
-                    approvals,
-                    &id.caller.node,
-                    &id.caller.thread,
-                    st.approval_window,
-                    now,
-                    |a| !a.is_empty(),
-                )
-                .await
-            {
-                let parent_used = spent_answer_ids(st.ledger.as_ref(), &parent_ans)
-                    .await
-                    .unwrap_or_default();
-                lan_egress_approved(
-                    &parent_ans,
+    );
+
+    let (raw_approval_id, effective_mins, claim_id, is_structured) = match lookup_structured_grant(
+        &st,
+        &approval_req,
+        explicit_id,
+        now,
+    )
+    .await
+    {
+        Ok(Some(grant)) => {
+            let granted_secs = grant
+                .granted
+                .duration_seconds
+                .unwrap_or((validated.minutes.max(1) as u64) * 60);
+            let eff = duration_secs_to_minutes_ceil(granted_secs).min(LAN_EGRESS_MAX_MINUTES as u64)
+                as i64;
+            let cid = format!("lan-egress:{}", grant.approval_id);
+            (grant.approval_id, eff, cid, true)
+        }
+        Ok(None) => {
+            if st.approvals.is_some() {
+                let since = now - TimeDelta::seconds(st.approval_window.as_secs() as i64);
+                let own_answers =
+                    match read_thread_answers(&st, &id.caller.node, &id.caller.thread, since, now)
+                        .await
+                    {
+                        Ok(a) => a,
+                        Err(e) => {
+                            lan_egress.record_request("error").await;
+                            return e.into_response();
+                        }
+                    };
+                let own_used = match spent_answer_ids(st.ledger.as_ref(), &own_answers).await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        lan_egress.record_request("error").await;
+                        return e.into_response();
+                    }
+                };
+                let approved = match lan_egress_approved(
+                    &own_answers,
                     validated.ip,
                     &validated.ports,
                     validated.minutes,
-                    &id.caller.thread,
-                    &parent_used,
+                    &id.caller.session,
+                    &own_used,
                     now,
                     st.approval_window,
-                )
-                .cloned()
-                .map_err(|_| own_err)
+                ) {
+                    Ok(a) => Ok(a.clone()),
+                    Err(own_err) => {
+                        if let Some(ref approvals) = st.approvals
+                            && let Ok((Some(_), parent_ans)) = read_parent_approvals(
+                                approvals,
+                                &id.caller.node,
+                                &id.caller.thread,
+                                st.approval_window,
+                                now,
+                                |a| !a.is_empty(),
+                            )
+                            .await
+                        {
+                            let parent_used = spent_answer_ids(st.ledger.as_ref(), &parent_ans)
+                                .await
+                                .unwrap_or_default();
+                            lan_egress_approved(
+                                &parent_ans,
+                                validated.ip,
+                                &validated.ports,
+                                validated.minutes,
+                                &id.caller.thread,
+                                &parent_used,
+                                now,
+                                st.approval_window,
+                            )
+                            .cloned()
+                            .map_err(|_| own_err)
+                        } else {
+                            Err(own_err)
+                        }
+                    }
+                };
+                match approved {
+                    Ok(a) => {
+                        let cid = a.id.clone();
+                        (a.id, validated.minutes, cid, false)
+                    }
+                    Err(reason) => {
+                        if let Some(resp) = maybe_submit_approval_required(&st, &approval_req).await
+                        {
+                            lan_egress.record_request("not_approved").await;
+                            return resp;
+                        }
+                        let metric = if reason.starts_with("the user answered") {
+                            "denied"
+                        } else {
+                            "not_approved"
+                        };
+                        lan_egress.record_request(metric).await;
+                        return ApiError::new(
+                                StatusCode::FORBIDDEN,
+                                "not_approved",
+                                format!(
+                                    "{reason}. Ask the user with AskUserQuestion (options {:?} and \"Deny\") first, and name this session ({}) in the question",
+                                    lan_egress_option(
+                                        validated.ip,
+                                        &validated.ports,
+                                        validated.minutes
+                                    ),
+                                    id.caller.session
+                                ),
+                            )
+                            .into_response();
+                    }
+                }
+            } else if let Some(resp) = maybe_submit_approval_required(&st, &approval_req).await {
+                lan_egress.record_request("not_approved").await;
+                return resp;
             } else {
-                Err(own_err)
+                lan_egress.record_request("error").await;
+                return ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "approval_unsupported",
+                    "no approval source is configured for pods",
+                )
+                .into_response();
             }
         }
-    };
-    let ans = match approved {
-        Ok(a) => a,
-        Err(reason) => {
-            let metric = if reason.starts_with("the user answered") {
-                "denied"
-            } else {
-                "not_approved"
-            };
-            lan_egress.record_request(metric).await;
-            return ApiError::new(
-                StatusCode::FORBIDDEN,
-                "not_approved",
-                format!(
-                    "{reason}. Ask the user with AskUserQuestion (options {:?} and \"Deny\") first, and name this session ({}) in the question",
-                    lan_egress_option(validated.ip, &validated.ports, validated.minutes),
-                    id.caller.session
-                ),
-            )
-            .into_response();
+        Err(e) => {
+            lan_egress.record_request("denied").await;
+            return e.into_response();
         }
     };
 
-    let expires_at = now + TimeDelta::minutes(validated.minutes);
-    let approval_id = approval_digest(&ans.id);
+    let expires_at = now + TimeDelta::minutes(effective_mins);
+    let approval_id = approval_digest(&raw_approval_id);
     let mut spent = SpentApproval {
-        id: ans.id.clone(),
+        id: claim_id.clone(),
         use_kind: "lan-egress".to_string(),
         pod_uid: id.caller.uid.clone(),
         pod: id.caller.pod.clone(),
@@ -2468,6 +3182,14 @@ async fn handle_lan_egress_grant(
     if let Err(e) = st.ledger.claim(spent.clone()).await {
         if matches!(e, LedgerError::ApprovalSpent) {
             lan_egress.record_request("not_approved").await;
+            if is_structured {
+                return ApiError::new(
+                    StatusCode::CONFLICT,
+                    "approval_spent",
+                    "approval already spent",
+                )
+                .into_response();
+            }
             return ApiError::new(
                 StatusCode::FORBIDDEN,
                 "not_approved",
@@ -2503,7 +3225,7 @@ async fn handle_lan_egress_grant(
     {
         Ok(g) => g,
         Err(e) => {
-            let _ = st.ledger.release(&ans.id).await;
+            let _ = st.ledger.release(&claim_id).await;
             lan_egress.record_request("error").await;
             return e.into_response();
         }
@@ -2514,7 +3236,7 @@ async fn handle_lan_egress_grant(
         "name": grant.name,
         "ip": grant.ip,
         "ports": grant.ports,
-        "minutes": validated.minutes,
+        "minutes": effective_mins,
         "grantedAt": grant.granted_at,
         "expiresAt": grant.expires_at,
         "reason": grant.reason,
@@ -2677,7 +3399,60 @@ async fn handle_exec_run(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    match exec.run(&id.caller, &req, "", Utc::now()).await {
+    let now = Utc::now();
+    let mut effective_req = req;
+    let approval_id =
+        if st.approval_backend.is_some() || st.approval_callback_hmac_secret_file.is_some() {
+            if effective_req.namespace.trim().is_empty()
+                || effective_req.pod.trim().is_empty()
+                || effective_req.command.is_empty()
+            {
+                return ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "namespace, pod, and command are required",
+                )
+                .into_response();
+            }
+            let lineage = resolve_caller_lineage(&st, &id.caller).await;
+            let explicit_id = (!effective_req.approval_id.trim().is_empty())
+                .then_some(effective_req.approval_id.as_str());
+            let approval_req = build_pod_exec_request(
+                &id.caller,
+                &st.pods.namespace,
+                lineage,
+                effective_req.namespace.trim(),
+                effective_req.pod.trim(),
+                effective_req.container.trim(),
+                &effective_req.command,
+                effective_req.timeout_seconds,
+                &effective_req.reason,
+                explicit_id,
+                now,
+                st.approval_window,
+            );
+            match lookup_structured_grant(&st, &approval_req, explicit_id, now).await {
+                Ok(Some(grant)) => {
+                    if let Some(secs) = grant.granted.duration_seconds {
+                        effective_req.timeout_seconds = secs;
+                    }
+                    grant.approval_id
+                }
+                Ok(None) => {
+                    if let Some(resp) = maybe_submit_approval_required(&st, &approval_req).await {
+                        return resp;
+                    }
+                    effective_req.approval_id.clone()
+                }
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            effective_req.approval_id.clone()
+        };
+    match exec
+        .run(&id.caller, &effective_req, &approval_id, now)
+        .await
+    {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => e.into_response(),
     }
@@ -2755,6 +3530,9 @@ pub struct BrokerConfig {
     pub lan_egress_config: LanEgressConfig,
     pub fallback_readers_raw: Option<String>,
     pub fallback_token_file: Option<PathBuf>,
+    pub approval_backend_url: Option<String>,
+    pub approval_backend_token_file: Option<PathBuf>,
+    pub approval_callback_hmac_secret_file: Option<PathBuf>,
 }
 
 impl BrokerConfig {
@@ -2896,6 +3674,17 @@ impl BrokerConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let approval_backend_url = get("APPROVAL_BACKEND_URL")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let approval_backend_token_file = get("APPROVAL_BACKEND_TOKEN_FILE")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let approval_callback_hmac_secret_file = get("APPROVAL_CALLBACK_HMAC_SECRET_FILE")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
         Ok(Self {
             listen_addr,
@@ -2926,6 +3715,9 @@ impl BrokerConfig {
             lan_egress_config,
             fallback_readers_raw,
             fallback_token_file,
+            approval_backend_url,
+            approval_backend_token_file,
+            approval_callback_hmac_secret_file,
         })
     }
 }
@@ -3059,6 +3851,20 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         None
     };
 
+    let approval_backend = match ext.approval_backend {
+        Some(backend) => Some(backend),
+        None => match cfg.approval_backend_url {
+            Some(url) => Some(Arc::new(
+                HttpApprovalBackend::new(url, cfg.approval_backend_token_file.clone())
+                    .map_err(|e| format!("approval backend: {e}"))?,
+            ) as Arc<dyn ApprovalBackend>),
+            None => None,
+        },
+    };
+    let approval_callback_hmac_secret_file = ext
+        .approval_callback_hmac_secret_file
+        .or(cfg.approval_callback_hmac_secret_file);
+
     let telemetry: Arc<dyn TelemetrySink> = ext
         .telemetry
         .unwrap_or_else(|| Arc::new(PodTelemetry::new()));
@@ -3070,6 +3876,9 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         thread_grants: thread_grants.clone(),
         approval_window: cfg.approval_window,
         approvals,
+        approval_backend,
+        approval_callback_hmac_secret_file,
+        approval_callback_cache: CallbackDecisionCache::default(),
         secret_gate: ext.secret_gate,
         access,
         access_label: cfg.access_label,

@@ -30,6 +30,9 @@ pub struct HostRaiseRequest {
     /// when `auto` is true.
     #[serde(default)]
     pub current_memory_max: String,
+    /// Optional structured approval ID for retrying after owner approval.
+    #[serde(rename = "approvalId", alias = "approval_id", default)]
+    pub approval_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +52,20 @@ pub struct HostRaiseResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub approved_by: String,
+    #[serde(
+        rename = "grantedBytes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub granted_bytes: Option<u64>,
+    #[serde(
+        rename = "appliedBytes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub applied_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clamped: bool,
 }
 
 /// Validates and plans a host systemd unit raise without invoking D-Bus.
@@ -239,6 +256,9 @@ pub fn plan_host_raise(
             cpu_quota: req.cpu_quota.trim().to_string(),
             soft_overhead_bytes,
             approved_by,
+            granted_bytes: None,
+            applied_bytes: None,
+            clamped: false,
         },
     ))
 }

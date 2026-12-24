@@ -15,8 +15,8 @@ name = "agent-resource"
 path = "src/main.rs"
 
 [dependencies]
-agent-resource-broker = { path = "../broker", version = "0.2.0" }
-agent-resource-core = { path = "../core", version = "0.2.0", features = ["kube", "t3-state"] }
+agent-resource-broker = { path = "../broker", version = "0.3.0" }
+agent-resource-core = { path = "../core", version = "0.3.0", features = ["kube", "t3-state"] }
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 hyper = { version = "1", features = ["http1", "server"] }

@@ -14,6 +14,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use agent_resource_broker::access::{AccessBroker, AccessKind};
+use agent_resource_broker::approval_backend::{
+    CallbackDecisionCache, InMemoryApprovalBackend, compute_callback_signature,
+};
 use agent_resource_broker::approval_failover::{ApprovalFailover, InMemoryApprovalMirror};
 use agent_resource_broker::common::PodCaller;
 use agent_resource_broker::delegation::DelegationBroker;
@@ -21,6 +24,7 @@ use agent_resource_broker::delegation_evidence::{
     DELEGATION_EVIDENCE_PATH, DelegationEvidenceRequest, DelegationEvidenceResponse,
 };
 use agent_resource_broker::delegation_ledger::{DelegationLedger, MemDelegationLedger};
+use agent_resource_broker::exec::ExecBroker;
 use agent_resource_broker::lan_egress::{LanEgressBroker, LanEgressConfig, parse_cidr_list};
 use agent_resource_broker::ledger::MemLedger;
 use agent_resource_broker::podraise::PodRaiser;
@@ -31,15 +35,19 @@ use agent_resource_broker::telemetry::PodTelemetry;
 use agent_resource_broker::thread_grants::{MemThreadGrantStore, ThreadGrantStore};
 use agent_resource_broker::thread_root::ThreadRootRateLimiter;
 use agent_resource_core::approval::Answer;
+use agent_resource_core::approval_contract::{
+    APPROVAL_CONTRACT_VERSION, ApprovedParameters, DecisionActorKind, DecisionStatus,
+    StructuredApprovalDecision,
+};
 use agent_resource_core::cgroup::Pressure;
 use agent_resource_core::kube::KubeApi;
 use agent_resource_core::memory_policy::{AutoRaisePolicy, HostMemorySnapshot, SoftOverheadPolicy};
 use chrono::Utc;
 
 use super::{
-    BrokerState, DEFAULT_ACCESS_ANNOTATION, DEFAULT_ACCESS_LABEL, DEFAULT_APPROVAL_WINDOW,
-    PodRaiseLog, broker_router, broker_router_with_extensions, default_host_pressure_provider,
-    format_pod_raise_log,
+    BrokerConfig, BrokerState, DEFAULT_ACCESS_ANNOTATION, DEFAULT_ACCESS_LABEL,
+    DEFAULT_APPROVAL_WINDOW, PodRaiseLog, broker_router, broker_router_with_extensions,
+    default_host_pressure_provider, format_pod_raise_log,
 };
 
 struct StubSecretGate;
@@ -200,7 +208,8 @@ async fn start_mock_kube(pod_annotations: Arc<Mutex<HashMap<String, String>>>) -
         )
         .route(
             "/apis/networking.k8s.io/v1/namespaces/agents/networkpolicies",
-            get(|| async { Json(json!({"items": []})) }),
+            get(|| async { Json(json!({"items": []})) })
+                .post(|| async { (StatusCode::CREATED, Json(json!({}))) }),
         );
 
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -222,6 +231,9 @@ fn minimal_broker_state(kube_base: &str, kube_tok: &std::path::Path) -> BrokerSt
         thread_grants: Arc::new(MemThreadGrantStore::default()),
         approval_window: DEFAULT_APPROVAL_WINDOW,
         approvals: None,
+        approval_backend: None,
+        approval_callback_hmac_secret_file: None,
+        approval_callback_cache: CallbackDecisionCache::default(),
         secret_gate: None,
         access: None,
         access_label: DEFAULT_ACCESS_LABEL.to_string(),
@@ -1120,4 +1132,846 @@ async fn delegation_consume_rejects_releasing_another_pods_slot() {
         .await
         .unwrap();
     assert_eq!(r3.status(), StatusCode::OK);
+}
+
+fn make_owner_decision(
+    approval_id: &str,
+    request_hash: &str,
+    status: DecisionStatus,
+    granted: ApprovedParameters,
+) -> StructuredApprovalDecision {
+    StructuredApprovalDecision {
+        schema_version: APPROVAL_CONTRACT_VERSION,
+        approval_id: approval_id.to_string(),
+        request_hash: request_hash.to_string(),
+        decision: status,
+        decided_by: "owner@example".to_string(),
+        actor_kind: DecisionActorKind::Owner,
+        decided_at: Utc::now(),
+        settled: true,
+        granted,
+        reason: None,
+    }
+}
+
+#[tokio::test]
+async fn structured_ssh_lease_and_extend_use_owner_granted_duration_and_enforce_single_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+
+    let signed_valid_for = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let signed_capture = signed_valid_for.clone();
+    let signer_app = Router::new().route(
+        "/sign",
+        post(move |Json(body): Json<Value>| {
+            let cap = signed_capture.clone();
+            async move {
+                if let (Some(after), Some(before)) =
+                    (body["validAfter"].as_i64(), body["validBefore"].as_i64())
+                {
+                    // validAfter is backdated by SSH_BACKDATE_SECS (60s).
+                    cap.lock().await.push((before - after - 60) as u64);
+                }
+                Json(SignResponse {
+                    ok: true,
+                    certificate: "ssh-ed25519-cert-v01@openssh.com AAAATEST".into(),
+                    error: String::new(),
+                })
+            }
+        }),
+    );
+    let signer_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let signer_addr = signer_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(signer_ln, signer_app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    backend
+        .set_card_url_prefix("https://approvals.example/cards")
+        .await;
+    let ledger = Arc::new(MemLedger::default());
+    let ssh = Arc::new(SshBroker::new(
+        format!("http://{signer_addr}"),
+        http.clone(),
+        ledger.clone(),
+        None,
+        None,
+    ));
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.ledger = ledger;
+    state.ssh = Some(ssh);
+    state.approval_backend = Some(backend.clone());
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // 1. Initial request returns 403 approval_required with card_url and approval_request.
+    let r1 = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 30
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+    let body1: Value = r1.json().await.unwrap();
+    assert_eq!(body1["code"], "approval_required");
+    let approval_id = body1["approval_id"].as_str().unwrap().to_string();
+    let request_hash = body1["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(body1["card_url"].as_str().unwrap().contains(&approval_id));
+
+    // 2. Owner shortens duration from requested 30m (1800s) to 10m (600s).
+    backend
+        .record_decision(make_owner_decision(
+            &approval_id,
+            &request_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                duration_seconds: Some(600),
+                ..Default::default()
+            },
+        ))
+        .await;
+
+    let r2 = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 30,
+            "approvalId": approval_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    // Signer received owner's granted 600s, not requested 1800s.
+    assert_eq!(*signed_valid_for.lock().await, vec![600]);
+
+    // 3. Replaying the same one-shot approval_id fails with 409 approval_spent.
+    let r_replay = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 30,
+            "approvalId": approval_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_replay.status(), StatusCode::CONFLICT);
+    let replay_body: Value = r_replay.json().await.unwrap();
+    assert_eq!(replay_body["code"], "approval_spent");
+
+    // 4. Extending the lease also uses structured approval with owner-modified duration.
+    let r_ext1 = http
+        .post(format!("{base}/ssh/extend"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "minutes": 30
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ext1.status(), StatusCode::FORBIDDEN);
+    let ext1_body: Value = r_ext1.json().await.unwrap();
+    assert_eq!(ext1_body["code"], "approval_required");
+    let ext_id = ext1_body["approval_id"].as_str().unwrap().to_string();
+    let ext_hash = ext1_body["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    backend
+        .record_decision(make_owner_decision(
+            &ext_id,
+            &ext_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                duration_seconds: Some(300),
+                ..Default::default()
+            },
+        ))
+        .await;
+
+    let r_ext2 = http
+        .post(format!("{base}/ssh/extend"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "minutes": 30,
+            "approvalId": ext_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ext2.status(), StatusCode::OK);
+    let ext2_body: Value = r_ext2.json().await.unwrap();
+    // Initial owner grant was 10m (600s) + owner extend grant was 5m (300s) = 15m total.
+    assert_eq!(ext2_body["grant"]["totalMinutes"], 15);
+    let signed = signed_valid_for.lock().await;
+    assert_eq!(signed.len(), 2);
+    assert_eq!(signed[1], 300);
+}
+
+#[tokio::test]
+async fn structured_access_and_lan_egress_apply_owner_duration_and_block_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+    let http = reqwest::Client::new();
+    let api = Arc::new(KubeApi::new(&kube_base, &kube_tok, http.clone()));
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.approval_backend = Some(backend.clone());
+    state.access = Some(Arc::new(AccessBroker::new(vec![AccessKind::db_read(
+        vec!["analytics".into()],
+    )])));
+    state.lan_egress = Some(Arc::new(LanEgressBroker::new(
+        api,
+        "agents",
+        LanEgressConfig {
+            allowed_cidrs: parse_cidr_list("10.0.0.0/8").unwrap(),
+            denied_cidrs: Vec::new(),
+        },
+    )));
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // Access grant: request 30m, owner grants 5m (300s).
+    let a1 = http
+        .post(format!("{base}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"kind": "db-read", "target": "analytics", "minutes": 30}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a1.status(), StatusCode::FORBIDDEN);
+    let a1_body: Value = a1.json().await.unwrap();
+    assert_eq!(a1_body["code"], "approval_required");
+    let acc_id = a1_body["approval_id"].as_str().unwrap().to_string();
+    let acc_hash = a1_body["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    backend
+        .record_decision(make_owner_decision(
+            &acc_id,
+            &acc_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                duration_seconds: Some(300),
+                ..Default::default()
+            },
+        ))
+        .await;
+
+    let a2 = http
+        .post(format!("{base}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "kind": "db-read",
+            "target": "analytics",
+            "minutes": 30,
+            "approvalId": acc_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a2.status(), StatusCode::OK);
+    let a2_body: Value = a2.json().await.unwrap();
+    assert_eq!(a2_body["approvedBy"], "owner");
+
+    let a_replay = http
+        .post(format!("{base}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "kind": "db-read",
+            "target": "analytics",
+            "minutes": 30,
+            "approvalId": acc_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a_replay.status(), StatusCode::CONFLICT);
+
+    // LAN egress: request 30m, owner grants 10m (600s).
+    let e1 = http
+        .post(format!("{base}/egress/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "ip": "10.0.1.5",
+            "ports": [8080],
+            "minutes": 30,
+            "reason": "test"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e1.status(), StatusCode::FORBIDDEN);
+    let e1_body: Value = e1.json().await.unwrap();
+    assert_eq!(e1_body["code"], "approval_required");
+    let eg_id = e1_body["approval_id"].as_str().unwrap().to_string();
+    let eg_hash = e1_body["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    backend
+        .record_decision(make_owner_decision(
+            &eg_id,
+            &eg_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                duration_seconds: Some(600),
+                ..Default::default()
+            },
+        ))
+        .await;
+
+    let e2 = http
+        .post(format!("{base}/egress/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "ip": "10.0.1.5",
+            "ports": [8080],
+            "minutes": 30,
+            "reason": "test",
+            "approvalId": eg_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e2.status(), StatusCode::OK);
+    let e2_body: Value = e2.json().await.unwrap();
+    assert_eq!(e2_body["grant"]["ip"], "10.0.1.5");
+
+    let e_replay = http
+        .post(format!("{base}/egress/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "ip": "10.0.1.5",
+            "ports": [8080],
+            "minutes": 30,
+            "reason": "test",
+            "approvalId": eg_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e_replay.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn structured_pod_raise_applies_owner_values_clamps_headroom_and_enforces_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+    let http = reqwest::Client::new();
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    let thread_grants = Arc::new(MemThreadGrantStore::default());
+
+    let gib = 1024u64 * 1024 * 1024;
+    // Shared mutable snapshot so we can drop available RAM between approval and apply.
+    let snap = Arc::new(std::sync::Mutex::new(HostMemorySnapshot {
+        total_bytes: 64 * gib,
+        available_bytes: 32 * gib, // above reserve (16 GiB) -> headroom = 16 GiB, current 8 GiB -> cap 24 GiB
+        swap_total_bytes: 8 * gib,
+        swap_free_bytes: 8 * gib,
+        psi_some: Pressure {
+            avg10: 25.0,
+            avg60: 20.0,
+            avg300: 15.0,
+            total: 100,
+        }, // PSI high so auto-raise denies and forces manual structured approval
+        psi_full: Pressure::default(),
+        psi_available: true,
+    }));
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.approval_backend = Some(backend.clone());
+    state.thread_grants = thread_grants.clone();
+    let snap_reader = snap.clone();
+    state.host_pressure =
+        Arc::new(move |node| (node == "node-a").then(|| *snap_reader.lock().unwrap()));
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // 1. Initial raise request (8Gi -> 24Gi, 4 -> 8 CPU) returns 403 approval_required.
+    let r1 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi", "cpu": "8"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+    let body1: Value = r1.json().await.unwrap();
+    assert_eq!(body1["code"], "approval_required");
+    let approval_id = body1["approval_id"].as_str().unwrap().to_string();
+    let request_hash = body1["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Tampered non-owner decision is rejected with 403 not_owner.
+    let mut bad_actor = make_owner_decision(
+        &approval_id,
+        &request_hash,
+        DecisionStatus::Approved,
+        ApprovedParameters {
+            memory_bytes: Some(16 * gib),
+            cpu_millis: Some(6000),
+            ..Default::default()
+        },
+    );
+    bad_actor.actor_kind = DecisionActorKind::Agent;
+    backend.record_decision(bad_actor).await;
+    let r_bad_actor = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi", "cpu": "8", "approvalId": approval_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_actor.status(), StatusCode::FORBIDDEN);
+    let bad_actor_body: Value = r_bad_actor.json().await.unwrap();
+    assert_eq!(bad_actor_body["code"], "not_owner");
+
+    // 3. Tampered memory_bytes above policy ceiling is rejected with 403 policy_ceiling_exceeded.
+    backend
+        .record_decision(make_owner_decision(
+            &approval_id,
+            &request_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(128 * gib),
+                cpu_millis: Some(6000),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let r_ceiling = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi", "cpu": "8", "approvalId": approval_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ceiling.status(), StatusCode::FORBIDDEN);
+    let ceiling_body: Value = r_ceiling.json().await.unwrap();
+    assert_eq!(ceiling_body["code"], "policy_ceiling_exceeded");
+
+    // 4. Owner grants 20Gi memory and 6000m CPU, then live available RAM drops to 24Gi
+    //    (reserve 16Gi -> 8Gi free headroom -> live cap = 8Gi + 8Gi = 16Gi < 20Gi granted).
+    backend
+        .record_decision(make_owner_decision(
+            &approval_id,
+            &request_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(20 * gib),
+                cpu_millis: Some(6000),
+                ..Default::default()
+            },
+        ))
+        .await;
+    snap.lock().unwrap().available_bytes = 24 * gib;
+
+    let r_clamped = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi", "cpu": "8", "approvalId": approval_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_clamped.status(), StatusCode::OK);
+    let clamped_body: Value = r_clamped.json().await.unwrap();
+    assert_eq!(clamped_body["grantedBytes"], 20 * gib);
+    assert_eq!(clamped_body["appliedBytes"], 16 * gib);
+    assert_eq!(clamped_body["clamped"], true);
+    assert_eq!(clamped_body["memoryBytes"], 16 * gib);
+    assert_eq!(clamped_body["cpuMilli"], 6000);
+
+    // Verify ThreadGrant persisted the owner's granted ceiling.
+    let grants = thread_grants
+        .list_for_thread("agents", "thread-1")
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(
+        grants[0].payload,
+        agent_resource_broker::thread_grants::ThreadGrantPayload::PodRaise {
+            memory_bytes: Some(20 * gib),
+            cpu_milli: Some(6000),
+        }
+    );
+
+    // 5. Live headroom drops below reserve (available 12Gi < 16Gi reserve) -> 409 headroom_exhausted.
+    snap.lock().unwrap().available_bytes = 12 * gib;
+    let r_exhausted = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi", "cpu": "8", "approvalId": approval_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_exhausted.status(), StatusCode::CONFLICT);
+    let exhausted_body: Value = r_exhausted.json().await.unwrap();
+    assert_eq!(exhausted_body["code"], "headroom_exhausted");
+
+    // 6. Owner declines -> revokes existing ThreadGrant and returns 403 owner_declined.
+    backend
+        .record_decision(make_owner_decision(
+            &approval_id,
+            &request_hash,
+            DecisionStatus::Declined,
+            ApprovedParameters::default(),
+        ))
+        .await;
+    let r_declined = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi", "cpu": "8", "approvalId": approval_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_declined.status(), StatusCode::FORBIDDEN);
+    let declined_body: Value = r_declined.json().await.unwrap();
+    assert_eq!(declined_body["code"], "owner_declined");
+    let grants_after = thread_grants
+        .list_for_thread("agents", "thread-1")
+        .await
+        .unwrap();
+    assert!(grants_after.is_empty());
+}
+
+#[tokio::test]
+async fn structured_exec_run_requires_approval_and_enforces_owner_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+    let http = reqwest::Client::new();
+    let api = Arc::new(KubeApi::new(&kube_base, &kube_tok, http.clone()));
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    let ledger = Arc::new(MemLedger::default());
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.ledger = ledger.clone();
+    state.approval_backend = Some(backend.clone());
+    state.exec = Some(Arc::new(ExecBroker::new(
+        api,
+        state.pods.clone(),
+        ledger,
+        vec!["agents".into()],
+    )));
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // 1. Without approval_id, /exec/run must NOT succeed (fixes v0.2 empty approval_id gap).
+    let r1 = http
+        .post(format!("{base}/exec/run"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "namespace": "agents",
+            "pod": "agent-2",
+            "command": ["echo", "hi"],
+            "timeoutSeconds": 60,
+            "reason": "diagnostics"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+    let body1: Value = r1.json().await.unwrap();
+    assert_eq!(body1["code"], "approval_required");
+    let exec_id = body1["approval_id"].as_str().unwrap().to_string();
+    let exec_hash = body1["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Tampered timeout exceeding EXEC_MAX_TIMEOUT (300s) is rejected with 403 policy_ceiling_exceeded.
+    backend
+        .record_decision(make_owner_decision(
+            &exec_id,
+            &exec_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                duration_seconds: Some(999),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let r_tampered = http
+        .post(format!("{base}/exec/run"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "namespace": "agents",
+            "pod": "agent-2",
+            "command": ["echo", "hi"],
+            "timeoutSeconds": 60,
+            "reason": "diagnostics",
+            "approvalId": exec_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tampered.status(), StatusCode::FORBIDDEN);
+    let tampered_body: Value = r_tampered.json().await.unwrap();
+    assert_eq!(tampered_body["code"], "policy_ceiling_exceeded");
+
+    // 3. Owner declines -> rejected with 403 owner_declined.
+    backend
+        .record_decision(make_owner_decision(
+            &exec_id,
+            &exec_hash,
+            DecisionStatus::Declined,
+            ApprovedParameters::default(),
+        ))
+        .await;
+    let r_declined = http
+        .post(format!("{base}/exec/run"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "namespace": "agents",
+            "pod": "agent-2",
+            "command": ["echo", "hi"],
+            "timeoutSeconds": 60,
+            "reason": "diagnostics",
+            "approvalId": exec_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_declined.status(), StatusCode::FORBIDDEN);
+    let declined_body: Value = r_declined.json().await.unwrap();
+    assert_eq!(declined_body["code"], "owner_declined");
+
+    // 4. Valid owner approval with shortened 15s timeout passes approval gate and reaches kube exec.
+    backend
+        .record_decision(make_owner_decision(
+            &exec_id,
+            &exec_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                duration_seconds: Some(15),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let r_approved = http
+        .post(format!("{base}/exec/run"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "namespace": "agents",
+            "pod": "agent-2",
+            "command": ["echo", "hi"],
+            "timeoutSeconds": 60,
+            "reason": "diagnostics",
+            "approvalId": exec_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    // Mock kube does not implement WebSocket exec, so we expect a non-403/non-400 kube error
+    // (confirming the approval gate accepted the owner's decision and invoked exec.run).
+    assert_ne!(r_approved.status(), StatusCode::FORBIDDEN);
+    assert_ne!(r_approved.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn approval_callback_verifies_hmac_and_feeds_decision_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    let secret_file = dir.path().join("hmac.secret");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+    fs::write(&secret_file, "super-secret-callback-key\n").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+    let http = reqwest::Client::new();
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.approval_backend = Some(backend.clone());
+    state.approval_callback_hmac_secret_file = Some(secret_file);
+    state.access = Some(Arc::new(AccessBroker::new(vec![AccessKind::db_read(
+        vec!["analytics".into()],
+    )])));
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // Submit an access request to obtain approval_id and request_hash.
+    let r1 = http
+        .post(format!("{base}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"kind": "db-read", "target": "analytics", "minutes": 20}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+    let b1: Value = r1.json().await.unwrap();
+    let approval_id = b1["approval_id"].as_str().unwrap().to_string();
+    let request_hash = b1["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let decision = make_owner_decision(
+        &approval_id,
+        &request_hash,
+        DecisionStatus::Approved,
+        ApprovedParameters {
+            duration_seconds: Some(300),
+            ..Default::default()
+        },
+    );
+    let raw_body = serde_json::to_vec(&decision).unwrap();
+    let ts = Utc::now().to_rfc3339();
+    let good_sig = compute_callback_signature(b"super-secret-callback-key", &ts, &raw_body);
+
+    // 1. Missing or invalid HMAC signature is rejected with 401.
+    let bad_sig_res = http
+        .post(format!("{base}/v1/approvals/callback"))
+        .header("X-Approval-Timestamp", &ts)
+        .header("X-Approval-Signature", "sha256=deadbeef")
+        .header("content-type", "application/json")
+        .body(raw_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sig_res.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Non-owner actor with valid HMAC is rejected with 403.
+    let mut non_owner = decision.clone();
+    non_owner.actor_kind = DecisionActorKind::Agent;
+    let non_owner_body = serde_json::to_vec(&non_owner).unwrap();
+    let non_owner_sig =
+        compute_callback_signature(b"super-secret-callback-key", &ts, &non_owner_body);
+    let non_owner_res = http
+        .post(format!("{base}/v1/approvals/callback"))
+        .header("X-Approval-Timestamp", &ts)
+        .header("X-Approval-Signature", non_owner_sig)
+        .header("content-type", "application/json")
+        .body(non_owner_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_owner_res.status(), StatusCode::FORBIDDEN);
+
+    // 3. Valid signed owner callback succeeds with 200 and populates the cache.
+    let ok_cb = http
+        .post(format!("{base}/v1/approvals/callback"))
+        .header("X-Approval-Timestamp", &ts)
+        .header("X-Approval-Signature", good_sig)
+        .header("content-type", "application/json")
+        .body(raw_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_cb.status(), StatusCode::OK);
+
+    // 4. Subsequent /access/grant succeeds purely from the callback cache (backend has no decision).
+    let r2 = http
+        .post(format!("{base}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "kind": "db-read",
+            "target": "analytics",
+            "minutes": 20,
+            "approvalId": approval_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+}
+
+#[test]
+fn broker_config_from_env_parses_approval_backend_settings() {
+    let vars = [
+        ("APPROVAL_BACKEND_URL", "https://approvals.example"),
+        ("APPROVAL_BACKEND_TOKEN_FILE", "/run/secrets/approval-token"),
+        (
+            "APPROVAL_CALLBACK_HMAC_SECRET_FILE",
+            "/run/secrets/callback-hmac",
+        ),
+    ];
+    let cfg = BrokerConfig::from_env(|k| {
+        vars.iter()
+            .find(|(key, _)| *key == k)
+            .map(|(_, v)| (*v).to_string())
+    })
+    .unwrap();
+    assert_eq!(
+        cfg.approval_backend_url.as_deref(),
+        Some("https://approvals.example")
+    );
+    assert_eq!(
+        cfg.approval_backend_token_file
+            .as_deref()
+            .and_then(|p| p.to_str()),
+        Some("/run/secrets/approval-token")
+    );
+    assert_eq!(
+        cfg.approval_callback_hmac_secret_file
+            .as_deref()
+            .and_then(|p| p.to_str()),
+        Some("/run/secrets/callback-hmac")
+    );
 }
