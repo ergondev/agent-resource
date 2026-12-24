@@ -3683,3 +3683,156 @@ async fn unscoped_and_callback_declines_revoke_durable_pod_raise_and_beat_legacy
         );
     }
 }
+
+#[tokio::test]
+async fn access_grant_fails_closed_when_kind_targets_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::new()))).await;
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.access = Some(Arc::new(AccessBroker::new(vec![
+        AccessKind::metrics_scrape(vec![]).with_require_owner_approval(false),
+    ])));
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+
+    let http = reqwest::Client::new();
+    for target in ["", "anything"] {
+        let r = http
+            .post(format!("{base}/access/grant"))
+            .bearer_auth("pod-token")
+            .json(&json!({"kind": "metrics-scrape", "target": target, "minutes": 10}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "empty targets allowlist must fail closed for target={target:?}"
+        );
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["code"],
+            "target_not_allowed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unreadable_parent_thread_fails_closed_on_raise_and_self() {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant, ThreadGrantPayload};
+    use axum::routing::get;
+    use chrono::TimeDelta;
+    const GIB: u64 = 1 << 30;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let kube = start_mock_kube_with_resize_capture(
+        "node-a".into(),
+        Arc::new(AtomicBool::new(false)),
+        patches.clone(),
+    )
+    .await;
+
+    // Mock approval reader whose `/parent` returns 500 (unreadable parent chain).
+    let reader_app = axum::Router::new().route(
+        "/parent",
+        get(|| async {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "parent lookup unavailable"})),
+            )
+        }),
+    );
+    let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reader_url = format!("http://{}", rln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(rln, reader_app).await;
+    });
+
+    let grants = Arc::new(MemThreadGrantStore::default());
+    let now = Utc::now();
+    let p = ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(16 * GIB),
+        cpu_milli: None,
+    };
+    grants
+        .upsert(ThreadGrant {
+            id: ThreadGrant::deterministic_id("agents", "thread-1", &p),
+            namespace: "agents".into(),
+            owner_thread: "thread-1".into(),
+            root_thread: "thread-1".into(),
+            scope: GrantScope::ThreadTree,
+            payload: p,
+            granted_at: now - TimeDelta::seconds(600),
+            expires_at: now + TimeDelta::hours(5),
+            approval_id: "appr-old".into(),
+            approved_by: "owner".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+    let mut readers = HashMap::new();
+    readers.insert("node-a".to_string(), reader_url);
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.approvals = Some(Arc::new(ApprovalFailover::new(None, readers, http.clone())));
+    st.thread_grants = grants;
+    st.host_pressure = Arc::new(move |_| {
+        Some(HostMemorySnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 40 * GIB,
+            swap_total_bytes: 8 * GIB,
+            swap_free_bytes: 8 * GIB,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+
+    // 1. GET /self must NOT re-apply durable pod-raise when parent chain is unreadable.
+    let self_r = http
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_r.status(), StatusCode::OK);
+    assert_eq!(
+        patches.lock().await.len(),
+        0,
+        "unreadable parent thread must block durable grant re-apply on GET /self"
+    );
+
+    // 2. POST /raise must fail closed with 502 approval_unreadable.
+    let raise_r = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raise_r.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        raise_r.json::<Value>().await.unwrap()["code"],
+        "approval_unreadable"
+    );
+}

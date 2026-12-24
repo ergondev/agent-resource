@@ -161,18 +161,23 @@ impl AccessRequest {
                 format!("access kind {:?} is not configured", self.kind),
             )
         })?;
-        if !kind.targets.is_empty() {
-            let target = self.target.trim();
-            if target.is_empty() || !kind.targets.iter().any(|t| t == target) {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_target",
-                    format!(
-                        "target {:?} is not allowed for access kind {:?}",
-                        self.target, self.kind
-                    ),
-                ));
-            }
+        if kind.targets.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "target_not_allowed",
+                format!("no targets are allowed for access kind {:?}", self.kind),
+            ));
+        }
+        let target = self.target.trim();
+        if target.is_empty() || !kind.targets.iter().any(|t| t == target) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_target",
+                format!(
+                    "target {:?} is not allowed for access kind {:?}",
+                    self.target, self.kind
+                ),
+            ));
         }
         if self.minutes < 0 || self.minutes > kind.max_minutes {
             return Err(ApiError::new(
@@ -529,5 +534,25 @@ mod tests {
         };
         let entry = broker.build_entry(&ok_req, "digest", now).unwrap();
         assert_eq!(entry.target, "metrics-a");
+    }
+
+    #[test]
+    fn validate_fails_closed_when_targets_empty() {
+        let broker = AccessBroker::new(vec![AccessKind::metrics_scrape(vec![])]);
+        let now = Utc::now();
+
+        for target in ["", "   ", "anything"] {
+            let req = AccessRequest {
+                kind: "metrics-scrape".into(),
+                target: target.into(),
+                minutes: 15,
+                reason: "scrape".into(),
+                request_id: String::new(),
+                approval_id: String::new(),
+            };
+            let err = broker.build_entry(&req, "digest", now).unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.code, "target_not_allowed");
+        }
     }
 }

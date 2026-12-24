@@ -936,27 +936,43 @@ async fn read_thread_answers(
         })
 }
 
-async fn resolve_caller_lineage(st: &BrokerState, caller: &PodCaller) -> Vec<String> {
+async fn resolve_caller_lineage(
+    st: &BrokerState,
+    caller: &PodCaller,
+) -> Result<Vec<String>, ApiError> {
     let thread = caller.thread.trim();
     if thread.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if let Some(ref approvals) = st.approvals
         && let Some(reader_url) = approvals.readers.get(&caller.node)
     {
-        let token = approvals.read_reader_token().await.ok().flatten();
+        let token = approvals.read_reader_token().await.map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "approval_unreadable",
+                format!("cannot read approval reader token: {e}"),
+            )
+        })?;
         let lineage = collect_ancestor_threads_with_token(
             &approvals.http,
             reader_url,
             thread,
             token.as_deref(),
         )
-        .await;
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "approval_unreadable",
+                format!("cannot resolve parent thread lineage: {e}"),
+            )
+        })?;
         if !lineage.is_empty() {
-            return lineage;
+            return Ok(lineage);
         }
     }
-    vec![thread.to_string()]
+    Ok(vec![thread.to_string()])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1234,16 +1250,21 @@ async fn handle_pod_self(State(st): State<BrokerState>, headers: HeaderMap) -> R
     match identify_caller(&st, &headers).await {
         Ok(id) => {
             let now = Utc::now();
-            let lineage = resolve_caller_lineage(&st, &id.caller).await;
             let mut reapplied = Vec::new();
             let (mem_limit_bytes, cpu_limit_milli, raise_reapplied) =
-                maybe_reapply_pod_raise(&st, &id, &lineage, now).await;
-            if raise_reapplied {
-                reapplied.push("pod-raise".to_string());
-            }
-            let (_entries, access_reapplied) =
-                reattach_pod_access_grants(&st, &id, &lineage, now).await;
-            reapplied.extend(access_reapplied);
+                match resolve_caller_lineage(&st, &id.caller).await {
+                    Ok(lineage) => {
+                        let res = maybe_reapply_pod_raise(&st, &id, &lineage, now).await;
+                        if res.2 {
+                            reapplied.push("pod-raise".to_string());
+                        }
+                        let (_entries, access_reapplied) =
+                            reattach_pod_access_grants(&st, &id, &lineage, now).await;
+                        reapplied.extend(access_reapplied);
+                        res
+                    }
+                    Err(_) => (id.mem_limit_bytes, id.cpu_limit_milli, false),
+                };
 
             let (memory_high_bytes, soft_overhead_bytes) = if id.is_guaranteed_qos() {
                 (mem_limit_bytes, 0)
@@ -1586,7 +1607,10 @@ async fn handle_pod_raise(
     let mut pending_grant: Option<PendingPodRaiseGrant> = None;
 
     if approved_by != "auto" {
-        let lineage = resolve_caller_lineage(&st, &id.caller).await;
+        let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+            Ok(l) => l,
+            Err(e) => return e.into_response(),
+        };
         let explicit_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
         let approval_req = build_pod_raise_request(
             &id.caller,
@@ -2247,8 +2271,11 @@ async fn handle_pod_raise(
                     pg.granted_at,
                 )
                 .await;
-            } else if approved_by == "auto" && !inherited_from_store && !owner_thread.is_empty() {
-                let lineage = resolve_caller_lineage(&st, &id.caller).await;
+            } else if approved_by == "auto"
+                && !inherited_from_store
+                && !owner_thread.is_empty()
+                && let Ok(lineage) = resolve_caller_lineage(&st, &id.caller).await
+            {
                 let root_thread = lineage
                     .last()
                     .cloned()
@@ -2558,12 +2585,18 @@ async fn handle_ssh_lease(
         .map(|ext| (ext.max_minutes.max(1) as u64).min(SSH_MAX_MINUTES))
         .min()
         .unwrap_or(SSH_MAX_MINUTES);
-    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+    let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(l) => l,
+        Err(e) => {
+            ssh.inc("not_approved");
+            return e.into_response();
+        }
+    };
     let expected_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
     let approval_req = build_ssh_lease_request(
         &id.caller,
         &st.pods.namespace,
-        lineage,
+        lineage.clone(),
         &nodes,
         mins,
         max_mins,
@@ -2636,7 +2669,6 @@ async fn handle_ssh_lease(
     match ssh.lease(&id.caller, &verified_req, now).await {
         Ok(resp) => {
             if !id.caller.thread.trim().is_empty() {
-                let lineage = resolve_caller_lineage(&st, &id.caller).await;
                 let root_thread = lineage
                     .last()
                     .cloned()
@@ -2719,11 +2751,17 @@ async fn handle_ssh_renew(
         } else {
             req.minutes.min(SSH_MAX_MINUTES)
         };
-        let lineage = resolve_caller_lineage(&st, &id.caller).await;
+        let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+            Ok(l) => l,
+            Err(e) => {
+                ssh.inc("not_approved");
+                return e.into_response();
+            }
+        };
         let approval_req = build_ssh_extend_request(
             &id.caller,
             &st.pods.namespace,
-            lineage,
+            lineage.clone(),
             &prev.nodes,
             add_mins,
             remaining_cap,
@@ -2803,7 +2841,6 @@ async fn handle_ssh_renew(
         {
             Ok(resp) => {
                 if !id.caller.thread.trim().is_empty() {
-                    let lineage = resolve_caller_lineage(&st, &id.caller).await;
                     let root_thread = lineage
                         .last()
                         .cloned()
@@ -2847,7 +2884,13 @@ async fn handle_ssh_renew(
         )
         .into_response();
     }
-    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+    let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(l) => l,
+        Err(e) => {
+            ssh.inc("not_approved");
+            return e.into_response();
+        }
+    };
     let durable =
         active_grants_for_lineage(st.thread_grants.as_ref(), &st.pods.namespace, &lineage, now)
             .await
@@ -3097,35 +3140,35 @@ async fn handle_ssh_status(State(st): State<BrokerState>, headers: HeaderMap) ->
         .into_iter()
         .filter(|g| g.pod_uid == id.caller.uid)
         .collect();
-    if grants.is_empty() && !id.caller.thread.trim().is_empty() {
-        let lineage = resolve_caller_lineage(&st, &id.caller).await;
-        if let Ok(durable) =
+    if grants.is_empty()
+        && !id.caller.thread.trim().is_empty()
+        && let Ok(lineage) = resolve_caller_lineage(&st, &id.caller).await
+        && let Ok(durable) =
             active_grants_for_lineage(st.thread_grants.as_ref(), &st.pods.namespace, &lineage, now)
                 .await
-        {
-            for g in durable {
-                if let ThreadGrantPayload::Ssh {
+    {
+        for g in durable {
+            if let ThreadGrantPayload::Ssh {
+                nodes,
+                total_minutes,
+            } = g.payload
+            {
+                grants.push(SshGrant {
+                    id: g.id,
+                    pod_uid: id.caller.uid.clone(),
+                    pod: id.caller.pod.clone(),
+                    thread: id.caller.thread.clone(),
+                    session: id.caller.session.clone(),
+                    user: ssh_user_for(&id.caller.uid),
+                    uid: ssh_uid_for(&id.caller.uid),
                     nodes,
+                    key_id: String::new(),
+                    serial: 0,
+                    issued_at: g.granted_at,
+                    expires_at: g.expires_at,
                     total_minutes,
-                } = g.payload
-                {
-                    grants.push(SshGrant {
-                        id: g.id,
-                        pod_uid: id.caller.uid.clone(),
-                        pod: id.caller.pod.clone(),
-                        thread: id.caller.thread.clone(),
-                        session: id.caller.session.clone(),
-                        user: ssh_user_for(&id.caller.uid),
-                        uid: ssh_uid_for(&id.caller.uid),
-                        nodes,
-                        key_id: String::new(),
-                        serial: 0,
-                        issued_at: g.granted_at,
-                        expires_at: g.expires_at,
-                        total_minutes,
-                        cancelled: false,
-                    });
-                }
+                    cancelled: false,
+                });
             }
         }
     }
@@ -3212,7 +3255,7 @@ async fn handle_access_grant(
             return e.into_response();
         }
     };
-    if !kind.targets.is_empty() && !kind.targets.iter().any(|t| t == &req.target) {
+    if kind.targets.is_empty() || !kind.targets.iter().any(|t| t == req.target.trim()) {
         access.record_request(&req.kind, "not_allowed").await;
         return ApiError::new(
             StatusCode::FORBIDDEN,
@@ -3228,7 +3271,13 @@ async fn handle_access_grant(
     let mut effective_req = req;
     let mins = effective_req.effective_minutes(&kind);
     let (approval_value, approved_by, claimed_approval_id) = if kind.require_owner_approval {
-        let lineage = resolve_caller_lineage(&st, &id.caller).await;
+        let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+            Ok(l) => l,
+            Err(e) => {
+                access.record_request(&effective_req.kind, "error").await;
+                return e.into_response();
+            }
+        };
         let explicit_id = (!effective_req.approval_id.trim().is_empty())
             .then_some(effective_req.approval_id.as_str());
         let approval_req = build_access_grant_request(
@@ -3417,8 +3466,9 @@ async fn handle_access_grant(
         .into_response();
     }
     access.record_request(&effective_req.kind, "issued").await;
-    if !id.caller.thread.trim().is_empty() {
-        let lineage = resolve_caller_lineage(&st, &id.caller).await;
+    if !id.caller.thread.trim().is_empty()
+        && let Ok(lineage) = resolve_caller_lineage(&st, &id.caller).await
+    {
         let root_thread = lineage
             .last()
             .cloned()
@@ -3611,8 +3661,10 @@ async fn handle_access_status(State(st): State<BrokerState>, headers: HeaderMap)
         Err(e) => return e.into_response(),
     };
     let now = Utc::now();
-    let lineage = resolve_caller_lineage(&st, &id.caller).await;
-    let (grants, _reapplied) = reattach_pod_access_grants(&st, &id, &lineage, now).await;
+    let grants = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(lineage) => reattach_pod_access_grants(&st, &id, &lineage, now).await.0,
+        Err(_) => active_entries(&entries_of_key(&id.annotations, &st.access_annotation), now),
+    };
     let mut kinds = serde_json::Map::new();
     for name in access.kind_names() {
         if let Some(k) = access.kinds.get(&name) {
@@ -3693,7 +3745,13 @@ async fn handle_lan_egress_grant(
     }
 
     let now = Utc::now();
-    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+    let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(l) => l,
+        Err(e) => {
+            lan_egress.record_request("error").await;
+            return e.into_response();
+        }
+    };
     let explicit_id = (!req.approval_id.trim().is_empty()).then_some(req.approval_id.as_str());
     let approval_req = build_lan_egress_request(
         &id.caller,
@@ -4101,7 +4159,10 @@ async fn handle_exec_run(
         )
         .into_response();
     }
-    let lineage = resolve_caller_lineage(&st, &id.caller).await;
+    let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let explicit_id = (!effective_req.approval_id.trim().is_empty())
         .then_some(effective_req.approval_id.as_str());
     let approval_req = build_pod_exec_request(
