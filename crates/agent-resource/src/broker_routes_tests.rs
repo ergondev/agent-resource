@@ -4098,3 +4098,346 @@ async fn unreadable_approvals_and_root_block_durable_raise_on_self_and_raise() {
     assert_eq!(self_r.status(), StatusCode::OK);
     assert_eq!(patches.lock().await.len(), 1);
 }
+
+struct FailGrantStore {
+    inner: MemThreadGrantStore,
+    fail_list: bool,
+    fail_revoke: bool,
+}
+
+#[async_trait::async_trait]
+impl ThreadGrantStore for FailGrantStore {
+    async fn upsert(
+        &self,
+        g: agent_resource_broker::thread_grants::ThreadGrant,
+    ) -> Result<(), agent_resource_broker::thread_grants::ThreadGrantError> {
+        self.inner.upsert(g).await
+    }
+
+    async fn get(
+        &self,
+        id: &str,
+    ) -> Result<
+        Option<agent_resource_broker::thread_grants::ThreadGrant>,
+        agent_resource_broker::thread_grants::ThreadGrantError,
+    > {
+        self.inner.get(id).await
+    }
+
+    async fn revoke(
+        &self,
+        id: &str,
+    ) -> Result<bool, agent_resource_broker::thread_grants::ThreadGrantError> {
+        if self.fail_revoke {
+            return Err(serde_json::from_str::<Value>("{").unwrap_err().into());
+        }
+        self.inner.revoke(id).await
+    }
+
+    async fn list_for_thread(
+        &self,
+        ns: &str,
+        t: &str,
+    ) -> Result<
+        Vec<agent_resource_broker::thread_grants::ThreadGrant>,
+        agent_resource_broker::thread_grants::ThreadGrantError,
+    > {
+        if self.fail_list {
+            return Err(serde_json::from_str::<Value>("{").unwrap_err().into());
+        }
+        self.inner.list_for_thread(ns, t).await
+    }
+
+    async fn sweep(
+        &self,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<usize, agent_resource_broker::thread_grants::ThreadGrantError> {
+        self.inner.sweep(now).await
+    }
+}
+
+fn seeded_grant(
+    payload: agent_resource_broker::thread_grants::ThreadGrantPayload,
+) -> agent_resource_broker::thread_grants::ThreadGrant {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant};
+    let now = Utc::now();
+    ThreadGrant {
+        id: ThreadGrant::deterministic_id("agents", "thread-1", &payload),
+        namespace: "agents".into(),
+        owner_thread: "thread-1".into(),
+        root_thread: "thread-1".into(),
+        scope: GrantScope::ThreadTree,
+        payload,
+        granted_at: now - chrono::TimeDelta::seconds(600),
+        expires_at: now + chrono::TimeDelta::minutes(50),
+        approval_id: "appr-old".into(),
+        approved_by: "owner".into(),
+        revoked: false,
+        revoked_at: None,
+    }
+}
+
+#[tokio::test]
+async fn access_revoke_returns_502_on_grant_store_errors() {
+    use agent_resource_broker::thread_grants::ThreadGrantPayload;
+
+    for (fail_list, fail_revoke, want) in [
+        (true, false, 502u16),
+        (false, true, 502),
+        (false, false, 200),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tok");
+        fs::write(&tok, "x").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::new()))).await;
+        let mut st = minimal_broker_state(&kube, &tok);
+        let inner = MemThreadGrantStore::default();
+        inner
+            .upsert(seeded_grant(ThreadGrantPayload::Access {
+                access_kind: "metrics-scrape".into(),
+                target: "m".into(),
+            }))
+            .await
+            .unwrap();
+        st.thread_grants = Arc::new(FailGrantStore {
+            inner,
+            fail_list,
+            fail_revoke,
+        });
+        st.access = Some(Arc::new(AccessBroker::new(vec![
+            AccessKind::metrics_scrape(vec!["m".into()]),
+        ])));
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", ln.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, broker_router(st)).await;
+        });
+        let r = reqwest::Client::new()
+            .post(format!("{base}/access/revoke"))
+            .bearer_auth("pod-token")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        let s = r.status().as_u16();
+        let b = r.text().await.unwrap();
+        assert_eq!(
+            s, want,
+            "list_fail={fail_list} revoke_fail={fail_revoke} body={b}"
+        );
+        if want == 502 {
+            assert!(b.contains("grant_revoke_failed"), "body={b}");
+        }
+    }
+}
+
+async fn raise_with_answers(answers: Value) -> (u16, String, usize, usize) {
+    use agent_resource_broker::thread_grants::ThreadGrantPayload;
+    use axum::routing::get;
+
+    const GIB: u64 = 1 << 30;
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let kube = start_mock_kube_with_resize_capture(
+        "node-a".into(),
+        Arc::new(AtomicBool::new(false)),
+        patches.clone(),
+    )
+    .await;
+    let app = axum::Router::new()
+        .route("/parent", get(|| async { Json(json!({"found": false})) }))
+        .route("/root", get(|| async { Json(json!({"found": false})) }))
+        .route(
+            "/approvals",
+            get(move || {
+                let a = answers.clone();
+                async move { Json(json!({"answers": a})) }
+            }),
+        );
+    let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", rln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(rln, app).await;
+    });
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.approvals = Some(Arc::new(ApprovalFailover::new(
+        None,
+        HashMap::from([("node-a".to_string(), url)]),
+        reqwest::Client::new(),
+    )));
+    let store = MemThreadGrantStore::default();
+    store
+        .upsert(seeded_grant(ThreadGrantPayload::PodRaise {
+            memory_bytes: Some(16 * GIB),
+            cpu_milli: None,
+        }))
+        .await
+        .unwrap();
+    st.thread_grants = Arc::new(store);
+    st.host_pressure = Arc::new(move |_| {
+        Some(HostMemorySnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 40 * GIB,
+            swap_total_bytes: 8 * GIB,
+            swap_free_bytes: 8 * GIB,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+    let c = reqwest::Client::new();
+    let r = c
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    let s = r.status().as_u16();
+    let b = r.text().await.unwrap();
+    let after_raise = patches.lock().await.len();
+    let _ = c
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    let after_self = patches.lock().await.len();
+    (s, b, after_raise, after_self)
+}
+
+fn raise_ans(id: &str, label: &str, secs_ago: i64) -> Value {
+    json!({
+        "id": id,
+        "question": "raise?",
+        "label": label,
+        "at": (Utc::now() - chrono::TimeDelta::seconds(secs_ago)).to_rfc3339(),
+        "byAgent": false
+    })
+}
+
+#[tokio::test]
+async fn raise_durable_fallback_blocks_plain_newer_deny() {
+    let r = raise_with_answers(json!([raise_ans("d", "Deny", 300)])).await;
+    assert_eq!(r.0, 403, "body={}", r.1);
+    assert_eq!(r.2, 0);
+    assert_eq!(r.3, 0);
+}
+
+#[tokio::test]
+async fn raise_durable_fallback_blocks_masked_newer_deny_with_later_smaller_allow() {
+    let r = raise_with_answers(json!([
+        raise_ans("d", "Deny", 300),
+        raise_ans("a", "Allow 9G", 60)
+    ]))
+    .await;
+    assert_eq!(r.0, 403, "body={}", r.1);
+    assert!(r.1.contains("owner_declined"), "body={}", r.1);
+    assert_eq!(
+        r.2, 0,
+        "Deny newer than durable grant must block even with a later smaller Allow"
+    );
+    assert_eq!(
+        r.3, 0,
+        "revoked durable grant must not re-apply on GET /self"
+    );
+}
+
+#[tokio::test]
+async fn access_grant_own_newer_deny_beats_older_parent_allow() {
+    use axum::extract::Query;
+    use axum::routing::get;
+
+    for own_deny in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tok");
+        fs::write(&tok, "x").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::new()))).await;
+        let app = axum::Router::new()
+            .route(
+                "/parent",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    if q["thread"] == "thread-1" {
+                        Json(json!({"found": true, "parent": "parent-1"}))
+                    } else {
+                        Json(json!({"found": false}))
+                    }
+                }),
+            )
+            .route("/root", get(|| async { Json(json!({"found": false})) }))
+            .route(
+                "/approvals",
+                get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    let mk = |id: &str, label: &str, ago: i64| {
+                        json!({
+                            "id": id,
+                            "question": "Access for session sess-1 agent-1 thread-1 ?",
+                            "label": label,
+                            "at": (Utc::now() - chrono::TimeDelta::seconds(ago)).to_rfc3339(),
+                            "byAgent": false
+                        })
+                    };
+                    let a = if q["thread"] == "parent-1" {
+                        vec![mk("p", "Allow metrics-scrape on m (10m)", 300)]
+                    } else if own_deny {
+                        vec![mk("d", "Deny", 60)]
+                    } else {
+                        vec![]
+                    };
+                    Json(json!({"answers": a}))
+                }),
+            );
+        let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", rln.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(rln, app).await;
+        });
+        let mut st = minimal_broker_state(&kube, &tok);
+        st.approvals = Some(Arc::new(ApprovalFailover::new(
+            None,
+            HashMap::from([("node-a".to_string(), url)]),
+            reqwest::Client::new(),
+        )));
+        st.access = Some(Arc::new(AccessBroker::new(vec![
+            AccessKind::metrics_scrape(vec!["m".into()]).with_require_owner_approval(true),
+        ])));
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", ln.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, broker_router(st)).await;
+        });
+        let r = reqwest::Client::new()
+            .post(format!("{base}/access/grant"))
+            .bearer_auth("pod-token")
+            .json(&json!({"kind": "metrics-scrape", "target": "m", "minutes": 10}))
+            .send()
+            .await
+            .unwrap();
+        let s = r.status().as_u16();
+        let b = r.text().await.unwrap();
+        if own_deny {
+            assert_eq!(
+                s, 403,
+                "own newer Deny must win over older parent Allow; body={b}"
+            );
+            assert!(b.contains("the user answered"), "body={b}");
+        } else {
+            assert_eq!(
+                s, 200,
+                "control without own Deny should inherit parent Allow; body={b}"
+            );
+        }
+    }
+}

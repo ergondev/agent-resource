@@ -868,7 +868,8 @@ async fn verify_owner_approval_answer(
     match check_answers(&own_answers, &own_used, &caller.session) {
         Ok(ans) => Ok(ans),
         Err(own_err) => {
-            if let Some(ref approvals) = st.approvals
+            if !own_err.starts_with("the user answered")
+                && let Some(ref approvals) = st.approvals
                 && let Ok((Some(_), parent_ans)) = read_parent_approvals(
                     approvals,
                     &caller.node,
@@ -2033,6 +2034,89 @@ async fn handle_pod_raise(
                         .await
                         .unwrap_or_default();
                         if let Some(eff) = grants_cover_raise(&durable, mem_bytes, cpu_milli) {
+                            if let Some(ref approvals) = st.approvals {
+                                match read_lineage_approvals_with_sources(
+                                    approvals,
+                                    &id.caller.node,
+                                    &id.caller.thread,
+                                    DateTime::<Utc>::UNIX_EPOCH,
+                                    now,
+                                    |_| false,
+                                )
+                                .await
+                                {
+                                    Ok((_lin, answers, sources)) => {
+                                        if let Some((_deny, deny_thread)) =
+                                            newer_owner_deny(&answers, &sources, eff.granted_at)
+                                        {
+                                            if deny_thread == eff.owner_thread {
+                                                let key_payload = ThreadGrantPayload::PodRaise {
+                                                    memory_bytes: None,
+                                                    cpu_milli: None,
+                                                };
+                                                let gid = ThreadGrant::deterministic_id(
+                                                    &st.pods.namespace,
+                                                    &eff.owner_thread,
+                                                    &key_payload,
+                                                );
+                                                let _ = st.thread_grants.revoke(&gid).await;
+                                            }
+                                            let err = ApiError::new(
+                                                StatusCode::FORBIDDEN,
+                                                "owner_declined",
+                                                "durable pod raise grant was revoked by a newer owner Deny",
+                                            );
+                                            log_pod_raise(&PodRaiseLog {
+                                                outcome: "denied",
+                                                status: err.status.as_u16(),
+                                                node: &id.caller.node,
+                                                pod: &id.caller.pod,
+                                                thread: &id.caller.thread,
+                                                owner_thread: &eff.owner_thread,
+                                                from_bytes: id.mem_limit_bytes,
+                                                to_bytes: mem_bytes,
+                                                from_cpu_milli: id.cpu_limit_milli,
+                                                to_cpu_milli: cpu_milli,
+                                                approved_by: None,
+                                                inherited: false,
+                                                deny_code: Some(&err.code),
+                                                deny_reason: Some(&err.message),
+                                                auto_deny_code,
+                                                auto_deny_reason: auto_deny_reason.as_deref(),
+                                                host: host_snap,
+                                            });
+                                            return err.into_response();
+                                        }
+                                    }
+                                    Err(be) => {
+                                        let err = ApiError::new(
+                                            StatusCode::BAD_GATEWAY,
+                                            "approval_unavailable",
+                                            format!("cannot read lineage approvals: {be}"),
+                                        );
+                                        log_pod_raise(&PodRaiseLog {
+                                            outcome: "denied",
+                                            status: err.status.as_u16(),
+                                            node: &id.caller.node,
+                                            pod: &id.caller.pod,
+                                            thread: &id.caller.thread,
+                                            owner_thread: &eff.owner_thread,
+                                            from_bytes: id.mem_limit_bytes,
+                                            to_bytes: mem_bytes,
+                                            from_cpu_milli: id.cpu_limit_milli,
+                                            to_cpu_milli: cpu_milli,
+                                            approved_by: None,
+                                            inherited: false,
+                                            deny_code: Some(&err.code),
+                                            deny_reason: Some(&err.message),
+                                            auto_deny_code,
+                                            auto_deny_reason: auto_deny_reason.as_deref(),
+                                            host: host_snap,
+                                        });
+                                        return err.into_response();
+                                    }
+                                }
+                            }
                             match check_structured_pod_raise_declined(
                                 &st,
                                 &lineage,
@@ -3878,7 +3962,8 @@ async fn handle_lan_egress_grant(
                 ) {
                     Ok(a) => Ok(a.clone()),
                     Err(own_err) => {
-                        if let Some(ref approvals) = st.approvals
+                        if !own_err.starts_with("the user answered")
+                            && let Some(ref approvals) = st.approvals
                             && let Ok((Some(_), parent_ans)) = read_parent_approvals(
                                 approvals,
                                 &id.caller.node,
