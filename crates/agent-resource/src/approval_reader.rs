@@ -370,7 +370,16 @@ async fn handle_root(
             root_title: r.root_title,
         })
         .into_response(),
-        _ => (StatusCode::BAD_GATEWAY, "thread source unavailable\n").into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("root resolution failed: {e}\n"),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "thread source unavailable\n",
+        )
+            .into_response(),
     }
 }
 
