@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod alerts;
 pub mod approval;
+pub mod approval_contract;
 pub mod cgroup;
 pub mod cpu;
 pub mod cpulimits;
