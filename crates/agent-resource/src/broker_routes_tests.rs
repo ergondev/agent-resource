@@ -4441,3 +4441,340 @@ async fn access_grant_own_newer_deny_beats_older_parent_allow() {
         }
     }
 }
+
+#[tokio::test]
+async fn smaller_allow_after_deny_replaces_denied_durable_grant() {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant, ThreadGrantPayload};
+    use axum::routing::get;
+    const GIB: u64 = 1 << 30;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let kube = start_mock_kube_with_resize_capture(
+        "node-a".into(),
+        Arc::new(AtomicBool::new(false)),
+        patches.clone(),
+    )
+    .await;
+    let answers = json!([raise_ans("d", "Deny", 300), raise_ans("a", "Allow 9G", 60)]);
+    let app = axum::Router::new()
+        .route("/parent", get(|| async { Json(json!({"found": false})) }))
+        .route("/root", get(|| async { Json(json!({"found": false})) }))
+        .route(
+            "/approvals",
+            get(move || {
+                let a = answers.clone();
+                async move { Json(json!({"answers": a})) }
+            }),
+        );
+    let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", rln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(rln, app).await;
+    });
+
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.approvals = Some(Arc::new(ApprovalFailover::new(
+        None,
+        HashMap::from([("node-a".to_string(), url)]),
+        reqwest::Client::new(),
+    )));
+    let store = MemThreadGrantStore::default();
+    let now = Utc::now();
+    let payload = ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(16 * GIB),
+        cpu_milli: None,
+    };
+    store
+        .upsert(ThreadGrant {
+            id: ThreadGrant::deterministic_id("agents", "thread-1", &payload),
+            namespace: "agents".into(),
+            owner_thread: "thread-1".into(),
+            root_thread: "thread-1".into(),
+            scope: GrantScope::ThreadTree,
+            payload,
+            granted_at: now - chrono::TimeDelta::seconds(600),
+            expires_at: now + chrono::TimeDelta::minutes(50),
+            approval_id: "appr-old".into(),
+            approved_by: "owner".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    st.thread_grants = Arc::new(store);
+    st.host_pressure = Arc::new(move |_| {
+        Some(HostMemorySnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 40 * GIB,
+            swap_total_bytes: 8 * GIB,
+            swap_free_bytes: 8 * GIB,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+
+    let c = reqwest::Client::new();
+    // 1. Using the newer smaller Allow (9Gi) succeeds and must REPLACE (not merge with) the denied 16Gi grant.
+    let r1 = c
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "9Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(patches.lock().await.len(), 1);
+
+    // 2. Subsequent 16Gi request must be denied (old 16Gi grant must not have been resurrected).
+    let r2 = c
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+    assert_eq!(patches.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn child_auto_raise_does_not_mask_deny_on_parent_durable_grant() {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant, ThreadGrantPayload};
+    use axum::extract::Query;
+    use axum::routing::get;
+    const GIB: u64 = 1 << 30;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let kube = start_mock_kube_with_resize_capture(
+        "node-a".into(),
+        Arc::new(AtomicBool::new(false)),
+        patches.clone(),
+    )
+    .await;
+    let app = axum::Router::new()
+        .route(
+            "/parent",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q.get("thread").map(String::as_str) == Some("thread-1") {
+                    Json(json!({"found": true, "parent": "parent-1"}))
+                } else {
+                    Json(json!({"found": false}))
+                }
+            }),
+        )
+        .route("/root", get(|| async { Json(json!({"found": false})) }))
+        .route(
+            "/approvals",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q.get("thread").map(String::as_str) == Some("parent-1") {
+                    Json(json!({"answers": [raise_ans("d", "Deny", 300)]}))
+                } else {
+                    Json(json!({"answers": []}))
+                }
+            }),
+        );
+    let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", rln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(rln, app).await;
+    });
+
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.approvals = Some(Arc::new(ApprovalFailover::new(
+        None,
+        HashMap::from([("node-a".to_string(), url)]),
+        reqwest::Client::new(),
+    )));
+    let store = MemThreadGrantStore::default();
+    let now = Utc::now();
+    let parent_payload = ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(16 * GIB),
+        cpu_milli: None,
+    };
+    let child_payload = ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(9 * GIB),
+        cpu_milli: None,
+    };
+    // Parent 16Gi grant older than Deny (t-600 < t-300).
+    store
+        .upsert(ThreadGrant {
+            id: ThreadGrant::deterministic_id("agents", "parent-1", &parent_payload),
+            namespace: "agents".into(),
+            owner_thread: "parent-1".into(),
+            root_thread: "parent-1".into(),
+            scope: GrantScope::ThreadTree,
+            payload: parent_payload,
+            granted_at: now - chrono::TimeDelta::seconds(600),
+            expires_at: now + chrono::TimeDelta::minutes(50),
+            approval_id: "appr-parent".into(),
+            approved_by: "owner".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    // Child 9Gi auto-raise newer than Deny (t-60 > t-300).
+    store
+        .upsert(ThreadGrant {
+            id: ThreadGrant::deterministic_id("agents", "thread-1", &child_payload),
+            namespace: "agents".into(),
+            owner_thread: "thread-1".into(),
+            root_thread: "parent-1".into(),
+            scope: GrantScope::ThreadTree,
+            payload: child_payload,
+            granted_at: now - chrono::TimeDelta::seconds(60),
+            expires_at: now + chrono::TimeDelta::minutes(50),
+            approval_id: "auto".into(),
+            approved_by: "auto".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    st.thread_grants = Arc::new(store);
+    st.host_pressure = Arc::new(move |_| {
+        Some(HostMemorySnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 40 * GIB,
+            swap_total_bytes: 8 * GIB,
+            swap_free_bytes: 8 * GIB,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+
+    let c = reqwest::Client::new();
+    let self_r = c
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_r.status(), StatusCode::OK);
+    // Only the child's 9Gi grant may apply — NEVER the denied parent's 16Gi grant.
+    let applied = patches.lock().await;
+    assert_eq!(applied.len(), 1);
+    let patch_str = applied[0].to_string();
+    assert!(
+        !patch_str.contains(&(16 * GIB).to_string()) && !patch_str.contains("16Gi"),
+        "denied parent 16Gi grant must never be applied: {patch_str}"
+    );
+}
+
+#[tokio::test]
+async fn child_deny_blocks_older_parent_allow_even_with_later_spent_child_allow() {
+    use axum::extract::Query;
+    use axum::routing::get;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::new()))).await;
+    let app = axum::Router::new()
+        .route(
+            "/parent",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q.get("thread").map(String::as_str) == Some("thread-1") {
+                    Json(json!({"found": true, "parent": "parent-1"}))
+                } else {
+                    Json(json!({"found": false}))
+                }
+            }),
+        )
+        .route("/root", get(|| async { Json(json!({"found": false})) }))
+        .route(
+            "/approvals",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let mk = |id: &str, label: &str, ago: i64| {
+                    json!({
+                        "id": id,
+                        "question": "Access for session sess-1 agent-1 thread-1 ?",
+                        "label": label,
+                        "at": (Utc::now() - chrono::TimeDelta::seconds(ago)).to_rfc3339(),
+                        "byAgent": false
+                    })
+                };
+                let a = if q.get("thread").map(String::as_str) == Some("parent-1") {
+                    vec![mk("p", "Allow metrics-scrape on m (10m)", 300)]
+                } else {
+                    vec![
+                        mk("d", "Deny", 120),
+                        mk("c", "Allow metrics-scrape on m (10m)", 60),
+                    ]
+                };
+                Json(json!({"answers": a}))
+            }),
+        );
+    let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", rln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(rln, app).await;
+    });
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.approvals = Some(Arc::new(ApprovalFailover::new(
+        None,
+        HashMap::from([("node-a".to_string(), url)]),
+        reqwest::Client::new(),
+    )));
+    st.access = Some(Arc::new(AccessBroker::new(vec![
+        AccessKind::metrics_scrape(vec!["m".into()]).with_require_owner_approval(true),
+    ])));
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+
+    let c = reqwest::Client::new();
+    // 1. First grant consumes the child's newer Allow.
+    let r1 = c
+        .post(format!("{base}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"kind": "metrics-scrape", "target": "m", "minutes": 10}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // 2. Second grant must NOT fall back to the parent's older Allow (t-300 < child Deny at t-120).
+    let r2 = c
+        .post(format!("{base}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"kind": "metrics-scrape", "target": "m", "minutes": 10}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.status(),
+        StatusCode::FORBIDDEN,
+        "spent child Allow must not let older parent Allow bypass child Deny"
+    );
+}
