@@ -1076,8 +1076,8 @@ async fn maybe_reapply_pod_raise(
     let Some(eff) = effective_raise_for_grants(&grants) else {
         return (id.mem_limit_bytes, id.cpu_limit_milli, false);
     };
-    if let Some(ref approvals) = st.approvals
-        && let Ok((_lin, answers, sources)) = read_lineage_approvals_with_sources(
+    if let Some(ref approvals) = st.approvals {
+        match read_lineage_approvals_with_sources(
             approvals,
             &id.caller.node,
             &id.caller.thread,
@@ -1086,18 +1086,32 @@ async fn maybe_reapply_pod_raise(
             |_| false,
         )
         .await
-        && let Some((_deny, deny_thread)) = newer_owner_deny(&answers, &sources, eff.granted_at)
-    {
-        if deny_thread == eff.owner_thread {
-            let key_payload = ThreadGrantPayload::PodRaise {
-                memory_bytes: None,
-                cpu_milli: None,
-            };
-            let gid =
-                ThreadGrant::deterministic_id(&st.pods.namespace, &eff.owner_thread, &key_payload);
-            let _ = st.thread_grants.revoke(&gid).await;
+        {
+            Ok((_lin, answers, sources)) => {
+                if let Some((_deny, deny_thread)) =
+                    newer_owner_deny(&answers, &sources, eff.granted_at)
+                {
+                    if deny_thread == eff.owner_thread {
+                        let key_payload = ThreadGrantPayload::PodRaise {
+                            memory_bytes: None,
+                            cpu_milli: None,
+                        };
+                        let gid = ThreadGrant::deterministic_id(
+                            &st.pods.namespace,
+                            &eff.owner_thread,
+                            &key_payload,
+                        );
+                        let _ = st.thread_grants.revoke(&gid).await;
+                    }
+                    return (id.mem_limit_bytes, id.cpu_limit_milli, false);
+                }
+            }
+            Err(_) => {
+                // Fail closed: if lineage approvals cannot be read, do not re-apply a durable
+                // grant because a newer owner Deny in the lineage could be missed.
+                return (id.mem_limit_bytes, id.cpu_limit_milli, false);
+            }
         }
-        return (id.mem_limit_bytes, id.cpu_limit_milli, false);
     }
     match check_structured_pod_raise_declined(st, lineage, eff.granted_at, &eff.owner_thread).await
     {
@@ -1188,7 +1202,10 @@ async fn reattach_pod_access_grants(
         else {
             continue;
         };
-        if !access.kinds.contains_key(&access_kind) {
+        let Some(kind) = access.kinds.get(&access_kind) else {
+            continue;
+        };
+        if kind.targets.is_empty() || !kind.targets.iter().any(|t| t == target.trim()) {
             continue;
         }
         if entries
@@ -1955,6 +1972,34 @@ async fn handle_pod_raise(
                                 );
                                 let _ = st.thread_grants.revoke(&gid).await;
                             }
+                            if let Some(ref note) = auto_deny_note {
+                                e.message = format!("{} ({note})", e.message);
+                            }
+                            log_pod_raise(&PodRaiseLog {
+                                outcome: "denied",
+                                status: e.status.as_u16(),
+                                node: &id.caller.node,
+                                pod: &id.caller.pod,
+                                thread: &id.caller.thread,
+                                owner_thread: &owner_thread,
+                                from_bytes: id.mem_limit_bytes,
+                                to_bytes: mem_bytes,
+                                from_cpu_milli: id.cpu_limit_milli,
+                                to_cpu_milli: cpu_milli,
+                                approved_by: None,
+                                inherited: false,
+                                deny_code: Some(&e.code),
+                                deny_reason: Some(&e.message),
+                                auto_deny_code,
+                                auto_deny_reason: auto_deny_reason.as_deref(),
+                                host: host_snap,
+                            });
+                            return e.into_response();
+                        }
+                        if e.code != "not_approved" {
+                            // Fail closed: never fall back to a durable grant when the approval
+                            // reader is unavailable or errored, because a newer owner Deny could
+                            // be missed.
                             if let Some(ref note) = auto_deny_note {
                                 e.message = format!("{} ({note})", e.message);
                             }
@@ -3604,12 +3649,22 @@ async fn handle_access_revoke(
     for e in &revoked {
         access.record_request(&e.kind, "revoked").await;
     }
-    if !id.caller.thread.trim().is_empty()
-        && let Ok(durable) = st
+    if !id.caller.thread.trim().is_empty() {
+        let durable = match st
             .thread_grants
             .list_for_thread(&st.pods.namespace, id.caller.thread.trim())
             .await
-    {
+        {
+            Ok(grants) => grants,
+            Err(e) => {
+                return ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "grant_revoke_failed",
+                    format!("cannot list durable access grants for revocation: {e}"),
+                )
+                .into_response();
+            }
+        };
         for g in durable {
             if let ThreadGrantPayload::Access {
                 ref access_kind,
@@ -3619,7 +3674,14 @@ async fn handle_access_revoke(
                 let kind_matches = req.kind.is_empty() || access_kind == &req.kind;
                 let target_matches = req.target.is_empty() || target == &req.target;
                 if kind_matches && target_matches {
-                    let _ = st.thread_grants.revoke(&g.id).await;
+                    if let Err(e) = st.thread_grants.revoke(&g.id).await {
+                        return ApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "grant_revoke_failed",
+                            format!("cannot revoke durable access grant: {e}"),
+                        )
+                        .into_response();
+                    }
                     if !revoked
                         .iter()
                         .any(|r| r.kind == *access_kind && r.target == *target)

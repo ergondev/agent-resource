@@ -3836,3 +3836,265 @@ async fn unreadable_parent_thread_fails_closed_on_raise_and_self() {
         "approval_unreadable"
     );
 }
+
+async fn fail_closed_review_env(
+    parent_status: StatusCode,
+    root_status: StatusCode,
+    approvals_status: StatusCode,
+    targets: Vec<String>,
+    payload: agent_resource_broker::thread_grants::ThreadGrantPayload,
+) -> (String, Arc<Mutex<Vec<Value>>>, tempfile::TempDir) {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant, ThreadGrantPayload};
+    use axum::routing::get;
+    use chrono::TimeDelta;
+    const GIB: u64 = 1 << 30;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let kube = if matches!(payload, ThreadGrantPayload::Access { .. }) {
+        start_mock_kube(Arc::new(Mutex::new(HashMap::new()))).await
+    } else {
+        start_mock_kube_with_resize_capture(
+            "node-a".into(),
+            Arc::new(AtomicBool::new(false)),
+            patches.clone(),
+        )
+        .await
+    };
+    let app = axum::Router::new()
+        .route(
+            "/parent",
+            get(move || async move { (parent_status, Json(json!({"found": false}))) }),
+        )
+        .route(
+            "/root",
+            get(move || async move { (root_status, Json(json!({"found": false}))) }),
+        )
+        .route(
+            "/approvals",
+            get(move || async move { (approvals_status, Json(json!({"answers": []}))) }),
+        );
+    let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reader_url = format!("http://{}", rln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(rln, app).await;
+    });
+
+    let grants = Arc::new(MemThreadGrantStore::default());
+    let now = Utc::now();
+    grants
+        .upsert(ThreadGrant {
+            id: ThreadGrant::deterministic_id("agents", "thread-1", &payload),
+            namespace: "agents".into(),
+            owner_thread: "thread-1".into(),
+            root_thread: "thread-1".into(),
+            scope: GrantScope::ThreadTree,
+            payload,
+            granted_at: now - TimeDelta::seconds(600),
+            expires_at: now + TimeDelta::minutes(50),
+            approval_id: "appr-old".into(),
+            approved_by: "owner".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    let mut readers = HashMap::new();
+    readers.insert("node-a".to_string(), reader_url);
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.approvals = Some(Arc::new(ApprovalFailover::new(
+        None,
+        readers,
+        reqwest::Client::new(),
+    )));
+    st.thread_grants = grants;
+    st.access = Some(Arc::new(AccessBroker::new(vec![
+        AccessKind::metrics_scrape(targets),
+    ])));
+    st.host_pressure = Arc::new(move |_| {
+        Some(HostMemorySnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 40 * GIB,
+            swap_total_bytes: 8 * GIB,
+            swap_free_bytes: 8 * GIB,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+    (base, patches, dir)
+}
+
+#[tokio::test]
+async fn durable_access_reattach_skips_empty_and_delisted_targets() {
+    use agent_resource_broker::thread_grants::ThreadGrantPayload;
+    let payload = || ThreadGrantPayload::Access {
+        access_kind: "metrics-scrape".into(),
+        target: "removed".into(),
+    };
+    let http = reqwest::Client::new();
+
+    // Empty allowlist must not re-attach.
+    let (base, _p, _d) = fail_closed_review_env(
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::OK,
+        vec![],
+        payload(),
+    )
+    .await;
+    let r = http
+        .get(format!("{base}/access/status"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["grants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Delisted target must not re-attach on GET /self.
+    let (base, _p, _d) = fail_closed_review_env(
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::OK,
+        vec!["other".into()],
+        payload(),
+    )
+    .await;
+    let r = http
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!r.text().await.unwrap().contains("access:metrics-scrape"));
+
+    // Control: listed target still re-attaches.
+    let (base, _p, _d) = fail_closed_review_env(
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::OK,
+        vec!["removed".into()],
+        payload(),
+    )
+    .await;
+    let r = http
+        .get(format!("{base}/access/status"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["grants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn unreadable_approvals_and_root_block_durable_raise_on_self_and_raise() {
+    use agent_resource_broker::thread_grants::ThreadGrantPayload;
+    let payload = || ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(16 << 30),
+        cpu_milli: None,
+    };
+    let http = reqwest::Client::new();
+
+    // 1. /approvals 500 blocks durable re-apply on GET /self and returns 502 on POST /raise.
+    let (base, patches, _d) = fail_closed_review_env(
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        vec![],
+        payload(),
+    )
+    .await;
+    let self_r = http
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_r.status(), StatusCode::OK);
+    assert_eq!(patches.lock().await.len(), 0);
+
+    let raise_r = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raise_r.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(patches.lock().await.len(), 0);
+
+    // 2. /root 502 blocks durable re-apply on GET /self and returns 502 on POST /raise.
+    let (base, patches, _d) = fail_closed_review_env(
+        StatusCode::OK,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::OK,
+        vec![],
+        payload(),
+    )
+    .await;
+    let self_r = http
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_r.status(), StatusCode::OK);
+    assert_eq!(patches.lock().await.len(), 0);
+
+    let raise_r = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raise_r.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(patches.lock().await.len(), 0);
+
+    // 3. Control: readable end-of-chain still re-applies durable grant on GET /self.
+    let (base, patches, _d) = fail_closed_review_env(
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::OK,
+        vec![],
+        payload(),
+    )
+    .await;
+    let self_r = http
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_r.status(), StatusCode::OK);
+    assert_eq!(patches.lock().await.len(), 1);
+}
