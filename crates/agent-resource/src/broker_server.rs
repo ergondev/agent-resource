@@ -1009,7 +1009,7 @@ async fn resolve_caller_lineage(
 async fn persist_pod_raise_grant(
     st: &BrokerState,
     node: &str,
-    lineage: &[String],
+    lineage: Option<&[String]>,
     owner_thread: &str,
     root_thread: &str,
     mem_bytes: Option<u64>,
@@ -1060,19 +1060,26 @@ async fn persist_pod_raise_grant(
                 }
             }
         }
-        if !prev_superseded
-            && !matches!(
-                check_structured_pod_raise_declined(
-                    st,
-                    lineage,
-                    prev.granted_at,
-                    &prev.owner_thread
-                )
-                .await,
-                Ok(false)
-            )
-        {
-            prev_superseded = true;
+        if !prev_superseded {
+            match lineage {
+                Some(lin) => {
+                    if !matches!(
+                        check_structured_pod_raise_declined(
+                            st,
+                            lin,
+                            prev.granted_at,
+                            &prev.owner_thread
+                        )
+                        .await,
+                        Ok(false)
+                    ) {
+                        prev_superseded = true;
+                    }
+                }
+                None => {
+                    prev_superseded = true;
+                }
+            }
         }
         if prev_superseded {
             existing = None;
@@ -1103,6 +1110,12 @@ async fn persist_pod_raise_grant(
             (m, c)
         }
         _ => (mem_bytes, cpu_milli),
+    };
+    let granted_at = match &existing {
+        Some(prev) if merged_mem != mem_bytes || merged_cpu != cpu_milli => {
+            granted_at.min(prev.granted_at)
+        }
+        _ => granted_at,
     };
     let expires_at = granted_at + TimeDelta::seconds(THREAD_GRANT_WINDOW.as_secs() as i64);
     let grant = ThreadGrant {
@@ -2412,13 +2425,11 @@ async fn handle_pod_raise(
     {
         Ok(applied_soft) => {
             if let Some(pg) = pending_grant {
-                let grant_lineage = resolve_caller_lineage(&st, &id.caller)
-                    .await
-                    .unwrap_or_else(|_| vec![pg.owner_thread.clone()]);
+                let grant_lineage = resolve_caller_lineage(&st, &id.caller).await.ok();
                 persist_pod_raise_grant(
                     &st,
                     &id.caller.node,
-                    &grant_lineage,
+                    grant_lineage.as_deref(),
                     &pg.owner_thread,
                     &pg.root_thread,
                     pg.memory_bytes,
@@ -2440,7 +2451,7 @@ async fn handle_pod_raise(
                 persist_pod_raise_grant(
                     &st,
                     &id.caller.node,
-                    &lineage,
+                    Some(&lineage),
                     &owner_thread,
                     &root_thread,
                     effective_mem,

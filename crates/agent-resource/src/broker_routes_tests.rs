@@ -4778,3 +4778,419 @@ async fn child_deny_blocks_older_parent_allow_even_with_later_spent_child_allow(
         "spent child Allow must not let older parent Allow bypass child Deny"
     );
 }
+
+#[tokio::test]
+async fn r2_child_deny_not_laundered_by_parent_owned_merge() {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant, ThreadGrantPayload};
+    use axum::extract::Query;
+    use axum::routing::get;
+    const GIB: u64 = 1 << 30;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let kube = start_mock_kube_with_resize_capture(
+        "node-a".into(),
+        Arc::new(AtomicBool::new(false)),
+        patches.clone(),
+    )
+    .await;
+    let app = axum::Router::new()
+        .route(
+            "/parent",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q["thread"] == "thread-1" {
+                    Json(json!({"found": true, "parent": "parent-1"}))
+                } else {
+                    Json(json!({"found": false}))
+                }
+            }),
+        )
+        .route("/root", get(|| async { Json(json!({"found": false})) }))
+        .route(
+            "/approvals",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q["thread"] == "parent-1" {
+                    Json(json!({"answers": [raise_ans("a", "Allow 9G", 60)]}))
+                } else {
+                    Json(json!({"answers": [raise_ans("d", "Deny", 300)]}))
+                }
+            }),
+        );
+    let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", rln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(rln, app).await;
+    });
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.approvals = Some(Arc::new(ApprovalFailover::new(
+        None,
+        HashMap::from([("node-a".to_string(), url)]),
+        reqwest::Client::new(),
+    )));
+    let store = Arc::new(MemThreadGrantStore::default());
+    let now = Utc::now();
+    let payload = ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(16 * GIB),
+        cpu_milli: None,
+    };
+    let gid = ThreadGrant::deterministic_id("agents", "parent-1", &payload);
+    store
+        .upsert(ThreadGrant {
+            id: gid.clone(),
+            namespace: "agents".into(),
+            owner_thread: "parent-1".into(),
+            root_thread: "parent-1".into(),
+            scope: GrantScope::ThreadTree,
+            payload,
+            granted_at: now - chrono::TimeDelta::seconds(600),
+            expires_at: now + chrono::TimeDelta::minutes(50),
+            approval_id: "old".into(),
+            approved_by: "owner".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    st.thread_grants = store.clone();
+    st.host_pressure = Arc::new(move |_| {
+        Some(HostMemorySnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 40 * GIB,
+            swap_total_bytes: 8 * GIB,
+            swap_free_bytes: 8 * GIB,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+
+    let c = reqwest::Client::new();
+    let mut out = vec![];
+    for m in ["16Gi", "9Gi", "16Gi"] {
+        let r = c
+            .post(format!("{base}/raise"))
+            .bearer_auth("pod-token")
+            .json(&json!({"memory": m}))
+            .send()
+            .await
+            .unwrap();
+        out.push(r.status().as_u16());
+    }
+    assert_eq!(out, vec![403, 200, 403]);
+}
+
+#[tokio::test]
+async fn r2_self_reapply_blocked_after_parent_owned_merge() {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant, ThreadGrantPayload};
+    use axum::extract::Query;
+    use axum::routing::get;
+    const GIB: u64 = 1 << 30;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let kube = start_mock_kube_with_resize_capture(
+        "node-a".into(),
+        Arc::new(AtomicBool::new(false)),
+        patches.clone(),
+    )
+    .await;
+    let app = axum::Router::new()
+        .route(
+            "/parent",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q["thread"] == "thread-1" {
+                    Json(json!({"found": true, "parent": "parent-1"}))
+                } else {
+                    Json(json!({"found": false}))
+                }
+            }),
+        )
+        .route("/root", get(|| async { Json(json!({"found": false})) }))
+        .route(
+            "/approvals",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q["thread"] == "parent-1" {
+                    Json(json!({"answers": [raise_ans("a", "Allow 9G", 60)]}))
+                } else {
+                    Json(json!({"answers": [raise_ans("d", "Deny", 300)]}))
+                }
+            }),
+        );
+    let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", rln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(rln, app).await;
+    });
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.approvals = Some(Arc::new(ApprovalFailover::new(
+        None,
+        HashMap::from([("node-a".to_string(), url)]),
+        reqwest::Client::new(),
+    )));
+    let store = Arc::new(MemThreadGrantStore::default());
+    let now = Utc::now();
+    let payload = ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(16 * GIB),
+        cpu_milli: None,
+    };
+    let gid = ThreadGrant::deterministic_id("agents", "parent-1", &payload);
+    store
+        .upsert(ThreadGrant {
+            id: gid,
+            namespace: "agents".into(),
+            owner_thread: "parent-1".into(),
+            root_thread: "parent-1".into(),
+            scope: GrantScope::ThreadTree,
+            payload,
+            granted_at: now - chrono::TimeDelta::seconds(600),
+            expires_at: now + chrono::TimeDelta::minutes(50),
+            approval_id: "old".into(),
+            approved_by: "owner".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    st.thread_grants = store;
+    st.host_pressure = Arc::new(move |_| {
+        Some(HostMemorySnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 40 * GIB,
+            swap_total_bytes: 8 * GIB,
+            swap_free_bytes: 8 * GIB,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+
+    let c = reqwest::Client::new();
+    let r = c
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "9Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let _ = c
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    let p = format!("{:?}", patches.lock().await);
+    assert!(
+        !p.contains(&(16 * GIB).to_string()),
+        "16Gi ceiling must not be reapplied by GET /self after child Deny"
+    );
+}
+
+#[tokio::test]
+async fn r2_parent_pod_merge_does_not_launder_child_deny() {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant, ThreadGrantPayload};
+    use axum::extract::Query;
+    use axum::routing::get;
+    const GIB: u64 = 1 << 30;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let kube = start_mock_kube_with_resize_capture(
+        "node-a".into(),
+        Arc::new(AtomicBool::new(false)),
+        patches.clone(),
+    )
+    .await;
+    let app = axum::Router::new()
+        .route(
+            "/parent",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q["thread"] == "thread-1" {
+                    Json(json!({"found": true, "parent": "parent-1"}))
+                } else {
+                    Json(json!({"found": false}))
+                }
+            }),
+        )
+        .route("/root", get(|| async { Json(json!({"found": false})) }))
+        .route(
+            "/approvals",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q["thread"] == "parent-1" {
+                    Json(json!({"answers": [raise_ans("a", "Allow 9G", 60)]}))
+                } else {
+                    Json(json!({"answers": [raise_ans("d", "Deny", 300)]}))
+                }
+            }),
+        );
+    let rln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", rln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(rln, app).await;
+    });
+    let mut st = minimal_broker_state(&kube, &tok);
+    st.approvals = Some(Arc::new(ApprovalFailover::new(
+        None,
+        HashMap::from([("node-a".to_string(), url)]),
+        reqwest::Client::new(),
+    )));
+    let store = Arc::new(MemThreadGrantStore::default());
+    let now = Utc::now();
+    let payload = ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(16 * GIB),
+        cpu_milli: None,
+    };
+    let gid = ThreadGrant::deterministic_id("agents", "parent-1", &payload);
+    store
+        .upsert(ThreadGrant {
+            id: gid,
+            namespace: "agents".into(),
+            owner_thread: "parent-1".into(),
+            root_thread: "parent-1".into(),
+            scope: GrantScope::ThreadTree,
+            payload,
+            granted_at: now - chrono::TimeDelta::seconds(600),
+            expires_at: now + chrono::TimeDelta::minutes(50),
+            approval_id: "old".into(),
+            approved_by: "owner".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    st.thread_grants = store;
+    st.host_pressure = Arc::new(move |_| {
+        Some(HostMemorySnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 40 * GIB,
+            swap_total_bytes: 8 * GIB,
+            swap_free_bytes: 8 * GIB,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+    super::persist_pod_raise_grant(
+        &st,
+        "node-a",
+        Some(&["parent-1".to_string()]),
+        "parent-1",
+        "parent-1",
+        Some(9 * GIB),
+        None,
+        "a",
+        "owner",
+        now - chrono::TimeDelta::seconds(60),
+    )
+    .await;
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ln.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(st)).await;
+    });
+
+    let c = reqwest::Client::new();
+    let _ = c
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    let p = format!("{:?}", patches.lock().await);
+    assert!(
+        !p.contains(&(16 * GIB).to_string()),
+        "parent-pod merge must not launder child Deny on GET /self"
+    );
+}
+
+#[tokio::test]
+async fn persist_pod_raise_grant_fails_closed_when_lineage_unavailable() {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant, ThreadGrantPayload};
+    const GIB: u64 = 1 << 30;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("tok");
+    fs::write(&tok, "x").unwrap();
+    let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::new()))).await;
+    let mut st = minimal_broker_state(&kube, &tok);
+    let store = Arc::new(MemThreadGrantStore::default());
+    let now = Utc::now();
+    let payload = ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(16 * GIB),
+        cpu_milli: None,
+    };
+    let gid = ThreadGrant::deterministic_id("agents", "parent-1", &payload);
+    store
+        .upsert(ThreadGrant {
+            id: gid.clone(),
+            namespace: "agents".into(),
+            owner_thread: "parent-1".into(),
+            root_thread: "parent-1".into(),
+            scope: GrantScope::ThreadTree,
+            payload,
+            granted_at: now - chrono::TimeDelta::seconds(600),
+            expires_at: now + chrono::TimeDelta::minutes(50),
+            approval_id: "old".into(),
+            approved_by: "owner".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    st.thread_grants = store.clone();
+
+    super::persist_pod_raise_grant(
+        &st,
+        "node-a",
+        None,
+        "parent-1",
+        "parent-1",
+        Some(9 * GIB),
+        None,
+        "new",
+        "owner",
+        now - chrono::TimeDelta::seconds(60),
+    )
+    .await;
+
+    let stored = store.get(&gid).await.unwrap().unwrap();
+    assert_eq!(
+        stored.payload,
+        ThreadGrantPayload::PodRaise {
+            memory_bytes: Some(9 * GIB),
+            cpu_milli: None,
+        },
+        "missing lineage must fail closed and replace instead of merging older 16Gi ceiling"
+    );
+}
