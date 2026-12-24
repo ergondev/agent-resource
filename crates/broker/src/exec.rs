@@ -107,6 +107,8 @@ pub struct ExecRunRequest {
     pub timeout_seconds: u64,
     #[serde(rename = "ownerThreadId", default)]
     pub owner_thread_id: String,
+    #[serde(rename = "approvalId", alias = "approval_id", default)]
+    pub approval_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +344,7 @@ mod tests {
             request_id: String::new(),
             timeout_seconds: 1,
             owner_thread_id: String::new(),
+            approval_id: String::new(),
         }
     }
 

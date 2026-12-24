@@ -1,4 +1,5 @@
 pub mod access;
+pub mod approval_backend;
 pub mod approval_failover;
 pub mod approval_parent;
 pub mod common;
@@ -14,6 +15,7 @@ pub mod secret_gate;
 pub mod signer;
 pub mod ssh;
 pub mod ssh_tee;
+pub mod structured_approvals;
 pub mod telemetry;
 pub mod thread_grants;
 pub mod thread_root;
