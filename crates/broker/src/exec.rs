@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 
+use agent_resource_core::approval_contract::is_valid_approval_id;
 use agent_resource_core::kube::KubeApi;
 
 use crate::common::{ApiError, PodCaller};
@@ -194,7 +195,15 @@ impl ExecBroker {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
-                "approval_id is required",
+                "non-empty approval_id is required",
+            ));
+        }
+        if !is_valid_approval_id(approval_id) {
+            self.inc("bad_request");
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_approval_id",
+                "approval_id must match ^[A-Za-z0-9_-]{1,128}$",
             ));
         }
         if self.allowed_namespaces.is_empty()
@@ -370,6 +379,14 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.status, StatusCode::BAD_REQUEST);
             assert_eq!(err.code, "bad_request");
+        }
+        for malformed in ["../etc/passwd", "id with spaces", "bad/slash"] {
+            let err = broker
+                .run(&test_caller(), &test_req(), malformed, Utc::now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "invalid_approval_id");
         }
     }
 

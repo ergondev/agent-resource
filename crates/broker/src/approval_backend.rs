@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use agent_resource_core::approval_contract::{
-    StructuredApprovalDecision, StructuredApprovalRequest,
+    ApprovalActionKind, DecisionStatus, StructuredApprovalDecision, StructuredApprovalRequest,
+    is_valid_approval_id,
 };
 
 /// Maximum response body size accepted from an external HTTP approval backend (256 KiB).
@@ -23,6 +24,14 @@ pub const DEFAULT_BACKEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_CALLBACK_MAX_SKEW: Duration = Duration::from_secs(5 * 60);
 /// Default maximum number of cached callback decisions in `CallbackDecisionCache`.
 pub const DEFAULT_CALLBACK_CACHE_CAPACITY: usize = 2048;
+/// Default TTL for cached callback decisions in `CallbackDecisionCache` (30 minutes).
+pub const DEFAULT_CALLBACK_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Default maximum number of tracked callback replay tokens.
+pub const DEFAULT_CALLBACK_REPLAY_CAPACITY: usize = 4096;
+/// Default maximum number of stored submitted approval requests.
+pub const DEFAULT_SUBMITTED_REQUEST_CAPACITY: usize = 4096;
+/// Retention window after `expires_at` so late callers still receive `approval_expired`.
+pub const DEFAULT_SUBMITTED_REQUEST_RETENTION: Duration = Duration::from_secs(24 * 3600);
 
 /// Receipt returned by an `ApprovalCardSink` when a structured approval request is submitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,15 +165,21 @@ impl InMemoryApprovalBackend {
         self.inner.lock().await.card_url_prefix = Some(prefix.into());
     }
 
-    pub async fn record_decision(&self, decision: StructuredApprovalDecision) {
+    pub async fn record_decision(&self, mut decision: StructuredApprovalDecision) {
         let mut st = self.inner.lock().await;
-        if let Some(req) = st.requests.get(&decision.approval_id).cloned()
-            && !req.subject.thread.trim().is_empty()
-        {
-            st.lineage_decisions
-                .entry(req.subject.thread)
-                .or_default()
-                .push(decision.clone());
+        if let Some(req) = st.requests.get(&decision.approval_id).cloned() {
+            if decision.action.is_none() {
+                decision.action = Some(req.action.clone());
+            }
+            if decision.thread_id.is_none() && !req.subject.thread.trim().is_empty() {
+                decision.thread_id = Some(req.subject.thread.clone());
+            }
+            if !req.subject.thread.trim().is_empty() {
+                st.lineage_decisions
+                    .entry(req.subject.thread)
+                    .or_default()
+                    .push(decision.clone());
+            }
         }
         st.decisions.insert(decision.approval_id.clone(), decision);
     }
@@ -172,13 +187,22 @@ impl InMemoryApprovalBackend {
     pub async fn record_lineage_decision(
         &self,
         thread: impl Into<String>,
-        decision: StructuredApprovalDecision,
+        mut decision: StructuredApprovalDecision,
     ) {
+        let thread = thread.into();
+        if decision.thread_id.is_none() && !thread.trim().is_empty() {
+            decision.thread_id = Some(thread.clone());
+        }
         let mut st = self.inner.lock().await;
+        if decision.action.is_none()
+            && let Some(req) = st.requests.get(&decision.approval_id)
+        {
+            decision.action = Some(req.action.clone());
+        }
         st.decisions
             .insert(decision.approval_id.clone(), decision.clone());
         st.lineage_decisions
-            .entry(thread.into())
+            .entry(thread)
             .or_default()
             .push(decision);
     }
@@ -282,16 +306,61 @@ pub struct HttpApprovalBackend {
     max_response_bytes: usize,
 }
 
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn validate_approval_id_for_backend(approval_id: &str) -> Result<(), ApprovalBackendError> {
+    if !is_valid_approval_id(approval_id) {
+        return Err(ApprovalBackendError::InvalidResponse(
+            "invalid approval_id format".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl HttpApprovalBackend {
     pub fn new(
         base_url: impl Into<String>,
         token_file: Option<PathBuf>,
+    ) -> Result<Self, ApprovalBackendError> {
+        Self::new_with_options(base_url, token_file, false)
+    }
+
+    /// Constructs an `HttpApprovalBackend`. Requires `https://` for non-loopback hosts
+    /// unless `allow_insecure_http` is explicitly set to `true`.
+    pub fn new_with_options(
+        base_url: impl Into<String>,
+        token_file: Option<PathBuf>,
+        allow_insecure_http: bool,
     ) -> Result<Self, ApprovalBackendError> {
         let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
         if trimmed.is_empty() {
             return Err(ApprovalBackendError::Unconfigured(
                 "empty APPROVAL_BACKEND_URL".to_string(),
             ));
+        }
+        let parsed = url::Url::parse(&trimmed).map_err(|e| {
+            ApprovalBackendError::Unconfigured(format!("invalid APPROVAL_BACKEND_URL: {e}"))
+        })?;
+        match parsed.scheme() {
+            "https" => {}
+            "http" if is_loopback_host(&parsed) || allow_insecure_http => {}
+            "http" => {
+                return Err(ApprovalBackendError::Unconfigured(
+                    "non-loopback APPROVAL_BACKEND_URL must use https:// unless allow_insecure_http is enabled".to_string(),
+                ));
+            }
+            other => {
+                return Err(ApprovalBackendError::Unconfigured(format!(
+                    "unsupported APPROVAL_BACKEND_URL scheme {other:?}"
+                )));
+            }
         }
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -327,7 +396,13 @@ impl HttpApprovalBackend {
                 ))
             })?;
             let trimmed = raw.trim().to_string();
-            return Ok((!trimmed.is_empty()).then_some(trimmed));
+            if trimmed.is_empty() {
+                return Err(ApprovalBackendError::Http(format!(
+                    "approval backend token file {} is empty",
+                    path.display()
+                )));
+            }
+            return Ok(Some(trimmed));
         }
         Ok(self.static_token.clone())
     }
@@ -395,6 +470,7 @@ impl ApprovalCardSink for HttpApprovalBackend {
         &self,
         req: &StructuredApprovalRequest,
     ) -> Result<SubmissionReceipt, ApprovalBackendError> {
+        validate_approval_id_for_backend(&req.approval_id)?;
         let url = format!("{}/v1/approvals/requests", self.base_url);
         let builder = self.apply_auth(self.http.post(&url).json(req)).await?;
         let resp = builder
@@ -409,11 +485,19 @@ impl ApprovalCardSink for HttpApprovalBackend {
                 message: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
-        serde_json::from_slice::<SubmissionReceipt>(&bytes)
-            .map_err(|e| ApprovalBackendError::InvalidResponse(format!("decode receipt: {e}")))
+        let receipt = serde_json::from_slice::<SubmissionReceipt>(&bytes)
+            .map_err(|e| ApprovalBackendError::InvalidResponse(format!("decode receipt: {e}")))?;
+        if receipt.approval_id != req.approval_id {
+            return Err(ApprovalBackendError::InvalidResponse(format!(
+                "receipt approval_id {:?} does not match request approval_id {:?}",
+                receipt.approval_id, req.approval_id
+            )));
+        }
+        Ok(receipt)
     }
 
     async fn cancel(&self, approval_id: &str, reason: &str) -> Result<(), ApprovalBackendError> {
+        validate_approval_id_for_backend(approval_id)?;
         let url = format!(
             "{}/v1/approvals/requests/{}/cancel",
             self.base_url,
@@ -448,6 +532,7 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         &self,
         approval_id: &str,
     ) -> Result<Option<StructuredApprovalDecision>, ApprovalBackendError> {
+        validate_approval_id_for_backend(approval_id)?;
         let url = format!(
             "{}/v1/approvals/requests/{}/decision",
             self.base_url,
@@ -492,6 +577,7 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         &self,
         approval_id: &str,
     ) -> Result<Option<StructuredApprovalDecision>, ApprovalBackendError> {
+        validate_approval_id_for_backend(approval_id)?;
         let url = format!(
             "{}/v1/approvals/decisions/{}",
             self.base_url,
@@ -555,16 +641,36 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
     }
 }
 
+/// Errors returned by [`CallbackDecisionCache::insert`] / [`CallbackDecisionCache::insert_at`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CallbackCacheError {
+    #[error("invalid approval_id format")]
+    InvalidApprovalId,
+    #[error("stale callback decision cannot overwrite newer decision")]
+    StaleDecision,
+    #[error("declined decision is final and cannot be overwritten by an approval")]
+    DeclineIsFinal,
+}
+
+#[derive(Debug, Clone)]
+struct CachedCallbackEntry {
+    decision: StructuredApprovalDecision,
+    expires_at: DateTime<Utc>,
+}
+
 /// Bounded in-memory cache of decisions received via `POST /v1/approvals/callback`.
+///
+/// Enforces monotonic `decided_at`, terminal/final declines, and entry expiry.
 #[derive(Debug, Clone)]
 pub struct CallbackDecisionCache {
     capacity: usize,
+    ttl: Duration,
     inner: Arc<Mutex<CallbackCacheInner>>,
 }
 
 #[derive(Debug, Default)]
 struct CallbackCacheInner {
-    map: HashMap<String, StructuredApprovalDecision>,
+    map: HashMap<String, CachedCallbackEntry>,
     order: VecDeque<String>,
 }
 
@@ -578,16 +684,60 @@ impl CallbackDecisionCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            ttl: DEFAULT_CALLBACK_CACHE_TTL,
             inner: Arc::new(Mutex::new(CallbackCacheInner::default())),
         }
     }
 
-    pub async fn insert(&self, decision: StructuredApprovalDecision) {
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    fn prune_expired(st: &mut CallbackCacheInner, now: DateTime<Utc>) {
+        st.map.retain(|_, entry| entry.expires_at > now);
+        st.order.retain(|id| st.map.contains_key(id));
+    }
+
+    pub async fn insert(
+        &self,
+        decision: StructuredApprovalDecision,
+    ) -> Result<(), CallbackCacheError> {
+        self.insert_at(decision, Utc::now()).await
+    }
+
+    pub async fn insert_at(
+        &self,
+        decision: StructuredApprovalDecision,
+        now: DateTime<Utc>,
+    ) -> Result<(), CallbackCacheError> {
+        if !is_valid_approval_id(&decision.approval_id) {
+            return Err(CallbackCacheError::InvalidApprovalId);
+        }
+        let ttl_delta = TimeDelta::from_std(self.ttl).unwrap_or_else(|_| TimeDelta::minutes(30));
+        let expires_at = now + ttl_delta;
+
         let mut st = self.inner.lock().await;
+        Self::prune_expired(&mut st, now);
+
         let id = decision.approval_id.clone();
-        if let std::collections::hash_map::Entry::Occupied(mut e) = st.map.entry(id.clone()) {
-            e.insert(decision);
-            return;
+        if let Some(existing) = st.map.get(&id) {
+            if existing.decision.decision == DecisionStatus::Declined
+                && decision.decision != DecisionStatus::Declined
+            {
+                return Err(CallbackCacheError::DeclineIsFinal);
+            }
+            if decision.decided_at < existing.decision.decided_at {
+                return Err(CallbackCacheError::StaleDecision);
+            }
+            st.map.insert(
+                id,
+                CachedCallbackEntry {
+                    decision,
+                    expires_at,
+                },
+            );
+            return Ok(());
         }
         while st.order.len() >= self.capacity {
             if let Some(oldest) = st.order.pop_front() {
@@ -595,11 +745,39 @@ impl CallbackDecisionCache {
             }
         }
         st.order.push_back(id.clone());
-        st.map.insert(id, decision);
+        st.map.insert(
+            id,
+            CachedCallbackEntry {
+                decision,
+                expires_at,
+            },
+        );
+        Ok(())
     }
 
     pub async fn get(&self, approval_id: &str) -> Option<StructuredApprovalDecision> {
-        self.inner.lock().await.map.get(approval_id).cloned()
+        self.get_at(approval_id, Utc::now()).await
+    }
+
+    pub async fn get_at(
+        &self,
+        approval_id: &str,
+        now: DateTime<Utc>,
+    ) -> Option<StructuredApprovalDecision> {
+        if !is_valid_approval_id(approval_id) {
+            return None;
+        }
+        let mut st = self.inner.lock().await;
+        let expired = st
+            .map
+            .get(approval_id)
+            .is_some_and(|entry| entry.expires_at <= now);
+        if expired {
+            st.map.remove(approval_id);
+            st.order.retain(|id| id != approval_id);
+            return None;
+        }
+        st.map.get(approval_id).map(|e| e.decision.clone())
     }
 
     pub async fn len(&self) -> usize {
@@ -608,6 +786,167 @@ impl CallbackDecisionCache {
 
     pub async fn is_empty(&self) -> bool {
         self.inner.lock().await.map.is_empty()
+    }
+}
+
+/// Computes a deterministic replay-tracking digest over `(timestamp, signature, raw_body)`.
+pub fn callback_replay_key(timestamp: &str, signature: &str, raw_body: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(timestamp.trim().as_bytes());
+    h.update(b"\n");
+    h.update(signature.trim().as_bytes());
+    h.update(b"\n");
+    h.update(raw_body);
+    hex::encode(h.finalize())
+}
+
+/// Bounded in-memory replay cache tracking signed approval callbacks across the skew window.
+#[derive(Debug, Clone)]
+pub struct CallbackReplayCache {
+    capacity: usize,
+    inner: Arc<Mutex<CallbackReplayInner>>,
+}
+
+#[derive(Debug, Default)]
+struct CallbackReplayInner {
+    seen: HashMap<String, DateTime<Utc>>,
+    order: VecDeque<String>,
+}
+
+impl Default for CallbackReplayCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_CALLBACK_REPLAY_CAPACITY)
+    }
+}
+
+impl CallbackReplayCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            inner: Arc::new(Mutex::new(CallbackReplayInner::default())),
+        }
+    }
+
+    /// Returns `true` if `key` has not been seen before and records it until `expires_at`;
+    /// returns `false` if `key` is a replay of a previously accepted callback.
+    pub async fn check_and_record(
+        &self,
+        key: String,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let mut guard = self.inner.lock().await;
+        let st = &mut *guard;
+        st.seen.retain(|_, exp| *exp > now);
+        st.order.retain(|k| st.seen.contains_key(k));
+        if st.seen.contains_key(&key) {
+            return false;
+        }
+        while st.order.len() >= self.capacity {
+            if let Some(oldest) = st.order.pop_front() {
+                st.seen.remove(&oldest);
+            }
+        }
+        st.order.push_back(key.clone());
+        st.seen.insert(key, expires_at);
+        true
+    }
+}
+
+/// Snapshot of a structured approval request persisted at submission time.
+#[derive(Debug, Clone)]
+pub struct SubmittedRequestRecord {
+    pub approval_id: String,
+    pub request_hash: String,
+    pub expires_at: DateTime<Utc>,
+    pub action: ApprovalActionKind,
+    pub thread_id: String,
+    pub request: StructuredApprovalRequest,
+}
+
+/// Bounded in-memory store of broker/host-submitted structured approval requests.
+///
+/// Used to enforce original `request_hash` and `expires_at`, prevent callers from minting
+/// arbitrary `approvalId` values, and scope lineage declines by action.
+#[derive(Debug, Clone)]
+pub struct SubmittedRequestStore {
+    capacity: usize,
+    retention: Duration,
+    inner: Arc<Mutex<SubmittedRequestInner>>,
+}
+
+#[derive(Debug, Default)]
+struct SubmittedRequestInner {
+    map: HashMap<String, SubmittedRequestRecord>,
+    order: VecDeque<String>,
+}
+
+impl Default for SubmittedRequestStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_SUBMITTED_REQUEST_CAPACITY)
+    }
+}
+
+impl SubmittedRequestStore {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            retention: DEFAULT_SUBMITTED_REQUEST_RETENTION,
+            inner: Arc::new(Mutex::new(SubmittedRequestInner::default())),
+        }
+    }
+
+    fn prune_stale(st: &mut SubmittedRequestInner, now: DateTime<Utc>, retention: Duration) {
+        let keep = TimeDelta::from_std(retention).unwrap_or_else(|_| TimeDelta::hours(24));
+        st.map.retain(|_, rec| rec.expires_at + keep > now);
+        st.order.retain(|id| st.map.contains_key(id));
+    }
+
+    pub async fn record(&self, req: StructuredApprovalRequest, now: DateTime<Utc>) {
+        if !is_valid_approval_id(&req.approval_id) {
+            return;
+        }
+        let rec = SubmittedRequestRecord {
+            approval_id: req.approval_id.clone(),
+            request_hash: req.request_hash.clone(),
+            expires_at: req.expires_at,
+            action: req.action.clone(),
+            thread_id: req.subject.thread.clone(),
+            request: req,
+        };
+        let mut st = self.inner.lock().await;
+        Self::prune_stale(&mut st, now, self.retention);
+        let id = rec.approval_id.clone();
+        if let Some(existing) = st.map.get_mut(&id) {
+            *existing = rec;
+            return;
+        }
+        while st.order.len() >= self.capacity {
+            if let Some(oldest) = st.order.pop_front() {
+                st.map.remove(&oldest);
+            }
+        }
+        st.order.push_back(id.clone());
+        st.map.insert(id, rec);
+    }
+
+    pub async fn get(&self, approval_id: &str) -> Option<SubmittedRequestRecord> {
+        if !is_valid_approval_id(approval_id) {
+            return None;
+        }
+        self.inner.lock().await.map.get(approval_id).cloned()
+    }
+
+    pub async fn action_for(&self, approval_id: &str) -> Option<ApprovalActionKind> {
+        if !is_valid_approval_id(approval_id) {
+            return None;
+        }
+        self.inner
+            .lock()
+            .await
+            .map
+            .get(approval_id)
+            .map(|r| r.action.clone())
     }
 }
 
@@ -803,14 +1142,133 @@ mod tests {
             settled: true,
             granted: ApprovedParameters::default(),
             reason: None,
+            action: None,
+            thread_id: None,
         };
-        cache.insert(mk("a")).await;
-        cache.insert(mk("b")).await;
-        cache.insert(mk("c")).await;
+        cache.insert(mk("a")).await.unwrap();
+        cache.insert(mk("b")).await.unwrap();
+        cache.insert(mk("c")).await.unwrap();
         assert_eq!(cache.len().await, 2);
         assert!(cache.get("a").await.is_none());
         assert!(cache.get("b").await.is_some());
         assert!(cache.get("c").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn callback_cache_rejects_stale_updates_makes_declines_final_and_expires() {
+        let cache = CallbackDecisionCache::new(16).with_ttl(Duration::from_secs(60));
+        let now = Utc::now();
+        let mk = |status: DecisionStatus, at: DateTime<Utc>| StructuredApprovalDecision {
+            schema_version: APPROVAL_CONTRACT_VERSION,
+            approval_id: "appr-mono-1".to_string(),
+            request_hash: "h".to_string(),
+            decision: status,
+            decided_by: "owner".to_string(),
+            actor_kind: DecisionActorKind::Owner,
+            decided_at: at,
+            settled: true,
+            granted: ApprovedParameters::default(),
+            reason: None,
+            action: None,
+            thread_id: None,
+        };
+
+        // Insert approved at t0.
+        cache
+            .insert_at(mk(DecisionStatus::Approved, now), now)
+            .await
+            .unwrap();
+        // Older timestamp is rejected.
+        assert_eq!(
+            cache
+                .insert_at(
+                    mk(DecisionStatus::Approved, now - TimeDelta::seconds(5)),
+                    now
+                )
+                .await,
+            Err(CallbackCacheError::StaleDecision)
+        );
+        // Newer decline supersedes approval.
+        cache
+            .insert_at(
+                mk(DecisionStatus::Declined, now + TimeDelta::seconds(5)),
+                now + TimeDelta::seconds(5),
+            )
+            .await
+            .unwrap();
+        // Approval cannot overwrite a decline, even with a newer timestamp.
+        assert_eq!(
+            cache
+                .insert_at(
+                    mk(DecisionStatus::Approved, now + TimeDelta::seconds(10)),
+                    now + TimeDelta::seconds(10),
+                )
+                .await,
+            Err(CallbackCacheError::DeclineIsFinal)
+        );
+        // Entry expires after TTL.
+        assert!(
+            cache
+                .get_at("appr-mono-1", now + TimeDelta::seconds(120))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_replay_cache_rejects_duplicate_within_skew_window() {
+        let replay = CallbackReplayCache::new(16);
+        let now = Utc::now();
+        let key = callback_replay_key(&now.to_rfc3339(), "sha256=abc", b"{}");
+        let exp = now + TimeDelta::minutes(5);
+        assert!(replay.check_and_record(key.clone(), exp, now).await);
+        assert!(
+            !replay
+                .check_and_record(key.clone(), exp, now + TimeDelta::seconds(10))
+                .await
+        );
+        // After expiry, pruned.
+        assert!(
+            replay
+                .check_and_record(
+                    key,
+                    exp + TimeDelta::minutes(10),
+                    now + TimeDelta::minutes(6)
+                )
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn http_backend_enforces_https_empty_token_and_approval_id_validation() {
+        // Non-loopback HTTP rejected by default.
+        assert!(HttpApprovalBackend::new("http://approvals.example.test", None).is_err());
+        // Explicit opt-in allows non-loopback HTTP.
+        assert!(
+            HttpApprovalBackend::new_with_options("http://approvals.example.test", None, true)
+                .is_ok()
+        );
+        // HTTPS allowed.
+        assert!(HttpApprovalBackend::new("https://approvals.example.test", None).is_ok());
+        // Loopback HTTP allowed.
+        assert!(HttpApprovalBackend::new("http://127.0.0.1:8080", None).is_ok());
+        assert!(HttpApprovalBackend::new("http://localhost:8080", None).is_ok());
+        assert!(HttpApprovalBackend::new("http://[::1]:8080", None).is_ok());
+
+        // Empty token file rejected on call.
+        let dir = tempfile::tempdir().unwrap();
+        let empty_tok = dir.path().join("empty-token");
+        std::fs::write(&empty_tok, "   \n").unwrap();
+        let backend = HttpApprovalBackend::new("http://127.0.0.1:1", Some(empty_tok)).unwrap();
+        let err = backend.get_decision("appr-1").await.unwrap_err();
+        assert!(err.to_string().contains("empty"));
+
+        // Invalid approval_id rejected before URL interpolation.
+        let bad_id_err = backend.get_decision("../escape").await.unwrap_err();
+        assert!(matches!(
+            bad_id_err,
+            ApprovalBackendError::InvalidResponse(_)
+        ));
     }
 
     #[tokio::test]
@@ -985,6 +1443,8 @@ mod tests {
                 ..Default::default()
             },
             reason: None,
+            action: None,
+            thread_id: None,
         };
         state
             .decisions

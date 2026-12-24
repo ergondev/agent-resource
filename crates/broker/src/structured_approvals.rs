@@ -5,6 +5,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, TimeDelta, Utc};
+use rand::RngCore;
 use serde_json::json;
 
 use agent_resource_core::approval_contract::{
@@ -36,25 +37,36 @@ pub struct ClampedMemoryGrant {
     pub clamped: bool,
 }
 
+/// Generates a cryptographically random `approval_id` (`appr-<32 hex chars>`).
+pub fn generate_approval_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    format!("appr-{}", hex::encode(bytes))
+}
+
 /// Computes the live memory limit ceiling for a container or unit given its
 /// `current_limit`, live `HostMemorySnapshot`, and `reserve_ratio` (e.g. `0.25`).
+///
+/// Returns `None` when host telemetry is missing (`total_bytes == 0`).
 pub fn live_memory_headroom_cap(
     current_limit: u64,
     host: &HostMemorySnapshot,
     reserve_ratio: f64,
-) -> u64 {
+) -> Option<u64> {
     if host.total_bytes == 0 {
-        return u64::MAX;
+        return None;
     }
     let ratio = reserve_ratio.clamp(0.0, 0.95);
     let reserve_bytes = ((host.total_bytes as f64) * ratio).ceil() as u64;
     let available_above_reserve = host.available_bytes.saturating_sub(reserve_bytes);
-    current_limit.saturating_add(available_above_reserve)
+    Some(current_limit.saturating_add(available_above_reserve))
 }
 
 /// Recomputes live host headroom at apply time and clamps `granted_bytes` against it.
-/// Fails closed with `409 Conflict` (`headroom_exhausted`) if the clamped limit falls
-/// below `min_bytes` or is not strictly greater than `current_limit`.
+/// Fails closed with `503 Service Unavailable` (`host_telemetry_unavailable`) when
+/// host telemetry is missing or zero, and with `409 Conflict` (`headroom_exhausted`)
+/// if the clamped limit falls below `min_bytes` or is not strictly greater than
+/// `current_limit`.
 pub fn clamp_memory_to_live_headroom(
     granted_bytes: u64,
     current_limit: u64,
@@ -62,12 +74,15 @@ pub fn clamp_memory_to_live_headroom(
     host: Option<&HostMemorySnapshot>,
     reserve_ratio: f64,
 ) -> Result<ClampedMemoryGrant, ApiError> {
-    let live_cap = match host {
-        Some(snap) if snap.total_bytes > 0 => {
-            live_memory_headroom_cap(current_limit, snap, reserve_ratio)
-        }
-        _ => u64::MAX,
-    };
+    let live_cap = host
+        .and_then(|snap| live_memory_headroom_cap(current_limit, snap, reserve_ratio))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "host_telemetry_unavailable",
+                "live host memory telemetry is unavailable; cannot verify headroom",
+            )
+        })?;
     let effective = granted_bytes.min(live_cap);
     if effective < min_bytes || effective <= current_limit {
         return Err(ApiError::new(
@@ -110,6 +125,15 @@ pub fn validation_error_to_api(err: &ApprovalValidationError) -> ApiError {
             "unsupported_schema_version",
             err.to_string(),
         ),
+        ApprovalValidationError::InvalidApprovalId { .. } => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_approval_id",
+            err.to_string(),
+        ),
+        ApprovalValidationError::ApprovalIdMismatch { .. }
+        | ApprovalValidationError::ActionMismatch { .. } => {
+            ApiError::new(StatusCode::FORBIDDEN, "approval_mismatch", err.to_string())
+        }
         ApprovalValidationError::NotOwner { .. } => {
             ApiError::new(StatusCode::FORBIDDEN, "not_owner", err.to_string())
         }
@@ -121,13 +145,19 @@ pub fn validation_error_to_api(err: &ApprovalValidationError) -> ApiError {
         ApprovalValidationError::RequestHashMismatch { .. } => {
             ApiError::new(StatusCode::FORBIDDEN, "approval_mismatch", err.to_string())
         }
+        ApprovalValidationError::FutureDecision { .. } => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "invalid_decision_timestamp",
+            err.to_string(),
+        ),
         ApprovalValidationError::Expired { .. } => {
             ApiError::new(StatusCode::FORBIDDEN, "approval_expired", err.to_string())
         }
         ApprovalValidationError::OwnerDeclined { .. } => {
             ApiError::new(StatusCode::FORBIDDEN, "owner_declined", err.to_string())
         }
-        ApprovalValidationError::PolicyCeilingExceeded { .. } => ApiError::new(
+        ApprovalValidationError::PolicyCeilingExceeded { .. }
+        | ApprovalValidationError::UnexpectedParameter { .. } => ApiError::new(
             StatusCode::FORBIDDEN,
             "policy_ceiling_exceeded",
             err.to_string(),
@@ -188,7 +218,7 @@ fn finalize_request(
         .filter(|s| !s.is_empty());
     req.approval_id = match explicit {
         Some(id) => id.to_string(),
-        None => format!("appr-{}", &req.request_hash[..24]),
+        None => generate_approval_id(),
     };
     req
 }
@@ -492,6 +522,8 @@ pub fn build_pod_raise_request(
 }
 
 /// Builds a `StructuredApprovalRequest` for host agent `POST /raise`.
+/// Fails closed with `503 host_telemetry_unavailable` if memory raise is requested
+/// without live host memory telemetry (`total_bytes == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_host_raise_request(
     node: &str,
@@ -505,14 +537,17 @@ pub fn build_host_raise_request(
     explicit_approval_id: Option<&str>,
     now: DateTime<Utc>,
     window: Duration,
-) -> StructuredApprovalRequest {
+) -> Result<StructuredApprovalRequest, ApiError> {
     let mut controls = Vec::new();
-    let max_allowed_mem = if host_snap.total_bytes > 0 {
-        host_snap.total_bytes.saturating_mul(3) / 4
-    } else {
-        u64::MAX
-    };
     if let Some(req_mem) = requested_mem {
+        if host_snap.total_bytes == 0 {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "host_telemetry_unavailable",
+                "live host memory telemetry is unavailable; cannot build memory raise approval",
+            ));
+        }
+        let max_allowed_mem = host_snap.total_bytes.saturating_mul(3) / 4;
         let min_bytes = current_mem.max(DEFAULT_MIN_MEM_BYTES).min(max_allowed_mem);
         let max_bytes = max_allowed_mem.max(min_bytes);
         controls.push(ApprovalControl::MemorySlider {
@@ -562,7 +597,7 @@ pub fn build_host_raise_request(
         }),
         controls,
     };
-    finalize_request(req, explicit_approval_id)
+    Ok(finalize_request(req, explicit_approval_id))
 }
 
 /// Builds a `StructuredApprovalRequest` for `POST /exec/run`.
@@ -623,9 +658,9 @@ pub fn build_pod_exec_request(
     finalize_request(req, explicit_approval_id)
 }
 
-/// Converts granted duration seconds into whole minutes (rounding up, minimum 1).
-pub fn duration_secs_to_minutes_ceil(secs: u64) -> u64 {
-    secs.div_ceil(60).max(1)
+/// Converts granted duration seconds into whole minutes (rounding down; minimum 1 if `secs > 0`).
+pub fn duration_secs_to_minutes_floor(secs: u64) -> u64 {
+    if secs == 0 { 0 } else { (secs / 60).max(1) }
 }
 
 #[cfg(test)]
@@ -669,10 +704,32 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert_eq!(err.code, "headroom_exhausted");
+
+        // Missing or zero host telemetry fails closed with 503 host_telemetry_unavailable.
+        let missing =
+            clamp_memory_to_live_headroom(16 * GIB, 8 * GIB, 8 * GIB, None, 0.25).unwrap_err();
+        assert_eq!(missing.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(missing.code, "host_telemetry_unavailable");
+
+        let zero = snap(0, 0);
+        let zero_err = clamp_memory_to_live_headroom(16 * GIB, 8 * GIB, 8 * GIB, Some(&zero), 0.25)
+            .unwrap_err();
+        assert_eq!(zero_err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(zero_err.code, "host_telemetry_unavailable");
     }
 
     #[test]
-    fn builders_produce_deterministic_hashes_and_expected_controls() {
+    fn duration_floor_never_rounds_above_granted_minutes() {
+        assert_eq!(duration_secs_to_minutes_floor(0), 0);
+        assert_eq!(duration_secs_to_minutes_floor(30), 1);
+        assert_eq!(duration_secs_to_minutes_floor(60), 1);
+        assert_eq!(duration_secs_to_minutes_floor(119), 1);
+        assert_eq!(duration_secs_to_minutes_floor(120), 2);
+        assert_eq!(duration_secs_to_minutes_floor(959), 15);
+    }
+
+    #[test]
+    fn builders_produce_deterministic_hashes_and_fresh_random_ids() {
         let caller = PodCaller {
             pod: "agent-1".into(),
             uid: "uid-1".into(),
@@ -709,7 +766,8 @@ mod tests {
             win,
         );
         assert_eq!(ssh_a.request_hash, ssh_b.request_hash);
-        assert_eq!(ssh_a.approval_id, ssh_b.approval_id);
+        assert_ne!(ssh_a.approval_id, ssh_b.approval_id);
+        assert!(ssh_a.approval_id.starts_with("appr-"));
         assert_eq!(ssh_a.controls.len(), 1);
 
         let exec_req = build_pod_exec_request(
