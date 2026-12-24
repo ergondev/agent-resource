@@ -625,9 +625,6 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
             .await
             .map_err(|e| ApprovalBackendError::Http(format!("GET {url}: {e}")))?;
         let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
-        }
         let bytes = self.read_bounded_body(resp).await?;
         if !status.is_success() {
             return Err(ApprovalBackendError::Rejected {
@@ -780,6 +777,31 @@ impl CallbackDecisionCache {
         st.map.get(approval_id).map(|e| e.decision.clone())
     }
 
+    pub async fn list_lineage_decisions_at(
+        &self,
+        lineage: &[String],
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Vec<StructuredApprovalDecision> {
+        if lineage.is_empty() {
+            return Vec::new();
+        }
+        let mut st = self.inner.lock().await;
+        Self::prune_expired(&mut st, now);
+        st.map
+            .values()
+            .filter(|entry| {
+                entry.decision.decided_at > since
+                    && entry
+                        .decision
+                        .thread_id
+                        .as_ref()
+                        .is_none_or(|tid| lineage.iter().any(|t| t == tid))
+            })
+            .map(|entry| entry.decision.clone())
+            .collect()
+    }
+
     pub async fn len(&self) -> usize {
         self.inner.lock().await.map.len()
     }
@@ -861,6 +883,7 @@ pub struct SubmittedRequestRecord {
     pub expires_at: DateTime<Utc>,
     pub action: ApprovalActionKind,
     pub thread_id: String,
+    pub settled: bool,
     pub request: StructuredApprovalRequest,
 }
 
@@ -912,6 +935,7 @@ impl SubmittedRequestStore {
             expires_at: req.expires_at,
             action: req.action.clone(),
             thread_id: req.subject.thread.clone(),
+            settled: false,
             request: req,
         };
         let mut st = self.inner.lock().await;
@@ -935,6 +959,34 @@ impl SubmittedRequestStore {
             return None;
         }
         self.inner.lock().await.map.get(approval_id).cloned()
+    }
+
+    pub async fn find_active_by_hash(
+        &self,
+        action: &ApprovalActionKind,
+        request_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Option<SubmittedRequestRecord> {
+        let mut st = self.inner.lock().await;
+        Self::prune_stale(&mut st, now, self.retention);
+        st.map
+            .values()
+            .find(|rec| {
+                !rec.settled
+                    && rec.action == *action
+                    && rec.request_hash == request_hash
+                    && rec.expires_at > now
+            })
+            .cloned()
+    }
+
+    pub async fn mark_settled(&self, approval_id: &str) {
+        if !is_valid_approval_id(approval_id) {
+            return;
+        }
+        if let Some(rec) = self.inner.lock().await.map.get_mut(approval_id) {
+            rec.settled = true;
+        }
     }
 
     pub async fn action_for(&self, approval_id: &str) -> Option<ApprovalActionKind> {

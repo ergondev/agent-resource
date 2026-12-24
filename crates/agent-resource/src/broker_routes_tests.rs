@@ -3228,9 +3228,39 @@ async fn m7_l3_l4_l5_random_ids_validation_floor_rounding_and_legacy_deny_final(
         .unwrap();
     let id1 = s1["approval_id"].as_str().unwrap().to_string();
     let id2 = s2["approval_id"].as_str().unwrap().to_string();
-    assert_ne!(id1, id2);
+    // Identical pending retry reuses the same approval_id (prevents card flooding).
+    assert_eq!(id1, id2);
     assert!(id1.starts_with("appr-"));
-    assert!(id2.starts_with("appr-"));
+    // Once the pending card is declined, a repeat request gets a fresh random approval_id (M7).
+    let hash1 = s1["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .record_decision(make_owner_decision(
+            &id1,
+            &hash1,
+            DecisionStatus::Declined,
+            Default::default(),
+        ))
+        .await;
+    let s3: Value = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 30
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id3 = s3["approval_id"].as_str().unwrap().to_string();
+    assert_ne!(id1, id3);
+    assert!(id3.starts_with("appr-"));
 
     // M7: Unknown caller-supplied approvalId -> 403 approval_unknown.
     let unk = http
@@ -3398,4 +3428,258 @@ async fn m7_l3_l4_l5_random_ids_validation_floor_rounding_and_legacy_deny_final(
         backend2.submitted_requests().await.is_empty(),
         "explicit legacy Deny must be final and never emit new structured cards"
     );
+}
+
+#[tokio::test]
+async fn unscoped_and_callback_declines_revoke_durable_pod_raise_and_beat_legacy() {
+    use agent_resource_broker::thread_grants::{GrantScope, ThreadGrant, ThreadGrantPayload};
+    use chrono::TimeDelta;
+    const GIB: u64 = 1 << 30;
+
+    async fn setup_env(
+        use_backend: bool,
+        callback: bool,
+        seed_grant: bool,
+        legacy: Option<Answer>,
+    ) -> (
+        tempfile::TempDir,
+        String,
+        Arc<InMemoryApprovalBackend>,
+        Arc<MemThreadGrantStore>,
+        Arc<Mutex<Vec<Value>>>,
+        reqwest::Client,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tok");
+        fs::write(&tok, "x").unwrap();
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        let kube = start_mock_kube_with_resize_capture(
+            "node-a".into(),
+            Arc::new(AtomicBool::new(false)),
+            patches.clone(),
+        )
+        .await;
+        let backend = Arc::new(InMemoryApprovalBackend::new());
+        let grants = Arc::new(MemThreadGrantStore::default());
+        let now = Utc::now();
+        if seed_grant {
+            let p = ThreadGrantPayload::PodRaise {
+                memory_bytes: Some(16 * GIB),
+                cpu_milli: None,
+            };
+            grants
+                .upsert(ThreadGrant {
+                    id: ThreadGrant::deterministic_id("agents", "thread-1", &p),
+                    namespace: "agents".into(),
+                    owner_thread: "thread-1".into(),
+                    root_thread: "thread-1".into(),
+                    scope: GrantScope::ThreadTree,
+                    payload: p,
+                    granted_at: now - TimeDelta::seconds(600),
+                    expires_at: now + TimeDelta::hours(5),
+                    approval_id: "appr-old".into(),
+                    approved_by: "owner".into(),
+                    revoked: false,
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
+        }
+        let http = reqwest::Client::new();
+        let mut st = minimal_broker_state(&kube, &tok);
+        if use_backend {
+            st.approval_backend = Some(backend.clone());
+        }
+        if callback {
+            let s = dir.path().join("hmac");
+            fs::write(&s, "test-hmac-secret").unwrap();
+            st.approval_callback_hmac_secret_file = Some(s);
+        }
+        st.thread_grants = grants.clone();
+        if let Some(a) = legacy {
+            let m = Arc::new(InMemoryApprovalMirror::new());
+            m.register_node("node-a").await;
+            m.insert_answers("node-a", "thread-1", vec![a]).await;
+            st.approvals = Some(Arc::new(ApprovalFailover::new(
+                Some(m),
+                HashMap::new(),
+                http.clone(),
+            )));
+        }
+        st.host_pressure = Arc::new(move |_| {
+            Some(HostMemorySnapshot {
+                total_bytes: 64 * GIB,
+                available_bytes: 40 * GIB,
+                swap_total_bytes: 8 * GIB,
+                swap_free_bytes: 8 * GIB,
+                psi_some: Pressure {
+                    avg10: 25.0,
+                    avg60: 20.0,
+                    avg300: 15.0,
+                    total: 100,
+                },
+                psi_full: Pressure::default(),
+                psi_available: true,
+            })
+        });
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", ln.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, broker_router(st)).await;
+        });
+        (dir, base, backend, grants, patches, http)
+    }
+
+    fn make_decline(id: &str, action: Option<ApprovalActionKind>) -> StructuredApprovalDecision {
+        let mut d = make_owner_decision(id, "h", DecisionStatus::Declined, Default::default());
+        d.action = action;
+        d.thread_id = Some("thread-1".into());
+        d
+    }
+
+    // 1. Unscoped decline (action == None, e.g. after broker restart) blocks durable grant re-apply.
+    {
+        let (_dir, base, backend, grants, patches, http) = setup_env(true, false, true, None).await;
+        backend
+            .record_lineage_decision("thread-1", make_decline("appr-new", None))
+            .await;
+        let r = http
+            .get(format!("{base}/self"))
+            .bearer_auth("p")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            patches.lock().await.len(),
+            0,
+            "unscoped owner decline must block durable grant re-apply"
+        );
+        assert!(
+            grants
+                .list_for_thread("agents", "thread-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // 2. Callback-only mode: signed newer PodRaise decline blocks durable grant re-apply.
+    {
+        let (_dir, base, _backend, _grants, patches, http) =
+            setup_env(false, true, true, None).await;
+        let body = serde_json::to_vec(&make_decline(
+            "appr-new",
+            Some(ApprovalActionKind::PodRaise),
+        ))
+        .unwrap();
+        let ts = Utc::now().to_rfc3339();
+        let sig = compute_callback_signature(b"test-hmac-secret", &ts, &body);
+        let r = http
+            .post(format!("{base}/v1/approvals/callback"))
+            .header("x-approval-timestamp", &ts)
+            .header("x-approval-signature", sig)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let self_r = http
+            .get(format!("{base}/self"))
+            .bearer_auth("p")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_r.status(), StatusCode::OK);
+        assert_eq!(
+            patches.lock().await.len(),
+            0,
+            "callback-only decline must block durable grant re-apply"
+        );
+    }
+
+    // 3. Dual mode: newer structured PodRaise decline supersedes older legacy approval.
+    {
+        let legacy_ans = Answer {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            at: Utc::now() - TimeDelta::seconds(600),
+            question: "raise for sess-1".into(),
+            label: "Allow 16G".into(),
+            by_agent: false,
+        };
+        let (_dir, base, backend, _grants, _patches, http) =
+            setup_env(true, false, false, Some(legacy_ans)).await;
+        backend
+            .record_lineage_decision(
+                "thread-1",
+                make_decline("appr-new", Some(ApprovalActionKind::PodRaise)),
+            )
+            .await;
+        let r = http
+            .post(format!("{base}/raise"))
+            .bearer_auth("p")
+            .json(&json!({"memory": "16Gi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "newer structured decline must beat older legacy approval"
+        );
+    }
+
+    // 4. Identical retries without approvalId reuse the pending unexpired card (no prompt flood).
+    {
+        let (_dir, base, backend, _grants, _patches, http) =
+            setup_env(true, false, false, None).await;
+        let mut first_id = String::new();
+        for i in 0..10 {
+            let r = http
+                .post(format!("{base}/raise"))
+                .bearer_auth("p")
+                .json(&json!({"memory": "16Gi"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+            let body: Value = r.json().await.unwrap();
+            let id = body["approval_id"].as_str().unwrap().to_string();
+            if i == 0 {
+                first_id = id;
+            } else {
+                assert_eq!(id, first_id, "retry must reuse the pending approval_id");
+            }
+        }
+        assert_eq!(
+            backend.submitted_requests().await.len(),
+            1,
+            "10 identical retries must submit only 1 pending card"
+        );
+    }
+
+    // 5. CPU raise with unchanged memory succeeds without tripping memory headroom clamp.
+    {
+        let legacy_ans = Answer {
+            id: "22222222-2222-4222-8222-222222222222".into(),
+            at: Utc::now() - TimeDelta::seconds(60),
+            question: "raise for sess-1".into(),
+            label: "Allow 8G and 8 CPUs".into(),
+            by_agent: false,
+        };
+        let (_dir, base, _backend, _grants, _patches, http) =
+            setup_env(false, false, false, Some(legacy_ans)).await;
+        let r = http
+            .post(format!("{base}/raise"))
+            .bearer_auth("p")
+            .json(&json!({"memory": "8Gi", "cpu": "8"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "CPU raise with unchanged memory must not fail with headroom_exhausted"
+        );
+    }
 }

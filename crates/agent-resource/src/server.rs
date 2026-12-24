@@ -463,6 +463,35 @@ async fn handle_raise(
 
             let grant = match explicit_id {
                 None => {
+                    if let Some(existing) = st
+                        .submitted_requests
+                        .find_active_by_hash(
+                            &candidate_req.action,
+                            &candidate_req.request_hash,
+                            now,
+                        )
+                        .await
+                    {
+                        match backend.get_decision(&existing.approval_id).await {
+                            Ok(Some(_)) => {
+                                st.submitted_requests
+                                    .mark_settled(&existing.approval_id)
+                                    .await;
+                            }
+                            Ok(None) => {
+                                return approval_required_response(&existing.request, None);
+                            }
+                            Err(e) => {
+                                log_host_backend_error("get_decision", &e.to_string());
+                                return ApiError::new(
+                                    StatusCode::BAD_GATEWAY,
+                                    "approval_backend_error",
+                                    "approval backend request failed",
+                                )
+                                .into_response();
+                            }
+                        }
+                    }
                     let receipt = match backend.submit(&candidate_req).await {
                         Ok(r) => {
                             if r.approval_id != candidate_req.approval_id {
@@ -564,6 +593,9 @@ async fn handle_raise(
                         )
                         .into_response();
                     };
+                    if decision.settled {
+                        st.submitted_requests.mark_settled(raw_id).await;
+                    }
                     match verify_decision(&stored.request, &decision, now, st.approval_window) {
                         Ok(g) => g,
                         Err(e) => return e.into_response(),
@@ -1227,7 +1259,7 @@ mod tests {
             "approval_unknown"
         );
 
-        // Two requests produce distinct random approval_ids (M7).
+        // Identical pending retries reuse the same random approval_id (prevents card flood).
         let req_a: serde_json::Value = http
             .post(format!("http://{addr1}/raise"))
             .json(&json!({"unit": "agents-build.slice", "memory_max": "12G", "auto": false}))
@@ -1248,7 +1280,7 @@ mod tests {
             .unwrap();
         let id_a = req_a["approval_id"].as_str().unwrap().to_string();
         let id_b = req_b["approval_id"].as_str().unwrap().to_string();
-        assert_ne!(id_a, id_b);
+        assert_eq!(id_a, id_b);
         assert!(id_a.starts_with("appr-"));
 
         let hash_a = req_a["approval_request"]["request_hash"]
@@ -1274,6 +1306,20 @@ mod tests {
                 reason: None,
             })
             .await;
+
+        // Once settled, a subsequent identical request gets a fresh random approval_id (M7).
+        let req_c: serde_json::Value = http
+            .post(format!("http://{addr1}/raise"))
+            .json(&json!({"unit": "agents-build.slice", "memory_max": "12G", "auto": false}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id_c = req_c["approval_id"].as_str().unwrap().to_string();
+        assert_ne!(id_a, id_c);
+        assert!(id_c.starts_with("appr-"));
 
         let ok = http
             .post(format!("http://{addr1}/raise"))

@@ -475,6 +475,7 @@ async fn handle_approval_callback(
         };
         return ApiError::new(status, code, msg).into_response();
     }
+    st.submitted_requests.mark_settled(&id).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({ "ok": true, "approval_id": id })),
@@ -557,7 +558,12 @@ async fn lookup_structured_grant(
         };
     }
     match decision {
-        Some(dec) => verify_decision(&stored.request, &dec, now, st.approval_window).map(Some),
+        Some(dec) => {
+            if dec.settled {
+                st.submitted_requests.mark_settled(raw_id).await;
+            }
+            verify_decision(&stored.request, &dec, now, st.approval_window).map(Some)
+        }
         None => {
             if now > stored.expires_at {
                 Err(ApiError::new(
@@ -584,6 +590,44 @@ async fn maybe_submit_approval_required(
     approval_req: &StructuredApprovalRequest,
     now: DateTime<Utc>,
 ) -> Option<Response> {
+    if st.approval_backend.is_none() && st.approval_callback_hmac_secret_file.is_none() {
+        return None;
+    }
+    if let Some(existing) = st
+        .submitted_requests
+        .find_active_by_hash(&approval_req.action, &approval_req.request_hash, now)
+        .await
+    {
+        let mut already_decided = st
+            .approval_callback_cache
+            .get_at(&existing.approval_id, now)
+            .await
+            .is_some();
+        if !already_decided && let Some(ref backend) = st.approval_backend {
+            match backend.get_decision(&existing.approval_id).await {
+                Ok(Some(_)) => already_decided = true,
+                Ok(None) => {}
+                Err(e) => {
+                    log_approval_backend_error("get_decision", &e.to_string());
+                    return Some(
+                        ApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "approval_backend_error",
+                            "approval backend request failed",
+                        )
+                        .into_response(),
+                    );
+                }
+            }
+        }
+        if already_decided {
+            st.submitted_requests
+                .mark_settled(&existing.approval_id)
+                .await;
+        } else {
+            return Some(approval_required_response(&existing.request, None));
+        }
+    }
     if let Some(ref backend) = st.approval_backend {
         return match backend.submit(approval_req).await {
             Ok(receipt) => {
@@ -642,23 +686,29 @@ async fn check_structured_pod_raise_declined(
     since: DateTime<Utc>,
     owner_thread: &str,
 ) -> Result<bool, ApiError> {
-    let Some(ref backend) = st.approval_backend else {
-        return Ok(false);
-    };
     if lineage.is_empty() {
         return Ok(false);
     }
-    let decisions = backend
-        .list_lineage_decisions(lineage, since)
-        .await
-        .map_err(|e| {
-            log_approval_backend_error("list_lineage_decisions", &e.to_string());
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "approval_backend_error",
-                "approval backend request failed",
-            )
-        })?;
+    let mut decisions = Vec::new();
+    if let Some(ref backend) = st.approval_backend {
+        let remote = backend
+            .list_lineage_decisions(lineage, since)
+            .await
+            .map_err(|e| {
+                log_approval_backend_error("list_lineage_decisions", &e.to_string());
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "approval_backend_error",
+                    "approval backend request failed",
+                )
+            })?;
+        decisions.extend(remote);
+    }
+    let cached = st
+        .approval_callback_cache
+        .list_lineage_decisions_at(lineage, since, Utc::now())
+        .await;
+    decisions.extend(cached);
     let mut declined = false;
     for d in &decisions {
         if d.actor_kind != DecisionActorKind::Owner
@@ -677,7 +727,7 @@ async fn check_structured_pod_raise_declined(
             Some(ref a) => Some(a.clone()),
             None => st.submitted_requests.action_for(&d.approval_id).await,
         };
-        if action == Some(ApprovalActionKind::PodRaise) {
+        if matches!(action, None | Some(ApprovalActionKind::PodRaise)) {
             declined = true;
             break;
         }
@@ -1626,7 +1676,9 @@ async fn handle_pod_raise(
                     .granted
                     .cpu_millis
                     .map(|c| c.min(st.pods.max_cpu_milli));
-                if let Some(gm) = granted_mem {
+                if let Some(gm) = granted_mem
+                    && gm > id.mem_limit_bytes
+                {
                     let live_snap = (st.host_pressure)(&id.caller.node);
                     let min_bytes = id
                         .mem_limit_bytes
@@ -1784,6 +1836,65 @@ async fn handle_pod_raise(
                 .await
                 {
                     Ok(verified) => {
+                        match check_structured_pod_raise_declined(
+                            &st,
+                            &verified.lineage,
+                            verified.answer.at,
+                            &verified.owner_thread,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                let err = ApiError::new(
+                                    StatusCode::FORBIDDEN,
+                                    "approval_denied",
+                                    "a newer owner decline superseded this approval",
+                                );
+                                log_pod_raise(&PodRaiseLog {
+                                    outcome: "denied",
+                                    status: err.status.as_u16(),
+                                    node: &id.caller.node,
+                                    pod: &id.caller.pod,
+                                    thread: &id.caller.thread,
+                                    owner_thread: &verified.owner_thread,
+                                    from_bytes: id.mem_limit_bytes,
+                                    to_bytes: mem_bytes,
+                                    from_cpu_milli: id.cpu_limit_milli,
+                                    to_cpu_milli: cpu_milli,
+                                    approved_by: None,
+                                    inherited: false,
+                                    deny_code: Some(&err.code),
+                                    deny_reason: Some(&err.message),
+                                    auto_deny_code,
+                                    auto_deny_reason: auto_deny_reason.as_deref(),
+                                    host: host_snap,
+                                });
+                                return err.into_response();
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                log_pod_raise(&PodRaiseLog {
+                                    outcome: "denied",
+                                    status: err.status.as_u16(),
+                                    node: &id.caller.node,
+                                    pod: &id.caller.pod,
+                                    thread: &id.caller.thread,
+                                    owner_thread: &verified.owner_thread,
+                                    from_bytes: id.mem_limit_bytes,
+                                    to_bytes: mem_bytes,
+                                    from_cpu_milli: id.cpu_limit_milli,
+                                    to_cpu_milli: cpu_milli,
+                                    approved_by: None,
+                                    inherited: false,
+                                    deny_code: Some(&err.code),
+                                    deny_reason: Some(&err.message),
+                                    auto_deny_code,
+                                    auto_deny_reason: auto_deny_reason.as_deref(),
+                                    host: host_snap,
+                                });
+                                return err.into_response();
+                            }
+                        }
                         let root_thread = verified
                             .lineage
                             .last()
@@ -2058,7 +2169,9 @@ async fn handle_pod_raise(
                 }
             }
 
-            if let Some(target_mem) = effective_mem {
+            if let Some(target_mem) = effective_mem
+                && target_mem > id.mem_limit_bytes
+            {
                 let capped_mem = target_mem.min(st.pods.max_memory_bytes);
                 let live_snap = (st.host_pressure)(&id.caller.node);
                 let min_bytes = id
