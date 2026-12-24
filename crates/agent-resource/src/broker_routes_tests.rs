@@ -3075,7 +3075,7 @@ async fn m5_and_l2_lineage_decline_scoped_by_action_and_backend_errors_fail_clos
     let mut fail_state = minimal_broker_state(&kube_base, &kube_tok);
     fail_state.thread_grants = thread_grants.clone();
     fail_state.approval_backend = Some(Arc::new(FailingApprovalBackend {
-        err_msg: "POST https://internal.example.local:8443/v1/approvals failed reading /run/secrets/tok: raw-body-secret".into(),
+        err_msg: "POST https://approvals.example:8443/v1/approvals failed reading /run/secrets/tok: raw-body-secret".into(),
     }));
     fail_state.host_pressure = Arc::new(move |node| {
         (node == "node-a").then_some(HostMemorySnapshot {
@@ -3122,7 +3122,7 @@ async fn m5_and_l2_lineage_decline_scoped_by_action_and_backend_errors_fail_clos
     assert_eq!(r_raise_fail.status(), StatusCode::BAD_GATEWAY);
     let body_text = r_raise_fail.text().await.unwrap();
     assert!(body_text.contains("approval_backend_error"));
-    assert!(!body_text.contains("internal.example.local"));
+    assert!(!body_text.contains("approvals.example"));
     assert!(!body_text.contains("/run/secrets/tok"));
     assert!(!body_text.contains("raw-body-secret"));
 }
