@@ -104,11 +104,15 @@ where
 
 /// Walks parent links (`/parent`, falling back to `/root` when `/parent` stops early)
 /// to collect `thread_id` and all of its ancestor threads up to `MAX_ANCESTOR_HOPS`.
+///
+/// Fails closed if any `/parent` or `/root` lookup errors, if a cycle is detected, or if
+/// the parent chain exceeds `MAX_ANCESTOR_HOPS`, so an unreadable or truncated parent chain
+/// can never miss an ancestor owner Deny.
 pub async fn collect_ancestor_threads(
     client: &reqwest::Client,
     reader_base_url: &str,
     thread_id: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     collect_ancestor_threads_with_token(client, reader_base_url, thread_id, None).await
 }
 
@@ -117,10 +121,10 @@ pub async fn collect_ancestor_threads_with_token(
     reader_base_url: &str,
     thread_id: &str,
     bearer_token: Option<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let tid = thread_id.trim();
     if tid.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut lineage = vec![tid.to_string()];
     let mut seen = HashSet::new();
@@ -132,28 +136,31 @@ pub async fn collect_ancestor_threads_with_token(
             Ok(resp) if resp.found && !resp.parent.trim().is_empty() => {
                 let next = resp.parent.trim().to_string();
                 if !seen.insert(next.clone()) {
-                    break;
+                    return Err(format!("parent thread cycle detected at {next:?}"));
                 }
                 lineage.push(next.clone());
                 cur = next;
             }
-            _ => {
-                // Fallback to `/root` so delegated/cross-origin threads still find their owner root thread.
-                if let Ok(root_resp) =
-                    fetch_thread_root_with_token(client, reader_base_url, &cur, bearer_token).await
-                    && root_resp.found
-                    && !root_resp.root.trim().is_empty()
-                {
+            Ok(_) => {
+                // End of `/parent` chain: fallback to `/root` so delegated/cross-origin threads
+                // still find their owner root thread. Fail closed on `/root` errors.
+                let root_resp =
+                    fetch_thread_root_with_token(client, reader_base_url, &cur, bearer_token)
+                        .await?;
+                if root_resp.found && !root_resp.root.trim().is_empty() {
                     let root = root_resp.root.trim().to_string();
                     if seen.insert(root.clone()) {
                         lineage.push(root);
                     }
                 }
-                break;
+                return Ok(lineage);
             }
+            Err(e) => return Err(e),
         }
     }
-    lineage
+    Err(format!(
+        "parent thread lineage exceeded {MAX_ANCESTOR_HOPS} hops"
+    ))
 }
 
 /// Reads and merges approval answers across `thread_id` and all of its ancestor threads,
@@ -179,7 +186,7 @@ pub async fn read_lineage_approvals_with_sources<F>(
 where
     F: Fn(&[Answer]) -> bool,
 {
-    let token = failover.read_reader_token().await.ok().flatten();
+    let token = failover.read_reader_token().await?;
     let lineage = match failover.readers.get(node) {
         Some(reader_url) => {
             collect_ancestor_threads_with_token(
@@ -188,7 +195,7 @@ where
                 thread_id,
                 token.as_deref(),
             )
-            .await
+            .await?
         }
         None => vec![thread_id.to_string()],
     };
@@ -262,6 +269,15 @@ mod tests {
                 }),
             )
             .route(
+                "/root",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "found": false,
+                        "root": ""
+                    }))
+                }),
+            )
+            .route(
                 "/approvals",
                 get(|| async {
                     Json(serde_json::json!({
@@ -323,6 +339,15 @@ mod tests {
                 }),
             )
             .route(
+                "/root",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "found": false,
+                        "root": ""
+                    }))
+                }),
+            )
+            .route(
                 "/approvals",
                 get(|Query(params): Query<HashMap<String, String>>| async move {
                     if params.get("thread").map(String::as_str) == Some("child-t1") {
@@ -366,5 +391,90 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("HTTP 500"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn collect_ancestor_threads_fails_closed_when_parent_unreadable() {
+        use axum::http::StatusCode;
+
+        let app = Router::new().route(
+            "/parent",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "parent lookup failed" })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err = collect_ancestor_threads(
+            &reqwest::Client::new(),
+            &format!("http://{addr}"),
+            "child-t1",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("HTTP 500"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn collect_ancestor_threads_fails_closed_when_root_unreadable() {
+        use axum::http::StatusCode;
+
+        let app = Router::new()
+            .route(
+                "/parent",
+                get(|| async { Json(serde_json::json!({ "found": false, "parent": "" })) }),
+            )
+            .route(
+                "/root",
+                get(|| async {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({ "error": "root lookup failed" })),
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err = collect_ancestor_threads(
+            &reqwest::Client::new(),
+            &format!("http://{addr}"),
+            "child-t1",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("HTTP 502"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn collect_ancestor_threads_fails_closed_on_cycle() {
+        let app = Router::new().route(
+            "/parent",
+            get(|| async { Json(serde_json::json!({ "found": true, "parent": "child-t1" })) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err = collect_ancestor_threads(
+            &reqwest::Client::new(),
+            &format!("http://{addr}"),
+            "child-t1",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cycle"), "got: {err}");
     }
 }
