@@ -15,7 +15,9 @@ use tokio::sync::Mutex;
 
 use agent_resource_broker::access::{AccessBroker, AccessKind};
 use agent_resource_broker::approval_backend::{
-    CallbackDecisionCache, InMemoryApprovalBackend, compute_callback_signature,
+    ApprovalBackendError, ApprovalCardSink, ApprovalDecisionSource, CallbackDecisionCache,
+    CallbackReplayCache, InMemoryApprovalBackend, SubmissionReceipt, SubmittedRequestStore,
+    compute_callback_signature,
 };
 use agent_resource_broker::approval_failover::{ApprovalFailover, InMemoryApprovalMirror};
 use agent_resource_broker::common::PodCaller;
@@ -36,8 +38,8 @@ use agent_resource_broker::thread_grants::{MemThreadGrantStore, ThreadGrantStore
 use agent_resource_broker::thread_root::ThreadRootRateLimiter;
 use agent_resource_core::approval::Answer;
 use agent_resource_core::approval_contract::{
-    APPROVAL_CONTRACT_VERSION, ApprovedParameters, DecisionActorKind, DecisionStatus,
-    StructuredApprovalDecision,
+    APPROVAL_CONTRACT_VERSION, ApprovalActionKind, ApprovedParameters, DecisionActorKind,
+    DecisionStatus, StructuredApprovalDecision, StructuredApprovalRequest,
 };
 use agent_resource_core::cgroup::Pressure;
 use agent_resource_core::kube::KubeApi;
@@ -45,9 +47,9 @@ use agent_resource_core::memory_policy::{AutoRaisePolicy, HostMemorySnapshot, So
 use chrono::Utc;
 
 use super::{
-    BrokerConfig, BrokerState, DEFAULT_ACCESS_ANNOTATION, DEFAULT_ACCESS_LABEL,
-    DEFAULT_APPROVAL_WINDOW, PodRaiseLog, broker_router, broker_router_with_extensions,
-    default_host_pressure_provider, format_pod_raise_log,
+    BrokerConfig, BrokerExtensions, BrokerState, DEFAULT_ACCESS_ANNOTATION, DEFAULT_ACCESS_LABEL,
+    DEFAULT_APPROVAL_WINDOW, HostMemoryProvider, PodRaiseLog, broker_router,
+    broker_router_with_extensions, default_host_pressure_provider, format_pod_raise_log,
 };
 
 struct StubSecretGate;
@@ -234,6 +236,8 @@ fn minimal_broker_state(kube_base: &str, kube_tok: &std::path::Path) -> BrokerSt
         approval_backend: None,
         approval_callback_hmac_secret_file: None,
         approval_callback_cache: CallbackDecisionCache::default(),
+        approval_callback_replay: CallbackReplayCache::default(),
+        submitted_requests: SubmittedRequestStore::default(),
         secret_gate: None,
         access: None,
         access_label: DEFAULT_ACCESS_LABEL.to_string(),
@@ -1150,6 +1154,8 @@ fn make_owner_decision(
         decided_at: Utc::now(),
         settled: true,
         granted,
+        action: None,
+        thread_id: None,
         reason: None,
     }
 }
@@ -1973,5 +1979,1423 @@ fn broker_config_from_env_parses_approval_backend_settings() {
             .as_deref()
             .and_then(|p| p.to_str()),
         Some("/run/secrets/callback-hmac")
+    );
+    assert!(!cfg.approval_backend_allow_insecure_http);
+}
+
+#[tokio::test]
+async fn c1_exec_run_fails_closed_without_backend_or_with_unapproved_callback_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    let secret_file = dir.path().join("hmac.secret");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+    fs::write(&secret_file, "callback-secret").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+    let http = reqwest::Client::new();
+    let api = Arc::new(KubeApi::new(&kube_base, &kube_tok, http.clone()));
+    let ledger = Arc::new(MemLedger::default());
+
+    // (a) Neither approval backend nor callback configured -> 503 approval_unsupported.
+    let mut state_none = minimal_broker_state(&kube_base, &kube_tok);
+    state_none.ledger = ledger.clone();
+    state_none.exec = Some(Arc::new(ExecBroker::new(
+        api.clone(),
+        state_none.pods.clone(),
+        ledger.clone(),
+        vec!["agents".into()],
+    )));
+    let ln1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = ln1.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln1, broker_router(state_none)).await;
+    });
+    let base1 = format!("http://{addr1}");
+
+    let r_no_id = http
+        .post(format!("{base1}/exec/run"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "namespace": "agents",
+            "pod": "agent-2",
+            "command": ["echo", "hi"],
+            "timeoutSeconds": 30,
+            "reason": "diag"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_id.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let b_no_id: Value = r_no_id.json().await.unwrap();
+    assert_eq!(b_no_id["code"], "approval_unsupported");
+
+    let r_with_id = http
+        .post(format!("{base1}/exec/run"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "namespace": "agents",
+            "pod": "agent-2",
+            "command": ["echo", "hi"],
+            "timeoutSeconds": 30,
+            "reason": "diag",
+            "approvalId": "forged-approval-id"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_with_id.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let b_with_id: Value = r_with_id.json().await.unwrap();
+    assert_eq!(b_with_id["code"], "approval_unsupported");
+
+    // (b) Callback-only configured without a valid decision -> 403, never runs exec.
+    let mut state_cb = minimal_broker_state(&kube_base, &kube_tok);
+    state_cb.ledger = ledger.clone();
+    state_cb.approval_callback_hmac_secret_file = Some(secret_file);
+    state_cb.exec = Some(Arc::new(ExecBroker::new(
+        api,
+        state_cb.pods.clone(),
+        ledger,
+        vec!["agents".into()],
+    )));
+    let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = ln2.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln2, broker_router(state_cb)).await;
+    });
+    let base2 = format!("http://{addr2}");
+
+    let r_cb_no_id = http
+        .post(format!("{base2}/exec/run"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "namespace": "agents",
+            "pod": "agent-2",
+            "command": ["echo", "hi"],
+            "timeoutSeconds": 30,
+            "reason": "diag"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cb_no_id.status(), StatusCode::FORBIDDEN);
+    let b_cb_no_id: Value = r_cb_no_id.json().await.unwrap();
+    assert_eq!(b_cb_no_id["code"], "approval_required");
+
+    let r_cb_unknown = http
+        .post(format!("{base2}/exec/run"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "namespace": "agents",
+            "pod": "agent-2",
+            "command": ["echo", "hi"],
+            "timeoutSeconds": 30,
+            "reason": "diag",
+            "approvalId": "appr-unsubmitted"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cb_unknown.status(), StatusCode::FORBIDDEN);
+    let b_cb_unknown: Value = r_cb_unknown.json().await.unwrap();
+    assert_eq!(b_cb_unknown["code"], "approval_unknown");
+}
+
+#[tokio::test]
+async fn h1_rejects_unrequested_granted_params_and_extra_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+    let http = reqwest::Client::new();
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    let gib = 1024u64 * 1024 * 1024;
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.approval_backend = Some(backend.clone());
+    state.host_pressure = Arc::new(move |node| {
+        (node == "node-a").then_some(HostMemorySnapshot {
+            total_bytes: 64 * gib,
+            available_bytes: 40 * gib,
+            swap_total_bytes: 8 * gib,
+            swap_free_bytes: 8 * gib,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // 1. Memory-only request returning unrequested cpu_millis -> 403 policy_ceiling_exceeded.
+    let m1 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m1.status(), StatusCode::FORBIDDEN);
+    let m1_body: Value = m1.json().await.unwrap();
+    let m_id = m1_body["approval_id"].as_str().unwrap().to_string();
+    let m_hash = m1_body["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .record_decision(make_owner_decision(
+            &m_id,
+            &m_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(12 * gib),
+                cpu_millis: Some(6000),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let m2 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi", "approvalId": m_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m2.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        m2.json::<Value>().await.unwrap()["code"],
+        "policy_ceiling_exceeded"
+    );
+
+    // 2. CPU-only request returning unrequested memory_bytes -> 403 policy_ceiling_exceeded.
+    let c1 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"cpu": "6"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c1.status(), StatusCode::FORBIDDEN);
+    let c1_body: Value = c1.json().await.unwrap();
+    let c_id = c1_body["approval_id"].as_str().unwrap().to_string();
+    let c_hash = c1_body["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .record_decision(make_owner_decision(
+            &c_id,
+            &c_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(16 * gib),
+                cpu_millis: Some(6000),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let c2 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"cpu": "6", "approvalId": c_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c2.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        c2.json::<Value>().await.unwrap()["code"],
+        "policy_ceiling_exceeded"
+    );
+
+    // 3. Unexpected extra key -> 403 policy_ceiling_exceeded.
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert("unexpected".to_string(), json!(true));
+    backend
+        .record_decision(make_owner_decision(
+            &c_id,
+            &c_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                cpu_millis: Some(6000),
+                extra,
+                ..Default::default()
+            },
+        ))
+        .await;
+    let c3 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"cpu": "6", "approvalId": c_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c3.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        c3.json::<Value>().await.unwrap()["code"],
+        "policy_ceiling_exceeded"
+    );
+}
+
+async fn start_mock_kube_with_resize_capture(
+    pod_node: String,
+    fail_resize: Arc<AtomicBool>,
+    resize_patches: Arc<Mutex<Vec<Value>>>,
+) -> String {
+    let app = Router::new()
+        .route(
+            "/apis/authentication.k8s.io/v1/tokenreviews",
+            post(|Json(body): Json<Value>| async move {
+                let auds: Vec<String> = body["spec"]["audiences"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Json(json!({
+                    "status": {
+                        "authenticated": true,
+                        "audiences": auds,
+                        "user": {
+                            "username": "system:serviceaccount:agents:agent-pod",
+                            "extra": {
+                                "authentication.kubernetes.io/pod-name": ["agent-1"],
+                                "authentication.kubernetes.io/pod-uid": ["uid-agent-1"]
+                            }
+                        }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/namespaces/agents/pods/agent-1",
+            get(move || {
+                let node = pod_node.clone();
+                async move {
+                    Json(json!({
+                        "metadata": {
+                            "name": "agent-1",
+                            "uid": "uid-agent-1",
+                            "resourceVersion": "42",
+                            "labels": {
+                                "agents.ergon.dev/session": "sess-1",
+                                "agents.ergon.dev/machine": node
+                            },
+                            "annotations": {}
+                        },
+                        "spec": {
+                            "nodeName": node,
+                            "containers": [{
+                                "name": "agent",
+                                "resources": {
+                                    "limits": {"memory": "8Gi", "cpu": "4"},
+                                    "requests": {"memory": "4Gi", "cpu": "2"}
+                                },
+                                "env": [
+                                    {"name": "T3CODE_THREAD_ID", "value": "thread-1"}
+                                ]
+                            }]
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/namespaces/agents/pods/agent-1/resize",
+            patch(move |Json(body): Json<Value>| {
+                let fail = fail_resize.clone();
+                let patches = resize_patches.clone();
+                async move {
+                    patches.lock().await.push(body);
+                    if fail.load(std::sync::atomic::Ordering::Relaxed) {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn h2_headroom_clamp_persists_on_get_self_and_failed_resize_does_not_save_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let fail_resize = Arc::new(AtomicBool::new(true));
+    let resize_patches = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let kube_base = start_mock_kube_with_resize_capture(
+        "node-a".into(),
+        fail_resize.clone(),
+        resize_patches.clone(),
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    let thread_grants = Arc::new(MemThreadGrantStore::default());
+    let gib = 1024u64 * 1024 * 1024;
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.approval_backend = Some(backend.clone());
+    state.thread_grants = thread_grants.clone();
+    // 64 GiB total, 24 GiB available, 16 GiB reserve -> 8 GiB free headroom -> 8 + 8 = 16 GiB cap.
+    state.host_pressure = Arc::new(move |node| {
+        (node == "node-a").then_some(HostMemorySnapshot {
+            total_bytes: 64 * gib,
+            available_bytes: 24 * gib,
+            swap_total_bytes: 8 * gib,
+            swap_free_bytes: 8 * gib,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // 1. Submit and approve 20 GiB while kube /resize fails -> ThreadGrant must NOT be saved!
+    let r1 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi"}))
+        .send()
+        .await
+        .unwrap();
+    let b1: Value = r1.json().await.unwrap();
+    let id1 = b1["approval_id"].as_str().unwrap().to_string();
+    let hash1 = b1["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .record_decision(make_owner_decision(
+            &id1,
+            &hash1,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(20 * gib),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let r_fail = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi", "approvalId": id1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fail.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        thread_grants
+            .list_for_thread("agents", "thread-1")
+            .await
+            .unwrap()
+            .is_empty(),
+        "ThreadGrant must not be saved when resize fails"
+    );
+
+    // 2. Allow resize to succeed, submit fresh approval for 20 GiB -> clamped to 16 GiB.
+    fail_resize.store(false, std::sync::atomic::Ordering::Relaxed);
+    resize_patches.lock().await.clear();
+
+    let r2 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi"}))
+        .send()
+        .await
+        .unwrap();
+    let b2: Value = r2.json().await.unwrap();
+    let id2 = b2["approval_id"].as_str().unwrap().to_string();
+    let hash2 = b2["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .record_decision(make_owner_decision(
+            &id2,
+            &hash2,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(20 * gib),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let r_ok = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "24Gi", "approvalId": id2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    let ok_body: Value = r_ok.json().await.unwrap();
+    assert_eq!(ok_body["grantedBytes"], 20 * gib);
+    assert_eq!(ok_body["appliedBytes"], 16 * gib);
+
+    // 3. Call GET /self -> must re-apply with live headroom clamp (16 GiB), NEVER 20 GiB!
+    resize_patches.lock().await.clear();
+    let r_self = http
+        .get(format!("{base}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_self.status(), StatusCode::OK);
+    let patches = resize_patches.lock().await;
+    assert_eq!(patches.len(), 1);
+    let limit_mem = patches[0]["spec"]["containers"][0]["resources"]["limits"]["memory"]
+        .as_str()
+        .unwrap();
+    let expected_16gib = format!("{}", 16 * gib);
+    let forbidden_20gib = format!("{}", 20 * gib);
+    assert_eq!(limit_mem, expected_16gib);
+    assert_ne!(limit_mem, forbidden_20gib);
+}
+
+struct StubHostMemoryProvider {
+    node: String,
+    snap: HostMemorySnapshot,
+}
+
+impl HostMemoryProvider for StubHostMemoryProvider {
+    fn host_memory_snapshot(&self, node: &str) -> Option<HostMemorySnapshot> {
+        (node == self.node).then_some(self.snap)
+    }
+}
+
+#[tokio::test]
+async fn h3_missing_host_telemetry_fails_closed_and_host_memory_provider_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let fail_resize = Arc::new(AtomicBool::new(false));
+    let resize_patches = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let kube_base =
+        start_mock_kube_with_resize_capture("node-b".into(), fail_resize, resize_patches).await;
+
+    let http = reqwest::Client::new();
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    let gib = 1024u64 * 1024 * 1024;
+
+    // 1. Default host_pressure only knows "node-a"; pod on "node-b" has no snapshot -> 503.
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.approval_backend = Some(backend.clone());
+    state.host_pressure = Arc::new(move |node| {
+        (node == "node-a").then_some(HostMemorySnapshot {
+            total_bytes: 64 * gib,
+            available_bytes: 40 * gib,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+            psi_some: Pressure::default(),
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+    let ln1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = ln1.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln1, broker_router(state)).await;
+    });
+    let base1 = format!("http://{addr1}");
+
+    let r1 = http
+        .post(format!("{base1}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+    let b1: Value = r1.json().await.unwrap();
+    let id1 = b1["approval_id"].as_str().unwrap().to_string();
+    let hash1 = b1["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .record_decision(make_owner_decision(
+            &id1,
+            &hash1,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(16 * gib),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let r_missing = http
+        .post(format!("{base1}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi", "approvalId": id1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        r_missing.json::<Value>().await.unwrap()["code"],
+        "host_telemetry_unavailable"
+    );
+
+    // 2. Pluggable HostMemoryProvider on BrokerExtensions supplies remote node-b snapshot -> succeeds.
+    let provider: Arc<dyn HostMemoryProvider> = Arc::new(StubHostMemoryProvider {
+        node: "node-b".into(),
+        snap: HostMemorySnapshot {
+            total_bytes: 64 * gib,
+            available_bytes: 40 * gib,
+            swap_total_bytes: 8 * gib,
+            swap_free_bytes: 8 * gib,
+            psi_some: Pressure::default(),
+            psi_full: Pressure::default(),
+            psi_available: true,
+        },
+    });
+    let ext = BrokerExtensions {
+        host_memory_provider: Some(provider.clone()),
+        ..Default::default()
+    };
+    assert!(
+        ext.host_memory_provider
+            .as_ref()
+            .unwrap()
+            .host_memory_snapshot("node-b")
+            .is_some()
+    );
+    assert!(
+        ext.host_memory_provider
+            .as_ref()
+            .unwrap()
+            .host_memory_snapshot("node-c")
+            .is_none()
+    );
+
+    let mut state2 = minimal_broker_state(&kube_base, &kube_tok);
+    state2.host_pressure = Arc::new(move |node| provider.host_memory_snapshot(node));
+    let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = ln2.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln2, broker_router(state2)).await;
+    });
+    let base2 = format!("http://{addr2}");
+    let r_auto = http
+        .post(format!("{base2}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "12Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_auto.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn h4_expired_request_rejected_and_pod_raise_replay_blocked_after_failure_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let fail_resize = Arc::new(AtomicBool::new(true));
+    let resize_patches = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let kube_base =
+        start_mock_kube_with_resize_capture("node-a".into(), fail_resize.clone(), resize_patches)
+            .await;
+
+    let http = reqwest::Client::new();
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    let gib = 1024u64 * 1024 * 1024;
+    let submitted_store = SubmittedRequestStore::default();
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.approval_backend = Some(backend.clone());
+    state.submitted_requests = submitted_store.clone();
+    state.host_pressure = Arc::new(move |node| {
+        (node == "node-a").then_some(HostMemorySnapshot {
+            total_bytes: 64 * gib,
+            available_bytes: 40 * gib,
+            swap_total_bytes: 8 * gib,
+            swap_free_bytes: 8 * gib,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // 1. Expired submitted request must be rejected with 403 approval_expired even when approved.
+    let r_exp = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    let b_exp: Value = r_exp.json().await.unwrap();
+    let mut expired_req: StructuredApprovalRequest =
+        serde_json::from_value(b_exp["approval_request"].clone()).unwrap();
+    expired_req.expires_at = Utc::now() - chrono::TimeDelta::seconds(30);
+    submitted_store
+        .record(expired_req.clone(), Utc::now())
+        .await;
+    backend
+        .record_decision(make_owner_decision(
+            &expired_req.approval_id,
+            &expired_req.request_hash,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(16 * gib),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let r_exp_apply = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi", "approvalId": expired_req.approval_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_exp_apply.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        r_exp_apply.json::<Value>().await.unwrap()["code"],
+        "approval_expired"
+    );
+
+    // 2. Failed resize consumes pod-raise ledger claim so replay fails with 409 approval_spent.
+    let r1 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    let b1: Value = r1.json().await.unwrap();
+    let id1 = b1["approval_id"].as_str().unwrap().to_string();
+    let hash1 = b1["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .record_decision(make_owner_decision(
+            &id1,
+            &hash1,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(16 * gib),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let r_fail = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi", "approvalId": id1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fail.status(), StatusCode::BAD_GATEWAY);
+
+    fail_resize.store(false, std::sync::atomic::Ordering::Relaxed);
+    let r_replay_after_fail = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi", "approvalId": id1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_replay_after_fail.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        r_replay_after_fail.json::<Value>().await.unwrap()["code"],
+        "approval_spent"
+    );
+
+    // 3. Replay after revocation also fails with 409 approval_spent.
+    let r2 = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    let b2: Value = r2.json().await.unwrap();
+    let id2 = b2["approval_id"].as_str().unwrap().to_string();
+    let hash2 = b2["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .record_decision(make_owner_decision(
+            &id2,
+            &hash2,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                memory_bytes: Some(16 * gib),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let r_ok = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi", "approvalId": id2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+
+    let r_rev = http
+        .post(format!("{base}/raise/revoke"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rev.status(), StatusCode::OK);
+
+    let r_replay_after_rev = http
+        .post(format!("{base}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi", "approvalId": id2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_replay_after_rev.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        r_replay_after_rev.json::<Value>().await.unwrap()["code"],
+        "approval_spent"
+    );
+}
+
+#[tokio::test]
+async fn m2_callback_replay_stale_timestamp_and_decline_finality() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    let secret_file = dir.path().join("hmac.secret");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+    fs::write(&secret_file, "callback-hmac-key").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+    let http = reqwest::Client::new();
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.approval_callback_hmac_secret_file = Some(secret_file);
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    let now = Utc::now();
+    let d1 = make_owner_decision(
+        "appr-cb-test-1",
+        "hash-1",
+        DecisionStatus::Approved,
+        ApprovedParameters::default(),
+    );
+    let body1 = serde_json::to_vec(&d1).unwrap();
+    let ts1 = now.to_rfc3339();
+    let sig1 = compute_callback_signature(b"callback-hmac-key", &ts1, &body1);
+
+    let ok1 = http
+        .post(format!("{base}/v1/approvals/callback"))
+        .header("X-Approval-Timestamp", &ts1)
+        .header("X-Approval-Signature", &sig1)
+        .header("content-type", "application/json")
+        .body(body1.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok1.status(), StatusCode::OK);
+
+    // Exact replay -> 409 callback_replay.
+    let replay = http
+        .post(format!("{base}/v1/approvals/callback"))
+        .header("X-Approval-Timestamp", &ts1)
+        .header("X-Approval-Signature", &sig1)
+        .header("content-type", "application/json")
+        .body(body1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        replay.json::<Value>().await.unwrap()["code"],
+        "callback_replay"
+    );
+
+    // Older decided_at -> 409 stale_callback_decision.
+    let mut older = d1.clone();
+    older.decided_at = now - chrono::TimeDelta::seconds(30);
+    let body_old = serde_json::to_vec(&older).unwrap();
+    let ts_old = (now + chrono::TimeDelta::seconds(1)).to_rfc3339();
+    let sig_old = compute_callback_signature(b"callback-hmac-key", &ts_old, &body_old);
+    let stale_res = http
+        .post(format!("{base}/v1/approvals/callback"))
+        .header("X-Approval-Timestamp", &ts_old)
+        .header("X-Approval-Signature", &sig_old)
+        .header("content-type", "application/json")
+        .body(body_old)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_res.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale_res.json::<Value>().await.unwrap()["code"],
+        "stale_callback_decision"
+    );
+
+    // Newer decline succeeds and is terminal.
+    let mut declined = d1.clone();
+    declined.decision = DecisionStatus::Declined;
+    declined.decided_at = now + chrono::TimeDelta::seconds(5);
+    let body_dec = serde_json::to_vec(&declined).unwrap();
+    let ts_dec = (now + chrono::TimeDelta::seconds(2)).to_rfc3339();
+    let sig_dec = compute_callback_signature(b"callback-hmac-key", &ts_dec, &body_dec);
+    let dec_res = http
+        .post(format!("{base}/v1/approvals/callback"))
+        .header("X-Approval-Timestamp", &ts_dec)
+        .header("X-Approval-Signature", &sig_dec)
+        .header("content-type", "application/json")
+        .body(body_dec)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dec_res.status(), StatusCode::OK);
+
+    // Later approval cannot overwrite a decline -> 409 decline_is_final.
+    let mut later_approve = d1;
+    later_approve.decision = DecisionStatus::Approved;
+    later_approve.decided_at = now + chrono::TimeDelta::seconds(10);
+    let body_late = serde_json::to_vec(&later_approve).unwrap();
+    let ts_late = (now + chrono::TimeDelta::seconds(3)).to_rfc3339();
+    let sig_late = compute_callback_signature(b"callback-hmac-key", &ts_late, &body_late);
+    let late_res = http
+        .post(format!("{base}/v1/approvals/callback"))
+        .header("X-Approval-Timestamp", &ts_late)
+        .header("X-Approval-Signature", &sig_late)
+        .header("content-type", "application/json")
+        .body(body_late)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late_res.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        late_res.json::<Value>().await.unwrap()["code"],
+        "decline_is_final"
+    );
+}
+
+struct FailingApprovalBackend {
+    err_msg: String,
+}
+
+#[async_trait]
+impl ApprovalCardSink for FailingApprovalBackend {
+    async fn submit(
+        &self,
+        _req: &StructuredApprovalRequest,
+    ) -> Result<SubmissionReceipt, ApprovalBackendError> {
+        Err(ApprovalBackendError::Http(self.err_msg.clone()))
+    }
+    async fn cancel(&self, _approval_id: &str, _reason: &str) -> Result<(), ApprovalBackendError> {
+        Err(ApprovalBackendError::Http(self.err_msg.clone()))
+    }
+}
+
+#[async_trait]
+impl ApprovalDecisionSource for FailingApprovalBackend {
+    async fn get_decision(
+        &self,
+        _approval_id: &str,
+    ) -> Result<Option<StructuredApprovalDecision>, ApprovalBackendError> {
+        Err(ApprovalBackendError::Http(self.err_msg.clone()))
+    }
+    async fn get_decision_by_id(
+        &self,
+        _approval_id: &str,
+    ) -> Result<Option<StructuredApprovalDecision>, ApprovalBackendError> {
+        Err(ApprovalBackendError::Http(self.err_msg.clone()))
+    }
+    async fn list_lineage_decisions(
+        &self,
+        _lineage_threads: &[String],
+        _since: chrono::DateTime<Utc>,
+    ) -> Result<Vec<StructuredApprovalDecision>, ApprovalBackendError> {
+        Err(ApprovalBackendError::Http(self.err_msg.clone()))
+    }
+}
+
+#[tokio::test]
+async fn m5_and_l2_lineage_decline_scoped_by_action_and_backend_errors_fail_closed_sanitized() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let fail_resize = Arc::new(AtomicBool::new(false));
+    let resize_patches = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let kube_base =
+        start_mock_kube_with_resize_capture("node-a".into(), fail_resize, resize_patches.clone())
+            .await;
+
+    let http = reqwest::Client::new();
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    let thread_grants = Arc::new(MemThreadGrantStore::default());
+    let gib = 1024u64 * 1024 * 1024;
+    let now = Utc::now();
+
+    // Seed an active durable PodRaise grant for thread-1.
+    let seed_payload = agent_resource_broker::thread_grants::ThreadGrantPayload::PodRaise {
+        memory_bytes: Some(16 * gib),
+        cpu_milli: None,
+    };
+    thread_grants
+        .upsert(agent_resource_broker::thread_grants::ThreadGrant {
+            id: agent_resource_broker::thread_grants::ThreadGrant::deterministic_id(
+                "agents",
+                "thread-1",
+                &seed_payload,
+            ),
+            namespace: "agents".into(),
+            owner_thread: "thread-1".into(),
+            root_thread: "thread-1".into(),
+            scope: agent_resource_broker::thread_grants::GrantScope::ThreadTree,
+            payload: seed_payload,
+            granted_at: now - chrono::TimeDelta::seconds(60),
+            expires_at: now + chrono::TimeDelta::seconds(3600),
+            approval_id: "appr-seed-1".into(),
+            approved_by: "owner".into(),
+            revoked: false,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Record a NEWER SshLease decline on thread-1: must NOT revoke the PodRaise grant!
+    let mut ssh_decline = make_owner_decision(
+        "appr-ssh-dec-1",
+        "hash-ssh",
+        DecisionStatus::Declined,
+        ApprovedParameters::default(),
+    );
+    ssh_decline.action = Some(ApprovalActionKind::SshLease);
+    ssh_decline.thread_id = Some("thread-1".into());
+    ssh_decline.decided_at = now;
+    backend
+        .record_lineage_decision("thread-1", ssh_decline)
+        .await;
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.approval_backend = Some(backend.clone());
+    state.thread_grants = thread_grants.clone();
+    state.host_pressure = Arc::new(move |node| {
+        (node == "node-a").then_some(HostMemorySnapshot {
+            total_bytes: 64 * gib,
+            available_bytes: 40 * gib,
+            swap_total_bytes: 8 * gib,
+            swap_free_bytes: 8 * gib,
+            psi_some: Pressure::default(),
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+
+    let ln1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = ln1.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln1, broker_router(state)).await;
+    });
+    let base1 = format!("http://{addr1}");
+
+    let r_self1 = http
+        .get(format!("{base1}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_self1.status(), StatusCode::OK);
+    assert_eq!(
+        thread_grants
+            .list_for_thread("agents", "thread-1")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "SshLease decline must not revoke PodRaise grant"
+    );
+    assert_eq!(resize_patches.lock().await.len(), 1);
+
+    // Now test failing backend: GET /self fails closed (no resize), POST /raise returns sanitized 502 (L2).
+    resize_patches.lock().await.clear();
+    let mut fail_state = minimal_broker_state(&kube_base, &kube_tok);
+    fail_state.thread_grants = thread_grants.clone();
+    fail_state.approval_backend = Some(Arc::new(FailingApprovalBackend {
+        err_msg: "POST https://internal.example.local:8443/v1/approvals failed reading /run/secrets/tok: raw-body-secret".into(),
+    }));
+    fail_state.host_pressure = Arc::new(move |node| {
+        (node == "node-a").then_some(HostMemorySnapshot {
+            total_bytes: 64 * gib,
+            available_bytes: 40 * gib,
+            swap_total_bytes: 8 * gib,
+            swap_free_bytes: 8 * gib,
+            psi_some: Pressure {
+                avg10: 25.0,
+                avg60: 20.0,
+                avg300: 15.0,
+                total: 100,
+            },
+            psi_full: Pressure::default(),
+            psi_available: true,
+        })
+    });
+    let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = ln2.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln2, broker_router(fail_state)).await;
+    });
+    let base2 = format!("http://{addr2}");
+
+    let r_self_fail = http
+        .get(format!("{base2}/self"))
+        .bearer_auth("pod-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_self_fail.status(), StatusCode::OK);
+    assert!(
+        resize_patches.lock().await.is_empty(),
+        "GET /self must fail closed and skip resize on backend error"
+    );
+
+    let r_raise_fail = http
+        .post(format!("{base2}/raise"))
+        .bearer_auth("pod-token")
+        .json(&json!({"memory": "16Gi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_raise_fail.status(), StatusCode::BAD_GATEWAY);
+    let body_text = r_raise_fail.text().await.unwrap();
+    assert!(body_text.contains("approval_backend_error"));
+    assert!(!body_text.contains("internal.example.local"));
+    assert!(!body_text.contains("/run/secrets/tok"));
+    assert!(!body_text.contains("raw-body-secret"));
+}
+
+#[tokio::test]
+async fn m7_l3_l4_l5_random_ids_validation_floor_rounding_and_legacy_deny_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let pod_annotations = Arc::new(Mutex::new(HashMap::new()));
+    let kube_base = start_mock_kube(pod_annotations).await;
+
+    let signed_valid_for = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let signed_capture = signed_valid_for.clone();
+    let signer_app = Router::new().route(
+        "/sign",
+        post(move |Json(body): Json<Value>| {
+            let cap = signed_capture.clone();
+            async move {
+                if let (Some(after), Some(before)) =
+                    (body["validAfter"].as_i64(), body["validBefore"].as_i64())
+                {
+                    cap.lock().await.push((before - after - 60) as u64);
+                }
+                Json(SignResponse {
+                    ok: true,
+                    certificate: "ssh-ed25519-cert-v01@openssh.com AAAATEST".into(),
+                    error: String::new(),
+                })
+            }
+        }),
+    );
+    let signer_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let signer_addr = signer_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(signer_ln, signer_app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let api = Arc::new(KubeApi::new(&kube_base, &kube_tok, http.clone()));
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    let ledger = Arc::new(MemLedger::default());
+    let ssh = Arc::new(SshBroker::new(
+        format!("http://{signer_addr}"),
+        http.clone(),
+        ledger.clone(),
+        None,
+        None,
+    ));
+
+    let mut state = minimal_broker_state(&kube_base, &kube_tok);
+    state.ledger = ledger;
+    state.ssh = Some(ssh);
+    state.approval_backend = Some(backend.clone());
+    state.access = Some(Arc::new(AccessBroker::new(vec![AccessKind::db_read(
+        vec!["analytics".into()],
+    )])));
+    state.lan_egress = Some(Arc::new(LanEgressBroker::new(
+        api,
+        "agents",
+        LanEgressConfig {
+            allowed_cidrs: parse_cidr_list("10.0.0.0/8").unwrap(),
+            denied_cidrs: Vec::new(),
+        },
+    )));
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln, broker_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+
+    // M7: Two repeat requests get distinct random server-generated approval_ids.
+    let s1: Value = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 30
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s2: Value = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 30
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id1 = s1["approval_id"].as_str().unwrap().to_string();
+    let id2 = s2["approval_id"].as_str().unwrap().to_string();
+    assert_ne!(id1, id2);
+    assert!(id1.starts_with("appr-"));
+    assert!(id2.starts_with("appr-"));
+
+    // M7: Unknown caller-supplied approvalId -> 403 approval_unknown.
+    let unk = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 30,
+            "approvalId": "appr-never-submitted"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unk.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        unk.json::<Value>().await.unwrap()["code"],
+        "approval_unknown"
+    );
+
+    // L3: Invalid approvalId characters -> 400 invalid_approval_id.
+    let bad = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 30,
+            "approvalId": "../etc/passwd"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad.json::<Value>().await.unwrap()["code"],
+        "invalid_approval_id"
+    );
+
+    // L4: Owner grants 119s -> rounds DOWN to 1m (60s), NOT 2m (120s).
+    let hash1 = s1["approval_request"]["request_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .record_decision(make_owner_decision(
+            &id1,
+            &hash1,
+            DecisionStatus::Approved,
+            ApprovedParameters {
+                duration_seconds: Some(119),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let floor_res = http
+        .post(format!("{base}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 30,
+            "approvalId": id1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(floor_res.status(), StatusCode::OK);
+    assert_eq!(*signed_valid_for.lock().await, vec![60]);
+
+    // L5: Explicit legacy "Deny" for SSH, access, and LAN egress returns 403 without emitting new cards.
+    let mirror = Arc::new(InMemoryApprovalMirror::default());
+    let now = Utc::now();
+    mirror
+        .insert_answers(
+            "node-a",
+            "thread-1",
+            vec![Answer {
+                id: "11111111-1111-4111-8111-111111111111".into(),
+                question: "Allow action for sess-1?".into(),
+                label: "Deny".into(),
+                at: now,
+                by_agent: false,
+            }],
+        )
+        .await;
+    let backend2 = Arc::new(InMemoryApprovalBackend::new());
+    let api2 = Arc::new(KubeApi::new(&kube_base, &kube_tok, http.clone()));
+    let mut state2 = minimal_broker_state(&kube_base, &kube_tok);
+    state2.approvals = Some(Arc::new(ApprovalFailover::new(
+        Some(mirror),
+        HashMap::new(),
+        http.clone(),
+    )));
+    state2.approval_backend = Some(backend2.clone());
+    state2.ssh = Some(Arc::new(SshBroker::new(
+        format!("http://{signer_addr}"),
+        http.clone(),
+        state2.ledger.clone(),
+        None,
+        None,
+    )));
+    state2.access = Some(Arc::new(AccessBroker::new(vec![AccessKind::db_read(
+        vec!["analytics".into()],
+    )])));
+    state2.lan_egress = Some(Arc::new(LanEgressBroker::new(
+        api2,
+        "agents",
+        LanEgressConfig {
+            allowed_cidrs: parse_cidr_list("10.0.0.0/8").unwrap(),
+            denied_cidrs: Vec::new(),
+        },
+    )));
+    let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = ln2.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ln2, broker_router(state2)).await;
+    });
+    let base2 = format!("http://{addr2}");
+
+    let deny_ssh = http
+        .post(format!("{base2}/ssh/lease"))
+        .bearer_auth("pod-token")
+        .json(&json!({
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host",
+            "nodes": ["node-a"],
+            "minutes": 10
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deny_ssh.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        deny_ssh.json::<Value>().await.unwrap()["code"],
+        "not_approved"
+    );
+
+    let deny_acc = http
+        .post(format!("{base2}/access/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"kind": "db-read", "target": "analytics", "minutes": 10}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deny_acc.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        deny_acc.json::<Value>().await.unwrap()["code"],
+        "not_approved"
+    );
+
+    let deny_eg = http
+        .post(format!("{base2}/egress/grant"))
+        .bearer_auth("pod-token")
+        .json(&json!({"ip": "10.0.1.5", "ports": [8080], "minutes": 10, "reason": "test"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deny_eg.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        deny_eg.json::<Value>().await.unwrap()["code"],
+        "not_approved"
+    );
+
+    assert!(
+        backend2.submitted_requests().await.is_empty(),
+        "explicit legacy Deny must be final and never emit new structured cards"
     );
 }
