@@ -8,6 +8,21 @@ use sha2::{Digest, Sha256};
 /// Current wire schema version for structured approval requests and decisions.
 pub const APPROVAL_CONTRACT_VERSION: u32 = 1;
 
+/// Maximum permitted length of an `approval_id`.
+pub const MAX_APPROVAL_ID_LEN: usize = 128;
+
+/// Maximum future clock skew tolerated on `decision.decided_at` (seconds).
+pub const MAX_DECISION_FUTURE_SKEW_SECS: i64 = 60;
+
+/// Returns `true` iff `id` matches `^[A-Za-z0-9_-]{1,128}$`.
+pub fn is_valid_approval_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_APPROVAL_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Action kind covered by a structured approval request.
 ///
 /// Serializes and deserializes as a plain `snake_case` string (`"ssh_lease"`,
@@ -309,6 +324,10 @@ pub struct StructuredApprovalDecision {
     pub granted: ApprovedParameters,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ApprovalActionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 /// Validated, bounds-checked grant extracted from a `StructuredApprovalDecision`.
@@ -325,22 +344,38 @@ pub struct ValidatedGrant {
 pub enum ApprovalValidationError {
     #[error("unsupported approval schema version {got} (expected {expected})")]
     UnsupportedSchemaVersion { expected: u32, got: u32 },
+    #[error("invalid approval_id: {detail}")]
+    InvalidApprovalId { detail: String },
+    #[error("approval_id mismatch: expected {expected:?}, got {got:?}")]
+    ApprovalIdMismatch { expected: String, got: String },
+    #[error("action mismatch: expected {expected:?}, got {got:?}")]
+    ActionMismatch {
+        expected: ApprovalActionKind,
+        got: ApprovalActionKind,
+    },
     #[error("decision actor {actor_kind:?} is not an owner")]
     NotOwner { actor_kind: DecisionActorKind },
     #[error("decision is not settled")]
     NotSettled,
     #[error("request_hash mismatch: expected {expected}, got {got}")]
     RequestHashMismatch { expected: String, got: String },
+    #[error("decision timestamp {decided_at} is too far in the future relative to {now}")]
+    FutureDecision {
+        decided_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    },
     #[error("approval expired: {detail}")]
     Expired { detail: String },
     #[error("owner declined approval{}", reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default())]
     OwnerDeclined { reason: Option<String> },
     #[error("granted parameter for control {control_id:?} violates policy ceiling: {detail}")]
     PolicyCeilingExceeded { control_id: String, detail: String },
+    #[error("unexpected granted parameter {parameter:?} not requested by approval controls")]
+    UnexpectedParameter { parameter: String },
 }
 
 /// Validates a `StructuredApprovalDecision` against its `StructuredApprovalRequest`,
-/// current clock `now`, and `approval_window` (for `OneShot` grants).
+/// current clock `now`, and `approval_window` (maximum decision age for initial approval).
 pub fn validate_structured_decision(
     req: &StructuredApprovalRequest,
     decision: &StructuredApprovalDecision,
@@ -357,6 +392,30 @@ pub fn validate_structured_decision(
         return Err(ApprovalValidationError::UnsupportedSchemaVersion {
             expected: APPROVAL_CONTRACT_VERSION,
             got: decision.schema_version,
+        });
+    }
+    if !is_valid_approval_id(&req.approval_id) {
+        return Err(ApprovalValidationError::InvalidApprovalId {
+            detail: "request approval_id is empty or contains invalid characters".to_string(),
+        });
+    }
+    if !is_valid_approval_id(&decision.approval_id) {
+        return Err(ApprovalValidationError::InvalidApprovalId {
+            detail: "decision approval_id is empty or contains invalid characters".to_string(),
+        });
+    }
+    if decision.approval_id != req.approval_id {
+        return Err(ApprovalValidationError::ApprovalIdMismatch {
+            expected: req.approval_id.clone(),
+            got: decision.approval_id.clone(),
+        });
+    }
+    if let Some(ref decided_action) = decision.action
+        && decided_action != &req.action
+    {
+        return Err(ApprovalValidationError::ActionMismatch {
+            expected: req.action.clone(),
+            got: decided_action.clone(),
         });
     }
     if decision.actor_kind != DecisionActorKind::Owner {
@@ -378,30 +437,45 @@ pub fn validate_structured_decision(
             got: decision.request_hash.clone(),
         });
     }
+    let max_future = now + TimeDelta::seconds(MAX_DECISION_FUTURE_SKEW_SECS);
+    if decision.decided_at > max_future {
+        return Err(ApprovalValidationError::FutureDecision {
+            decided_at: decision.decided_at,
+            now,
+        });
+    }
     if now > req.expires_at {
         return Err(ApprovalValidationError::Expired {
             detail: format!("request expired at {}", req.expires_at.to_rfc3339()),
         });
     }
-    if req.grant_scope == ApprovalGrantScope::OneShot {
-        let window_delta =
-            TimeDelta::from_std(approval_window).unwrap_or_else(|_| TimeDelta::seconds(600));
-        let age = now.signed_duration_since(decision.decided_at);
-        if age > window_delta {
-            return Err(ApprovalValidationError::Expired {
-                detail: format!(
-                    "one-shot decision at {} exceeded approval window of {}s",
-                    decision.decided_at.to_rfc3339(),
-                    approval_window.as_secs()
-                ),
-            });
-        }
+    let window_delta =
+        TimeDelta::from_std(approval_window).unwrap_or_else(|_| TimeDelta::seconds(600));
+    let age = now.signed_duration_since(decision.decided_at);
+    if age > window_delta {
+        return Err(ApprovalValidationError::Expired {
+            detail: format!(
+                "decision at {} exceeded approval window of {}s",
+                decision.decided_at.to_rfc3339(),
+                approval_window.as_secs()
+            ),
+        });
     }
     if decision.decision == DecisionStatus::Declined {
         return Err(ApprovalValidationError::OwnerDeclined {
             reason: decision.reason.clone(),
         });
     }
+
+    if let Some(extra_key) = decision.granted.extra.keys().next() {
+        return Err(ApprovalValidationError::UnexpectedParameter {
+            parameter: format!("extra.{extra_key}"),
+        });
+    }
+
+    let mut has_duration = false;
+    let mut has_memory = false;
+    let mut has_cpu = false;
 
     for control in &req.controls {
         match control {
@@ -411,6 +485,7 @@ pub fn validate_structured_decision(
                 max_secs,
                 ..
             } => {
+                has_duration = true;
                 let Some(val) = decision.granted.duration_seconds else {
                     return Err(ApprovalValidationError::PolicyCeilingExceeded {
                         control_id: id.clone(),
@@ -432,6 +507,7 @@ pub fn validate_structured_decision(
                 max_bytes,
                 ..
             } => {
+                has_memory = true;
                 let Some(val) = decision.granted.memory_bytes else {
                     return Err(ApprovalValidationError::PolicyCeilingExceeded {
                         control_id: id.clone(),
@@ -453,6 +529,7 @@ pub fn validate_structured_decision(
                 max_milli,
                 ..
             } => {
+                has_cpu = true;
                 let Some(val) = decision.granted.cpu_millis else {
                     return Err(ApprovalValidationError::PolicyCeilingExceeded {
                         control_id: id.clone(),
@@ -469,6 +546,22 @@ pub fn validate_structured_decision(
                 }
             }
         }
+    }
+
+    if decision.granted.duration_seconds.is_some() && !has_duration {
+        return Err(ApprovalValidationError::UnexpectedParameter {
+            parameter: "duration_seconds".to_string(),
+        });
+    }
+    if decision.granted.memory_bytes.is_some() && !has_memory {
+        return Err(ApprovalValidationError::UnexpectedParameter {
+            parameter: "memory_bytes".to_string(),
+        });
+    }
+    if decision.granted.cpu_millis.is_some() && !has_cpu {
+        return Err(ApprovalValidationError::UnexpectedParameter {
+            parameter: "cpu_millis".to_string(),
+        });
     }
 
     Ok(ValidatedGrant {
@@ -537,6 +630,8 @@ mod tests {
                 ..Default::default()
             },
             reason: None,
+            action: None,
+            thread_id: None,
         }
     }
 
@@ -694,6 +789,145 @@ mod tests {
         assert!(matches!(
             validate_structured_decision(&req, &missing_param, now, window),
             Err(ApprovalValidationError::PolicyCeilingExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_unrequested_granted_parameters_and_extra_keys() {
+        let now = Utc::now();
+        let window = Duration::from_secs(600);
+
+        // Memory-only request returning cpu_millis must be rejected.
+        let mut mem_req = sample_request(now);
+        mem_req.action = ApprovalActionKind::PodRaise;
+        mem_req.grant_scope = ApprovalGrantScope::ThreadTree;
+        mem_req.controls = vec![ApprovalControl::MemorySlider {
+            id: "memory".to_string(),
+            label: "Memory".to_string(),
+            current_bytes: 8 << 30,
+            requested_bytes: 16 << 30,
+            min_bytes: 8 << 30,
+            max_bytes: 32 << 30,
+            step_bytes: 1 << 30,
+            headroom: None,
+        }];
+        mem_req.request_hash = mem_req.compute_hash();
+
+        let mut mem_dec = sample_decision(&mem_req, now);
+        mem_dec.granted = ApprovedParameters {
+            duration_seconds: None,
+            memory_bytes: Some(16 << 30),
+            cpu_millis: Some(8_000),
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(
+            validate_structured_decision(&mem_req, &mem_dec, now, window),
+            Err(ApprovalValidationError::UnexpectedParameter {
+                parameter: "cpu_millis".to_string(),
+            })
+        );
+
+        // CPU-only request returning memory_bytes must be rejected.
+        let mut cpu_req = sample_request(now);
+        cpu_req.action = ApprovalActionKind::PodRaise;
+        cpu_req.grant_scope = ApprovalGrantScope::ThreadTree;
+        cpu_req.controls = vec![ApprovalControl::CpuSlider {
+            id: "cpu".to_string(),
+            label: "CPU".to_string(),
+            current_milli: 2_000,
+            requested_milli: 4_000,
+            min_milli: 2_000,
+            max_milli: 8_000,
+            step_milli: 1_000,
+        }];
+        cpu_req.request_hash = cpu_req.compute_hash();
+
+        let mut cpu_dec = sample_decision(&cpu_req, now);
+        cpu_dec.granted = ApprovedParameters {
+            duration_seconds: None,
+            memory_bytes: Some(64 << 30),
+            cpu_millis: Some(4_000),
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(
+            validate_structured_decision(&cpu_req, &cpu_dec, now, window),
+            Err(ApprovalValidationError::UnexpectedParameter {
+                parameter: "memory_bytes".to_string(),
+            })
+        );
+
+        // Unexpected extra key must be rejected.
+        let mut extra_dec = sample_decision(&mem_req, now);
+        extra_dec.granted = ApprovedParameters {
+            duration_seconds: None,
+            memory_bytes: Some(16 << 30),
+            cpu_millis: None,
+            extra: BTreeMap::from([("root".to_string(), json!(true))]),
+        };
+        assert_eq!(
+            validate_structured_decision(&mem_req, &extra_dec, now, window),
+            Err(ApprovalValidationError::UnexpectedParameter {
+                parameter: "extra.root".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_future_dated_decisions_beyond_clock_skew() {
+        let now = Utc::now();
+        let window = Duration::from_secs(600);
+        let req = sample_request(now);
+
+        // Within 60s skew is accepted.
+        let mut within_skew = sample_decision(&req, now);
+        within_skew.decided_at = now + TimeDelta::seconds(MAX_DECISION_FUTURE_SKEW_SECS);
+        assert!(validate_structured_decision(&req, &within_skew, now, window).is_ok());
+
+        // Beyond 60s skew is rejected.
+        let mut too_future = sample_decision(&req, now);
+        too_future.decided_at = now + TimeDelta::seconds(MAX_DECISION_FUTURE_SKEW_SECS + 1);
+        assert!(matches!(
+            validate_structured_decision(&req, &too_future, now, window),
+            Err(ApprovalValidationError::FutureDecision { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_mismatched_or_invalid_approval_ids_and_stale_thread_tree_decisions() {
+        let now = Utc::now();
+        let window = Duration::from_secs(600);
+        let req = sample_request(now);
+
+        // Mismatched decision.approval_id.
+        let mut mismatched = sample_decision(&req, now);
+        mismatched.approval_id = "appr-other".to_string();
+        assert!(matches!(
+            validate_structured_decision(&req, &mismatched, now, window),
+            Err(ApprovalValidationError::ApprovalIdMismatch { .. })
+        ));
+
+        // Empty or path-traversal approval_id.
+        let mut bad_id = sample_decision(&req, now);
+        bad_id.approval_id = "../etc/passwd".to_string();
+        assert!(matches!(
+            validate_structured_decision(&req, &bad_id, now, window),
+            Err(ApprovalValidationError::InvalidApprovalId { .. })
+        ));
+        assert!(!is_valid_approval_id(""));
+        assert!(!is_valid_approval_id("../foo"));
+        assert!(!is_valid_approval_id(&"a".repeat(MAX_APPROVAL_ID_LEN + 1)));
+        assert!(is_valid_approval_id("appr-0123_AZaz"));
+
+        // Stale ThreadTree decision also rejected by approval_window.
+        let mut pod_req = sample_request(now);
+        pod_req.action = ApprovalActionKind::PodRaise;
+        pod_req.grant_scope = ApprovalGrantScope::ThreadTree;
+        pod_req.request_hash = pod_req.compute_hash();
+        let mut stale_pod_dec = sample_decision(&pod_req, now);
+        stale_pod_dec.decided_at = now - TimeDelta::seconds(601);
+        assert!(matches!(
+            validate_structured_decision(&pod_req, &stale_pod_dec, now, window),
+            Err(ApprovalValidationError::Expired { .. })
         ));
     }
 }

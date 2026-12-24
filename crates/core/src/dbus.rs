@@ -169,6 +169,59 @@ impl SystemdUserApplier {
         }
         Ok(hex::encode(&prop_reply[start..start + len]))
     }
+
+    /// Reads a unit's `MemoryMax` in bytes from systemd over D-Bus.
+    ///
+    /// Returns `Ok(None)` when systemd reports `MemoryMax=infinity` (`u64::MAX`),
+    /// `Ok(Some(bytes))` when a finite limit is set, and `Err(_)` when the unit or
+    /// property cannot be read.
+    pub fn unit_memory_max(&self, unit: &str) -> Result<Option<u64>, String> {
+        let mut conn = self.connect()?;
+        let mut get_body = Vec::new();
+        marshal_string(&mut get_body, unit);
+        let obj_reply = conn.call(
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "GetUnit",
+            "s",
+            &get_body,
+        )?;
+        let obj_path = unmarshal_string(&obj_reply, 0)
+            .map(|(s, _)| s)
+            .ok_or_else(|| "invalid GetUnit reply".to_string())?;
+
+        let iface = if unit.ends_with(".service") {
+            "org.freedesktop.systemd1.Service"
+        } else if unit.ends_with(".scope") {
+            "org.freedesktop.systemd1.Scope"
+        } else if unit.ends_with(".slice") {
+            "org.freedesktop.systemd1.Slice"
+        } else if unit.ends_with(".socket") {
+            "org.freedesktop.systemd1.Socket"
+        } else {
+            "org.freedesktop.systemd1.Service"
+        };
+
+        let mut prop_body = Vec::new();
+        marshal_string(&mut prop_body, iface);
+        marshal_string(&mut prop_body, "MemoryMax");
+        let prop_reply = conn.call(
+            "org.freedesktop.systemd1",
+            &obj_path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            "ss",
+            &prop_body,
+        )?;
+        let val = unmarshal_variant_u64(&prop_reply)
+            .ok_or_else(|| "invalid MemoryMax variant reply".to_string())?;
+        if val == u64::MAX {
+            Ok(None)
+        } else {
+            Ok(Some(val))
+        }
+    }
 }
 
 impl Applier for SystemdUserApplier {
@@ -342,6 +395,23 @@ fn marshal_header_field(buf: &mut Vec<u8>, code: u8, sig: &str, value: &str) {
     marshal_string(buf, value);
 }
 
+fn unmarshal_variant_u64(buf: &[u8]) -> Option<u64> {
+    if buf.len() < 3 {
+        return None;
+    }
+    let sig_len = buf[0] as usize;
+    let sig_end = 1 + sig_len;
+    if sig_end >= buf.len() || &buf[1..sig_end] != b"t" {
+        return None;
+    }
+    let after_sig = sig_end + 1;
+    let pos = (after_sig + 7) & !7;
+    if pos + 8 > buf.len() {
+        return None;
+    }
+    Some(u64::from_le_bytes(buf[pos..pos + 8].try_into().ok()?))
+}
+
 fn unmarshal_string(buf: &[u8], offset: usize) -> Option<(String, usize)> {
     let pos = (offset + 3) & !3;
     if pos + 4 > buf.len() {
@@ -411,5 +481,18 @@ mod tests {
             Some(PathBuf::from("/run/user/1000/bus"))
         );
         assert_eq!(parse_dbus_unix_path("tcp:host=127.0.0.1"), None);
+    }
+
+    #[test]
+    fn unmarshals_variant_u64() {
+        let mut buf = Vec::new();
+        marshal_sig(&mut buf, "t");
+        marshal_u64(&mut buf, 16 * 1024 * 1024 * 1024);
+        assert_eq!(unmarshal_variant_u64(&buf), Some(16 * 1024 * 1024 * 1024));
+
+        let mut wrong_sig = Vec::new();
+        marshal_sig(&mut wrong_sig, "u");
+        marshal_u32(&mut wrong_sig, 42);
+        assert_eq!(unmarshal_variant_u64(&wrong_sig), None);
     }
 }
