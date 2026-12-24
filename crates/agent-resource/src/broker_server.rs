@@ -825,6 +825,24 @@ fn label_matches_any(label: &str, accepted: &[String]) -> bool {
         .any(|opt| opt.eq_ignore_ascii_case(trimmed) || opt.eq_ignore_ascii_case(stripped))
 }
 
+fn newest_owner_deny_at(
+    answers: &[Answer],
+    now: DateTime<Utc>,
+    window: Duration,
+) -> Option<DateTime<Utc>> {
+    let since = now - TimeDelta::seconds(window.as_secs() as i64);
+    answers
+        .iter()
+        .filter(|a| {
+            !a.by_agent
+                && a.at >= since
+                && a.at <= now
+                && agent_resource_core::approval::is_deny(&a.label)
+        })
+        .map(|a| a.at)
+        .max()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify_owner_approval_answer(
     st: &BrokerState,
@@ -868,6 +886,7 @@ async fn verify_owner_approval_answer(
     match check_answers(&own_answers, &own_used, &caller.session) {
         Ok(ans) => Ok(ans),
         Err(own_err) => {
+            let child_deny_at = newest_owner_deny_at(&own_answers, now, st.approval_window);
             if let Some(ref approvals) = st.approvals
                 && let Ok((Some(_), parent_ans)) = read_parent_approvals(
                     approvals,
@@ -879,12 +898,23 @@ async fn verify_owner_approval_answer(
                 )
                 .await
             {
-                let parent_used =
-                    spent_answer_ids_with_prefix(st.ledger.as_ref(), &parent_ans, ledger_prefix)
-                        .await
-                        .unwrap_or_default();
-                if let Ok(ans) = check_answers(&parent_ans, &parent_used, &caller.thread) {
-                    return Ok(ans);
+                // Only accept parent answers strictly newer than the child thread's newest owner
+                // Deny, even if a later spent or too-small child Allow masked the Deny error text.
+                let eligible_parent: Vec<Answer> = match child_deny_at {
+                    Some(deny_at) => parent_ans.into_iter().filter(|a| a.at > deny_at).collect(),
+                    None => parent_ans,
+                };
+                if !eligible_parent.is_empty() {
+                    let parent_used = spent_answer_ids_with_prefix(
+                        st.ledger.as_ref(),
+                        &eligible_parent,
+                        ledger_prefix,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    if let Ok(ans) = check_answers(&eligible_parent, &parent_used, &caller.thread) {
+                        return Ok(ans);
+                    }
                 }
             }
             Err(ApiError::new(
@@ -978,6 +1008,8 @@ async fn resolve_caller_lineage(
 #[allow(clippy::too_many_arguments)]
 async fn persist_pod_raise_grant(
     st: &BrokerState,
+    node: &str,
+    lineage: Option<&[String]>,
     owner_thread: &str,
     root_thread: &str,
     mem_bytes: Option<u64>,
@@ -989,18 +1021,70 @@ async fn persist_pod_raise_grant(
     if owner_thread.trim().is_empty() {
         return;
     }
+    let now = Utc::now();
     let key_payload = ThreadGrantPayload::PodRaise {
         memory_bytes: None,
         cpu_milli: None,
     };
     let grant_id = ThreadGrant::deterministic_id(&st.pods.namespace, owner_thread, &key_payload);
-    let existing = st
+    let mut existing = st
         .thread_grants
         .get(&grant_id)
         .await
         .ok()
         .flatten()
-        .filter(|g| g.is_active(Utc::now()));
+        .filter(|g| g.is_active(now));
+    // Never merge a newer grant into an older durable grant that was superseded by an owner Deny
+    // (or when lineage approval status cannot be verified — fail closed by replacing instead of
+    // keeping the older larger ceiling with the newer `granted_at`).
+    if let Some(ref prev) = existing {
+        let mut prev_superseded = false;
+        if let Some(ref approvals) = st.approvals {
+            match read_lineage_approvals_with_sources(
+                approvals,
+                node,
+                owner_thread,
+                DateTime::<Utc>::UNIX_EPOCH,
+                now,
+                |_| false,
+            )
+            .await
+            {
+                Ok((_lin, answers, sources)) => {
+                    if newer_owner_deny(&answers, &sources, prev.granted_at).is_some() {
+                        prev_superseded = true;
+                    }
+                }
+                Err(_) => {
+                    prev_superseded = true;
+                }
+            }
+        }
+        if !prev_superseded {
+            match lineage {
+                Some(lin) => {
+                    if !matches!(
+                        check_structured_pod_raise_declined(
+                            st,
+                            lin,
+                            prev.granted_at,
+                            &prev.owner_thread
+                        )
+                        .await,
+                        Ok(false)
+                    ) {
+                        prev_superseded = true;
+                    }
+                }
+                None => {
+                    prev_superseded = true;
+                }
+            }
+        }
+        if prev_superseded {
+            existing = None;
+        }
+    }
     let (merged_mem, merged_cpu) = match &existing {
         Some(ThreadGrant {
             payload:
@@ -1026,6 +1110,12 @@ async fn persist_pod_raise_grant(
             (m, c)
         }
         _ => (mem_bytes, cpu_milli),
+    };
+    let granted_at = match &existing {
+        Some(prev) if merged_mem != mem_bytes || merged_cpu != cpu_milli => {
+            granted_at.min(prev.granted_at)
+        }
+        _ => granted_at,
     };
     let expires_at = granted_at + TimeDelta::seconds(THREAD_GRANT_WINDOW.as_secs() as i64);
     let grant = ThreadGrant {
@@ -1059,6 +1149,74 @@ async fn persist_pod_raise_grant(
     }
 }
 
+/// Filters `grants` per-grant before aggregation so a newer child grant (e.g. an auto-raise) can
+/// never mask an owner Deny that superseded an older parent grant.
+///
+/// Returns `(surviving_grants, any_declined)` or fails closed with `ApiError` if lineage
+/// approvals or the structured approval backend cannot be read.
+async fn filter_undeniable_pod_raise_grants(
+    st: &BrokerState,
+    id: &IdentifiedPod,
+    lineage: &[String],
+    grants: Vec<ThreadGrant>,
+    now: DateTime<Utc>,
+) -> Result<(Vec<ThreadGrant>, bool), ApiError> {
+    let has_pod_raise = grants
+        .iter()
+        .any(|g| matches!(g.payload, ThreadGrantPayload::PodRaise { .. }));
+    if !has_pod_raise {
+        return Ok((grants, false));
+    }
+    let lineage_answers = if let Some(ref approvals) = st.approvals {
+        let (_lin, answers, sources) = read_lineage_approvals_with_sources(
+            approvals,
+            &id.caller.node,
+            &id.caller.thread,
+            DateTime::<Utc>::UNIX_EPOCH,
+            now,
+            |_| false,
+        )
+        .await
+        .map_err(|be| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "approval_unavailable",
+                format!("cannot read lineage approvals: {be}"),
+            )
+        })?;
+        Some((answers, sources))
+    } else {
+        None
+    };
+
+    let mut kept = Vec::with_capacity(grants.len());
+    let mut any_declined = false;
+    for g in grants {
+        if !matches!(g.payload, ThreadGrantPayload::PodRaise { .. }) {
+            kept.push(g);
+            continue;
+        }
+        if let Some((ref answers, ref sources)) = lineage_answers
+            && let Some((_deny, deny_thread)) = newer_owner_deny(answers, sources, g.granted_at)
+        {
+            any_declined = true;
+            if deny_thread == g.owner_thread {
+                let _ = st.thread_grants.revoke(&g.id).await;
+            }
+            continue;
+        }
+        match check_structured_pod_raise_declined(st, lineage, g.granted_at, &g.owner_thread).await
+        {
+            Ok(false) => kept.push(g),
+            Ok(true) => {
+                any_declined = true;
+            }
+            Err(be) => return Err(be),
+        }
+    }
+    Ok((kept, any_declined))
+}
+
 /// Re-applies any active, unexpired thread-tree `PodRaise` grant to `id` if its current container
 /// limits are below the granted ceiling and no newer owner `"Deny"` supersedes the grant.
 async fn maybe_reapply_pod_raise(
@@ -1073,51 +1231,14 @@ async fn maybe_reapply_pod_raise(
     else {
         return (id.mem_limit_bytes, id.cpu_limit_milli, false);
     };
+    let Ok((grants, _any_declined)) =
+        filter_undeniable_pod_raise_grants(st, id, lineage, grants, now).await
+    else {
+        return (id.mem_limit_bytes, id.cpu_limit_milli, false);
+    };
     let Some(eff) = effective_raise_for_grants(&grants) else {
         return (id.mem_limit_bytes, id.cpu_limit_milli, false);
     };
-    if let Some(ref approvals) = st.approvals {
-        match read_lineage_approvals_with_sources(
-            approvals,
-            &id.caller.node,
-            &id.caller.thread,
-            DateTime::<Utc>::UNIX_EPOCH,
-            now,
-            |_| false,
-        )
-        .await
-        {
-            Ok((_lin, answers, sources)) => {
-                if let Some((_deny, deny_thread)) =
-                    newer_owner_deny(&answers, &sources, eff.granted_at)
-                {
-                    if deny_thread == eff.owner_thread {
-                        let key_payload = ThreadGrantPayload::PodRaise {
-                            memory_bytes: None,
-                            cpu_milli: None,
-                        };
-                        let gid = ThreadGrant::deterministic_id(
-                            &st.pods.namespace,
-                            &eff.owner_thread,
-                            &key_payload,
-                        );
-                        let _ = st.thread_grants.revoke(&gid).await;
-                    }
-                    return (id.mem_limit_bytes, id.cpu_limit_milli, false);
-                }
-            }
-            Err(_) => {
-                // Fail closed: if lineage approvals cannot be read, do not re-apply a durable
-                // grant because a newer owner Deny in the lineage could be missed.
-                return (id.mem_limit_bytes, id.cpu_limit_milli, false);
-            }
-        }
-    }
-    match check_structured_pod_raise_declined(st, lineage, eff.granted_at, &eff.owner_thread).await
-    {
-        Ok(false) => {}
-        Ok(true) | Err(_) => return (id.mem_limit_bytes, id.cpu_limit_milli, false),
-    }
 
     let apply_mem = match eff
         .memory_bytes
@@ -2024,7 +2145,7 @@ async fn handle_pod_raise(
                             });
                             return e.into_response();
                         }
-                        let durable = active_grants_for_lineage(
+                        let raw_durable = active_grants_for_lineage(
                             st.thread_grants.as_ref(),
                             &st.pods.namespace,
                             &lineage,
@@ -2032,72 +2153,71 @@ async fn handle_pod_raise(
                         )
                         .await
                         .unwrap_or_default();
-                        if let Some(eff) = grants_cover_raise(&durable, mem_bytes, cpu_milli) {
-                            match check_structured_pod_raise_declined(
-                                &st,
-                                &lineage,
-                                eff.granted_at,
-                                &eff.owner_thread,
-                            )
-                            .await
-                            {
-                                Ok(false) => {
-                                    owner_thread = eff.owner_thread;
-                                    inherited_from_store = true;
-                                    if eff.approved_by == "auto" || eff.approval_id == "auto" {
-                                        approved_by = "auto";
-                                    }
-                                }
-                                Ok(true) => {
-                                    let err = ApiError::new(
-                                        StatusCode::FORBIDDEN,
-                                        "owner_declined",
-                                        "durable pod raise grant was revoked by a newer owner decline",
-                                    );
-                                    log_pod_raise(&PodRaiseLog {
-                                        outcome: "denied",
-                                        status: err.status.as_u16(),
-                                        node: &id.caller.node,
-                                        pod: &id.caller.pod,
-                                        thread: &id.caller.thread,
-                                        owner_thread: &eff.owner_thread,
-                                        from_bytes: id.mem_limit_bytes,
-                                        to_bytes: mem_bytes,
-                                        from_cpu_milli: id.cpu_limit_milli,
-                                        to_cpu_milli: cpu_milli,
-                                        approved_by: None,
-                                        inherited: false,
-                                        deny_code: Some(&err.code),
-                                        deny_reason: Some(&err.message),
-                                        auto_deny_code,
-                                        auto_deny_reason: auto_deny_reason.as_deref(),
-                                        host: host_snap,
-                                    });
-                                    return err.into_response();
-                                }
-                                Err(be) => {
-                                    log_pod_raise(&PodRaiseLog {
-                                        outcome: "denied",
-                                        status: be.status.as_u16(),
-                                        node: &id.caller.node,
-                                        pod: &id.caller.pod,
-                                        thread: &id.caller.thread,
-                                        owner_thread: &eff.owner_thread,
-                                        from_bytes: id.mem_limit_bytes,
-                                        to_bytes: mem_bytes,
-                                        from_cpu_milli: id.cpu_limit_milli,
-                                        to_cpu_milli: cpu_milli,
-                                        approved_by: None,
-                                        inherited: false,
-                                        deny_code: Some(&be.code),
-                                        deny_reason: Some(&be.message),
-                                        auto_deny_code,
-                                        auto_deny_reason: auto_deny_reason.as_deref(),
-                                        host: host_snap,
-                                    });
-                                    return be.into_response();
-                                }
+                        let (durable, any_declined) = match filter_undeniable_pod_raise_grants(
+                            &st,
+                            &id,
+                            &lineage,
+                            raw_durable,
+                            now,
+                        )
+                        .await
+                        {
+                            Ok(pair) => pair,
+                            Err(be) => {
+                                log_pod_raise(&PodRaiseLog {
+                                    outcome: "denied",
+                                    status: be.status.as_u16(),
+                                    node: &id.caller.node,
+                                    pod: &id.caller.pod,
+                                    thread: &id.caller.thread,
+                                    owner_thread: &owner_thread,
+                                    from_bytes: id.mem_limit_bytes,
+                                    to_bytes: mem_bytes,
+                                    from_cpu_milli: id.cpu_limit_milli,
+                                    to_cpu_milli: cpu_milli,
+                                    approved_by: None,
+                                    inherited: false,
+                                    deny_code: Some(&be.code),
+                                    deny_reason: Some(&be.message),
+                                    auto_deny_code,
+                                    auto_deny_reason: auto_deny_reason.as_deref(),
+                                    host: host_snap,
+                                });
+                                return be.into_response();
                             }
+                        };
+                        if let Some(eff) = grants_cover_raise(&durable, mem_bytes, cpu_milli) {
+                            owner_thread = eff.owner_thread;
+                            inherited_from_store = true;
+                            if eff.approved_by == "auto" || eff.approval_id == "auto" {
+                                approved_by = "auto";
+                            }
+                        } else if any_declined {
+                            let err = ApiError::new(
+                                StatusCode::FORBIDDEN,
+                                "owner_declined",
+                                "durable pod raise grant was revoked by a newer owner Deny",
+                            );
+                            log_pod_raise(&PodRaiseLog {
+                                outcome: "denied",
+                                status: err.status.as_u16(),
+                                node: &id.caller.node,
+                                pod: &id.caller.pod,
+                                thread: &id.caller.thread,
+                                owner_thread: &owner_thread,
+                                from_bytes: id.mem_limit_bytes,
+                                to_bytes: mem_bytes,
+                                from_cpu_milli: id.cpu_limit_milli,
+                                to_cpu_milli: cpu_milli,
+                                approved_by: None,
+                                inherited: false,
+                                deny_code: Some(&err.code),
+                                deny_reason: Some(&err.message),
+                                auto_deny_code,
+                                auto_deny_reason: auto_deny_reason.as_deref(),
+                                host: host_snap,
+                            });
+                            return err.into_response();
                         } else if let Some(resp) =
                             maybe_submit_approval_required(&st, &approval_req, now).await
                         {
@@ -2305,8 +2425,11 @@ async fn handle_pod_raise(
     {
         Ok(applied_soft) => {
             if let Some(pg) = pending_grant {
+                let grant_lineage = resolve_caller_lineage(&st, &id.caller).await.ok();
                 persist_pod_raise_grant(
                     &st,
+                    &id.caller.node,
+                    grant_lineage.as_deref(),
                     &pg.owner_thread,
                     &pg.root_thread,
                     pg.memory_bytes,
@@ -2327,6 +2450,8 @@ async fn handle_pod_raise(
                     .unwrap_or_else(|| owner_thread.clone());
                 persist_pod_raise_grant(
                     &st,
+                    &id.caller.node,
+                    Some(&lineage),
                     &owner_thread,
                     &root_thread,
                     effective_mem,
@@ -3878,6 +4003,8 @@ async fn handle_lan_egress_grant(
                 ) {
                     Ok(a) => Ok(a.clone()),
                     Err(own_err) => {
+                        let child_deny_at =
+                            newest_owner_deny_at(&own_answers, now, st.approval_window);
                         if let Some(ref approvals) = st.approvals
                             && let Ok((Some(_), parent_ans)) = read_parent_approvals(
                                 approvals,
@@ -3889,21 +4016,32 @@ async fn handle_lan_egress_grant(
                             )
                             .await
                         {
-                            let parent_used = spent_answer_ids(st.ledger.as_ref(), &parent_ans)
-                                .await
-                                .unwrap_or_default();
-                            lan_egress_approved(
-                                &parent_ans,
-                                validated.ip,
-                                &validated.ports,
-                                validated.minutes,
-                                &id.caller.thread,
-                                &parent_used,
-                                now,
-                                st.approval_window,
-                            )
-                            .cloned()
-                            .map_err(|_| own_err)
+                            let eligible_parent: Vec<Answer> = match child_deny_at {
+                                Some(deny_at) => {
+                                    parent_ans.into_iter().filter(|a| a.at > deny_at).collect()
+                                }
+                                None => parent_ans,
+                            };
+                            if !eligible_parent.is_empty() {
+                                let parent_used =
+                                    spent_answer_ids(st.ledger.as_ref(), &eligible_parent)
+                                        .await
+                                        .unwrap_or_default();
+                                lan_egress_approved(
+                                    &eligible_parent,
+                                    validated.ip,
+                                    &validated.ports,
+                                    validated.minutes,
+                                    &id.caller.thread,
+                                    &parent_used,
+                                    now,
+                                    st.approval_window,
+                                )
+                                .cloned()
+                                .map_err(|_| own_err)
+                            } else {
+                                Err(own_err)
+                            }
                         } else {
                             Err(own_err)
                         }

@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-agent-resource-core = { path = "../core", version = "0.3.1", features = ["kube"] }
+agent-resource-core = { path = "../core", version = "0.3.2", features = ["kube"] }
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"

@@ -477,4 +477,39 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("cycle"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn collect_ancestor_threads_fails_closed_when_exceeding_max_hops() {
+        use axum::extract::Query;
+
+        let app = Router::new().route(
+            "/parent",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let tid = params.get("thread").cloned().unwrap_or_default();
+                let next_idx: usize = tid
+                    .strip_prefix("t-")
+                    .and_then(|s| s.parse().ok())
+                    .map(|n: usize| n + 1)
+                    .unwrap_or(0);
+                Json(serde_json::json!({
+                    "found": true,
+                    "parent": format!("t-{next_idx}")
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err =
+            collect_ancestor_threads(&reqwest::Client::new(), &format!("http://{addr}"), "t-0")
+                .await
+                .unwrap_err();
+        assert!(
+            err.contains(&format!("exceeded {MAX_ANCESTOR_HOPS} hops")),
+            "got: {err}"
+        );
+    }
 }

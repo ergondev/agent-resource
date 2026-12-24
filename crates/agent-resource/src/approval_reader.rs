@@ -370,7 +370,16 @@ async fn handle_root(
             root_title: r.root_title,
         })
         .into_response(),
-        _ => (StatusCode::BAD_GATEWAY, "thread source unavailable\n").into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("root resolution failed: {e}\n"),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "thread source unavailable\n",
+        )
+            .into_response(),
     }
 }
 
@@ -1145,5 +1154,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(healthz.status(), 204);
+    }
+
+    #[tokio::test]
+    async fn root_route_returns_500_on_cycle_and_400_on_oversized_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_thread_id TEXT
+             );
+             INSERT INTO projection_threads (thread_id, title, parent_thread_id)
+             VALUES ('cyc-a', '', 'cyc-b'), ('cyc-b', '', 'cyc-a');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let app = approval_db_router(ApprovalDbState {
+            db: Arc::new(T3State::new(&db_path)),
+            environment_file: None,
+            draining: Arc::new(AtomicBool::new(false)),
+        });
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let cyc = client
+            .get(format!("http://{addr}/root?thread=cyc-a"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cyc.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let oversized = "t".repeat(MAX_THREAD_ID_LEN + 1);
+        let bad = client
+            .get(format!("http://{addr}/root?thread={oversized}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     }
 }

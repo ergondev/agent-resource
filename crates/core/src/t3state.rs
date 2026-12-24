@@ -368,17 +368,12 @@ impl T3State {
                 root_title: String::new(),
             });
         };
-        let self_root = || ThreadRoot {
-            found: true,
-            root: thread.to_string(),
-            root_title: clip_n(&own_title, MAX_ROOT_TITLE_LEN),
-        };
         let mut seen = HashSet::new();
         seen.insert(thread.to_string());
         let mut cur = thread.to_string();
-        let mut cur_title = own_title.clone();
+        let mut cur_title = own_title;
 
-        for hop in 0.. {
+        for hop in 0..=MAX_ROOT_HOPS {
             let (next, via_delegation) = if !delegated_from.is_empty() {
                 (delegated_from.clone(), true)
             } else {
@@ -391,8 +386,20 @@ impl T3State {
                     root_title: clip_n(&cur_title, MAX_ROOT_TITLE_LEN),
                 });
             }
-            if hop >= MAX_ROOT_HOPS || next.len() > MAX_THREAD_ID_LEN || seen.contains(&next) {
-                return Ok(self_root());
+            if hop >= MAX_ROOT_HOPS {
+                return Err(T3StateError::Invalid(format!(
+                    "root thread resolution exceeded {MAX_ROOT_HOPS} hops"
+                )));
+            }
+            if next.len() > MAX_THREAD_ID_LEN {
+                return Err(T3StateError::Invalid(
+                    "root thread id exceeds maximum length".to_string(),
+                ));
+            }
+            if seen.contains(&next) {
+                return Err(T3StateError::Invalid(format!(
+                    "root thread cycle detected at {next:?}"
+                )));
             }
             seen.insert(next.clone());
             let link_title = delegated_title.clone();
@@ -405,7 +412,9 @@ impl T3State {
                             root_title: clip_n(&link_title, MAX_ROOT_TITLE_LEN),
                         });
                     }
-                    return Ok(self_root());
+                    return Err(T3StateError::Invalid(format!(
+                        "missing ancestor thread {next:?}"
+                    )));
                 }
                 Some((t, df, lin, dt)) => {
                     cur = next;
@@ -416,7 +425,9 @@ impl T3State {
                 }
             }
         }
-        Ok(self_root())
+        Err(T3StateError::Invalid(format!(
+            "root thread resolution exceeded {MAX_ROOT_HOPS} hops"
+        )))
     }
 
     /// Returns the verified delegation parent of a delegated-task thread.
@@ -777,5 +788,61 @@ mod tests {
             parse_approval_readers(r#"{"node-1":"ftp://reader-node-1:8082/approvals"}"#).is_err()
         );
         assert!(parse_approval_readers(r#"{"node-1":"http://reader-node-1:8082/other"}"#).is_err());
+    }
+
+    #[test]
+    fn root_of_fails_closed_on_cycle_hop_overflow_and_missing_ancestor() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("statev2.sqlite");
+        let conn = create_test_db(&db_path);
+
+        // Cycle: cyc-a -> cyc-b -> cyc-a
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, title, payload_json) VALUES (?, ?, ?)",
+            params!["cyc-a", "A", r#"{"lineage":{"parentThreadId":"cyc-b"}}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, title, payload_json) VALUES (?, ?, ?)",
+            params!["cyc-b", "B", r#"{"lineage":{"parentThreadId":"cyc-a"}}"#],
+        )
+        .unwrap();
+
+        // Missing ancestor without delegation title
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, title, payload_json) VALUES (?, ?, ?)",
+            params!["orphan-1", "Orphan", r#"{"lineage":{"parentThreadId":"gone-parent"}}"#],
+        )
+        .unwrap();
+
+        // Chain exceeding MAX_ROOT_HOPS (0 -> 1 -> ... -> MAX_ROOT_HOPS + 1)
+        for i in 0..=(MAX_ROOT_HOPS + 1) {
+            let tid = format!("hop-{i}");
+            let payload = if i <= MAX_ROOT_HOPS {
+                format!(r#"{{"lineage":{{"parentThreadId":"hop-{}"}}}}"#, i + 1)
+            } else {
+                "{}".to_string()
+            };
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads (thread_id, title, payload_json) VALUES (?, ?, ?)",
+                params![tid, tid, payload],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let state = T3State::new(&db_path);
+
+        let cyc_err = state.root_of("cyc-a").unwrap_err().to_string();
+        assert!(cyc_err.contains("cycle"), "got: {cyc_err}");
+
+        let hop_err = state.root_of("hop-0").unwrap_err().to_string();
+        assert!(
+            hop_err.contains(&format!("exceeded {MAX_ROOT_HOPS} hops")),
+            "got: {hop_err}"
+        );
+
+        let miss_err = state.root_of("orphan-1").unwrap_err().to_string();
+        assert!(miss_err.contains("missing ancestor"), "got: {miss_err}");
     }
 }
