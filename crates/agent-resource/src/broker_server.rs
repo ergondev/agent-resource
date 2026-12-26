@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -47,12 +47,15 @@ use agent_resource_broker::mcp_acl::{McpPrincipal, TrustZone};
 use agent_resource_broker::mcp_server::{
     AccessGrantArgs, AccessRevokeArgs, AccessStatusArgs, EgressGrantArgs, EgressRevokeArgs,
     EgressStatusArgs, McpCallContext, McpServerState, McpToolCall, McpToolExecutionOutput,
-    McpToolExecutor, ResourceRaiseArgs, ResourceRaiseRevokeArgs, ResourceSelfArgs, SshLeaseArgs,
-    SshRevokeArgs, SshStatusArgs, mcp_router,
+    McpToolExecutor, ResourceRaiseArgs, ResourceRaiseRevokeArgs, ResourceSelfArgs, ScopeExtendArgs,
+    ScopeSealArgs, ScopeStatusArgs, SshLeaseArgs, SshRevokeArgs, SshStatusArgs, mcp_router,
 };
 use agent_resource_broker::podraise::{
     IdentifiedPod, PodRaiseRequest, PodRaiser, PodSelfResponse, newer_owner_deny, parse_milli_cpu,
     verify_pod_raise_approval_with_lineage,
+};
+use agent_resource_broker::resource_seal::{
+    ResourceSealBroker, ScopeExtendRequest, ScopeStoreError,
 };
 use agent_resource_broker::secret_gate::SecretGateClient;
 use agent_resource_broker::signer::{
@@ -88,6 +91,9 @@ use agent_resource_core::memory_policy::{
     AutoRaiseDecision, AutoRaisePolicy, HostMemorySnapshot, SoftOverheadPolicy,
 };
 use agent_resource_core::parse_listen_addr;
+use agent_resource_core::resource_seal::{
+    ExtensionEvaluation, HostResourceSnapshot, ResourceBudget, ResourceScope, ResourceSeal,
+};
 use agent_resource_core::t3state::parse_approval_readers;
 use agent_resource_core::units::parse_size;
 
@@ -100,6 +106,7 @@ const BROKER_MAX_BODY_BYTES: usize = 256 << 10;
 const MAX_SECRET_BODY_BYTES: usize = 2 << 20;
 
 pub type HostPressureFn = Arc<dyn Fn(&str) -> Option<HostMemorySnapshot> + Send + Sync>;
+pub type HostResourceFn = Arc<dyn Fn(&str) -> Option<HostResourceSnapshot> + Send + Sync>;
 pub type ExtraMetricsFn = Arc<dyn Fn() -> String + Send + Sync>;
 pub type McpServerBuilderFn = Box<dyn FnOnce(Arc<BrokerState>) -> McpServerState + Send>;
 
@@ -109,6 +116,16 @@ pub type McpServerBuilderFn = Box<dyn FnOnce(Arc<BrokerState>) -> McpServerState
 /// `node`; the broker always fails closed on missing or zero-total snapshots.
 pub trait HostMemoryProvider: Send + Sync {
     fn host_memory_snapshot(&self, node: &str) -> Option<HostMemorySnapshot>;
+}
+
+/// Pluggable multi-dimensional host resource telemetry source (CPU, memory, storage, PSI).
+pub trait HostResourceProvider: Send + Sync {
+    fn host_resource_snapshot(&self, node: &str) -> Option<HostResourceSnapshot>;
+}
+
+/// Returns a multi-dimensional host resource provider wrapping `host_pressure`.
+pub fn default_host_resource_provider(host_pressure: HostPressureFn) -> HostResourceFn {
+    Arc::new(move |node: &str| host_pressure(node).map(HostResourceSnapshot::from_memory))
 }
 
 /// Returns a host-pressure provider that reads local `/proc/meminfo` and
@@ -131,6 +148,8 @@ pub struct BrokerExtensions {
     pub approval_backend: Option<Arc<dyn ApprovalBackend>>,
     pub approval_callback_hmac_secret_file: Option<PathBuf>,
     pub host_memory_provider: Option<Arc<dyn HostMemoryProvider>>,
+    pub host_resource_provider: Option<Arc<dyn HostResourceProvider>>,
+    pub resource_seals: Option<Arc<ResourceSealBroker>>,
     pub external_nodes: Option<Arc<dyn ExternalNodePolicy>>,
     pub secret_gate: Option<Arc<dyn SecretGateClient>>,
     pub telemetry: Option<Arc<dyn TelemetrySink>>,
@@ -166,6 +185,8 @@ pub struct BrokerState {
     pub auto_raise: AutoRaisePolicy,
     pub soft_overhead: SoftOverheadPolicy,
     pub host_pressure: HostPressureFn,
+    pub host_resource: HostResourceFn,
+    pub resource_seals: Arc<ResourceSealBroker>,
     pub extra_metrics: Option<ExtraMetricsFn>,
     pub mcp: Option<McpServerState>,
 }
@@ -225,6 +246,10 @@ pub fn broker_router_with_extensions(state: BrokerState, extra_routes: Option<Ro
         .route("/compaction/event", post(handle_telemetry_compaction))
         .route("/telemetry/choice", post(handle_telemetry_choice))
         .route("/telemetry/compaction", post(handle_telemetry_compaction))
+        .route("/scopes", get(handle_scopes_list))
+        .route("/scopes/budget", post(handle_scopes_budget))
+        .route("/scopes/seal", post(handle_scopes_seal))
+        .route("/scopes/extend", post(handle_scopes_extend))
         .layer(DefaultBodyLimit::max(BROKER_MAX_BODY_BYTES));
 
     if mount_secret_gate {
@@ -1858,6 +1883,146 @@ impl BrokerMcpExecutor {
             "grants": remaining,
         }))
     }
+
+    async fn exec_scope_status(
+        &self,
+        _ctx: &McpCallContext,
+        args: ScopeStatusArgs,
+    ) -> McpToolExecutionOutput {
+        let prefix = match args.scope {
+            Some(ref raw) => match ResourceScope::parse_path(raw) {
+                Ok(s) => Some(s),
+                Err(e) => return McpToolExecutionOutput::err("invalid_scope", e.to_string()),
+            },
+            None => None,
+        };
+        match self.state.resource_seals.list_scopes(prefix.as_ref()).await {
+            Ok(scopes) => McpToolExecutionOutput::ok(serde_json::json!({
+                "ok": true,
+                "scopes": scopes,
+            })),
+            Err(e) => scope_store_err_to_mcp(e),
+        }
+    }
+
+    async fn exec_scope_seal(
+        &self,
+        ctx: &McpCallContext,
+        args: ScopeSealArgs,
+    ) -> McpToolExecutionOutput {
+        let scope = match ResourceScope::parse_path(&args.scope) {
+            Ok(s) => s,
+            Err(e) => return McpToolExecutionOutput::err("invalid_scope", e.to_string()),
+        };
+        let now = Utc::now();
+        let actor = format!(
+            "mcp:{}:{}:{}",
+            ctx.principal.org, ctx.principal.workspace, ctx.principal.agent
+        );
+        let seal = if args.sealed {
+            ResourceSeal::sealed(args.ceiling, actor, args.reason, now)
+        } else {
+            ResourceSeal::unsealed(args.ceiling)
+        };
+        match self.state.resource_seals.seal_scope(scope, seal, now).await {
+            Ok(record) => McpToolExecutionOutput::ok(serde_json::json!({
+                "ok": true,
+                "record": record,
+            })),
+            Err(e) => scope_store_err_to_mcp(e),
+        }
+    }
+
+    async fn exec_scope_extend(
+        &self,
+        ctx: &McpCallContext,
+        args: ScopeExtendArgs,
+    ) -> McpToolExecutionOutput {
+        let scope = match ResourceScope::parse_path(&args.scope) {
+            Ok(s) => s,
+            Err(e) => return McpToolExecutionOutput::err("invalid_scope", e.to_string()),
+        };
+        let node = match ctx.principal.trust_zone {
+            TrustZone::InClusterPod => self
+                .require_verified_pod(ctx, None)
+                .await
+                .map(|id| id.caller.node)
+                .unwrap_or_default(),
+            TrustZone::InternalService | TrustZone::ExternalAgent => String::new(),
+        };
+        let host = (self.state.host_resource)(&node).unwrap_or_default();
+        let now = Utc::now();
+        let owner_approved = args.approval_id.is_some()
+            && self.state.approval_backend.is_none()
+            && self.state.approval_callback_hmac_secret_file.is_none();
+
+        match self
+            .state
+            .resource_seals
+            .extend_scope(
+                ScopeExtendRequest {
+                    scope,
+                    requested: args.requested,
+                    reason: args.reason,
+                    approval_id: args.approval_id,
+                    owner_approved,
+                },
+                &host,
+                now,
+            )
+            .await
+        {
+            Ok(outcome) => match outcome.evaluation {
+                ExtensionEvaluation::AutoGranted { .. } => {
+                    McpToolExecutionOutput::ok(serde_json::json!({
+                        "ok": true,
+                        "evaluation": outcome.evaluation,
+                        "record": outcome.record,
+                    }))
+                }
+                ExtensionEvaluation::RequiresOwnerApproval {
+                    ref code,
+                    ref reason,
+                    ..
+                } => McpToolExecutionOutput::approval_required(
+                    None,
+                    serde_json::json!({
+                        "ok": false,
+                        "code": code,
+                        "error": reason,
+                        "evaluation": outcome.evaluation,
+                        "record": outcome.record,
+                    }),
+                ),
+                ExtensionEvaluation::Denied {
+                    ref code,
+                    ref reason,
+                } => McpToolExecutionOutput::err(code, reason.clone()),
+            },
+            Err(e) => scope_store_err_to_mcp(e),
+        }
+    }
+}
+
+fn scope_store_err_to_mcp(err: ScopeStoreError) -> McpToolExecutionOutput {
+    match err {
+        ScopeStoreError::Validation(e) => {
+            McpToolExecutionOutput::err("invalid_scope", e.to_string())
+        }
+        ScopeStoreError::NotFound(m) => McpToolExecutionOutput::err("scope_not_found", m),
+        ScopeStoreError::ParentSealViolation(m) => {
+            McpToolExecutionOutput::err("parent_seal_exceeded", m)
+        }
+        ScopeStoreError::Sealed(m) => McpToolExecutionOutput::err("scope_sealed", m),
+        ScopeStoreError::Enforcer(m) => {
+            eprintln!("mcp scope enforcer error: {m}");
+            McpToolExecutionOutput::err("enforcer_error", "backend enforcer error")
+        }
+        ScopeStoreError::Backend(m) => {
+            eprintln!("mcp scope store error: {m}");
+            McpToolExecutionOutput::err("store_error", "backend store error")
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1876,6 +2041,9 @@ impl McpToolExecutor for BrokerMcpExecutor {
             McpToolCall::EgressStatus(a) => self.exec_egress_status(ctx, a).await,
             McpToolCall::EgressGrant(a) => self.exec_egress_grant(ctx, a).await,
             McpToolCall::EgressRevoke(a) => self.exec_egress_revoke(ctx, a).await,
+            McpToolCall::ScopeStatus(a) => self.exec_scope_status(ctx, a).await,
+            McpToolCall::ScopeSeal(a) => self.exec_scope_seal(ctx, a).await,
+            McpToolCall::ScopeExtend(a) => self.exec_scope_extend(ctx, a).await,
         }
     }
 }
@@ -6081,6 +6249,293 @@ async fn handle_telemetry_compaction(State(st): State<BrokerState>, body: Bytes)
     st.telemetry.record_compaction(&body)
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopesListQuery {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeBudgetBody {
+    scope: String,
+    budget: ResourceBudget,
+}
+
+fn default_rest_seal_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeSealBody {
+    scope: String,
+    #[serde(default = "default_rest_seal_true")]
+    sealed: bool,
+    ceiling: ResourceBudget,
+    reason: String,
+    #[serde(default)]
+    sealed_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeExtendBody {
+    scope: String,
+    requested: ResourceBudget,
+    reason: String,
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    approval_id: Option<String>,
+    #[serde(default)]
+    owner_approved: bool,
+}
+
+fn scope_store_err_to_api(err: ScopeStoreError) -> ApiError {
+    match err {
+        ScopeStoreError::Validation(e) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_scope", e.to_string())
+        }
+        ScopeStoreError::NotFound(m) => ApiError::new(StatusCode::NOT_FOUND, "scope_not_found", m),
+        ScopeStoreError::ParentSealViolation(m) => {
+            ApiError::new(StatusCode::FORBIDDEN, "parent_seal_exceeded", m)
+        }
+        ScopeStoreError::Sealed(m) => ApiError::new(StatusCode::FORBIDDEN, "scope_sealed", m),
+        ScopeStoreError::Enforcer(m) => {
+            eprintln!("scope enforcer error: {m}");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "enforcer_error",
+                "backend enforcer error",
+            )
+        }
+        ScopeStoreError::Backend(m) => {
+            eprintln!("scope store error: {m}");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "backend store error",
+            )
+        }
+    }
+}
+
+async fn handle_scopes_list(
+    State(st): State<BrokerState>,
+    Query(q): Query<ScopesListQuery>,
+) -> Response {
+    let prefix = match q.scope {
+        Some(ref raw) => match ResourceScope::parse_path(raw) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return ApiError::new(StatusCode::BAD_REQUEST, "invalid_scope", e.to_string())
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    match st.resource_seals.list_scopes(prefix.as_ref()).await {
+        Ok(scopes) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "scopes": scopes,
+            })),
+        )
+            .into_response(),
+        Err(e) => scope_store_err_to_api(e).into_response(),
+    }
+}
+
+async fn handle_scopes_budget(State(st): State<BrokerState>, body: Bytes) -> Response {
+    let req: ScopeBudgetBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                format!("invalid request body: {e}"),
+            )
+            .into_response();
+        }
+    };
+    let scope = match ResourceScope::parse_path(&req.scope) {
+        Ok(s) => s,
+        Err(e) => {
+            return ApiError::new(StatusCode::BAD_REQUEST, "invalid_scope", e.to_string())
+                .into_response();
+        }
+    };
+    match st
+        .resource_seals
+        .set_budget(scope, req.budget, Utc::now())
+        .await
+    {
+        Ok(record) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "record": record,
+            })),
+        )
+            .into_response(),
+        Err(e) => scope_store_err_to_api(e).into_response(),
+    }
+}
+
+async fn handle_scopes_seal(State(st): State<BrokerState>, body: Bytes) -> Response {
+    let req: ScopeSealBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                format!("invalid request body: {e}"),
+            )
+            .into_response();
+        }
+    };
+    let scope = match ResourceScope::parse_path(&req.scope) {
+        Ok(s) => s,
+        Err(e) => {
+            return ApiError::new(StatusCode::BAD_REQUEST, "invalid_scope", e.to_string())
+                .into_response();
+        }
+    };
+    let reason = req.reason.trim().to_string();
+    if reason.is_empty() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "reason must not be empty",
+        )
+        .into_response();
+    }
+    let now = Utc::now();
+    let sealed_by = req
+        .sealed_by
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "rest".to_string());
+    let seal = if req.sealed {
+        ResourceSeal::sealed(req.ceiling, sealed_by, reason, now)
+    } else {
+        ResourceSeal::unsealed(req.ceiling)
+    };
+    match st.resource_seals.seal_scope(scope, seal, now).await {
+        Ok(record) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "record": record,
+            })),
+        )
+            .into_response(),
+        Err(e) => scope_store_err_to_api(e).into_response(),
+    }
+}
+
+async fn handle_scopes_extend(State(st): State<BrokerState>, body: Bytes) -> Response {
+    let req: ScopeExtendBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                format!("invalid request body: {e}"),
+            )
+            .into_response();
+        }
+    };
+    let scope = match ResourceScope::parse_path(&req.scope) {
+        Ok(s) => s,
+        Err(e) => {
+            return ApiError::new(StatusCode::BAD_REQUEST, "invalid_scope", e.to_string())
+                .into_response();
+        }
+    };
+    if req.requested.is_empty() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "requested budget must specify at least one dimension",
+        )
+        .into_response();
+    }
+    let reason = req.reason.trim().to_string();
+    if reason.is_empty() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "reason must not be empty",
+        )
+        .into_response();
+    }
+    let node = req.node.unwrap_or_default();
+    let host = (st.host_resource)(&node).unwrap_or_default();
+    match st
+        .resource_seals
+        .extend_scope(
+            ScopeExtendRequest {
+                scope,
+                requested: req.requested,
+                reason,
+                approval_id: req.approval_id,
+                owner_approved: req.owner_approved,
+            },
+            &host,
+            Utc::now(),
+        )
+        .await
+    {
+        Ok(outcome) => match &outcome.evaluation {
+            ExtensionEvaluation::AutoGranted { .. } => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "evaluation": outcome.evaluation,
+                    "record": outcome.record,
+                })),
+            )
+                .into_response(),
+            ExtensionEvaluation::RequiresOwnerApproval { code, reason, .. } => (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "code": code,
+                    "error": reason,
+                    "evaluation": outcome.evaluation,
+                    "record": outcome.record,
+                })),
+            )
+                .into_response(),
+            ExtensionEvaluation::Denied { code, reason } => {
+                let status = if code == "parent_seal_exceeded" {
+                    StatusCode::FORBIDDEN
+                } else if code.starts_with("invalid_") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::CONFLICT
+                };
+                (
+                    status,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "code": code,
+                        "error": reason,
+                        "evaluation": outcome.evaluation,
+                        "record": outcome.record,
+                    })),
+                )
+                    .into_response()
+            }
+        },
+        Err(e) => scope_store_err_to_api(e).into_response(),
+    }
+}
+
 fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
@@ -6493,6 +6948,13 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         Some(provider) => Arc::new(move |node: &str| provider.host_memory_snapshot(node)),
         None => default_host_pressure_provider(cfg.local_node.clone()),
     };
+    let host_resource: HostResourceFn = match ext.host_resource_provider {
+        Some(provider) => Arc::new(move |node: &str| provider.host_resource_snapshot(node)),
+        None => default_host_resource_provider(host_pressure.clone()),
+    };
+    let resource_seals = ext
+        .resource_seals
+        .unwrap_or_else(|| Arc::new(ResourceSealBroker::in_memory()));
 
     let telemetry: Arc<dyn TelemetrySink> = ext
         .telemetry
@@ -6524,6 +6986,8 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         auto_raise: cfg.auto_raise,
         soft_overhead: cfg.soft_overhead,
         host_pressure,
+        host_resource,
+        resource_seals,
         extra_metrics: ext.extra_metrics,
         mcp: None,
     };

@@ -1,0 +1,1590 @@
+use std::fmt;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::cgroup::Pressure;
+use crate::memory_policy::{
+    DEFAULT_AUTO_RAISE_MAX_PSI_FULL_AVG10, DEFAULT_AUTO_RAISE_MAX_PSI_FULL_AVG60,
+    DEFAULT_AUTO_RAISE_MAX_PSI_SOME_AVG10, DEFAULT_AUTO_RAISE_MAX_PSI_SOME_AVG60,
+    DEFAULT_AUTO_RAISE_MAX_STEP_BYTES, DEFAULT_AUTO_RAISE_MAX_STEP_RATIO,
+    DEFAULT_AUTO_RAISE_MAX_SWAP_USED_RATIO, DEFAULT_AUTO_RAISE_MIN_FREE_RATIO, HostMemorySnapshot,
+};
+
+/// Maximum length of any single scope identifier component (`project_id`, `thread_id`, `task_id`).
+pub const MAX_SCOPE_IDENT_LEN: usize = 128;
+
+/// Default minimum free storage bytes ratio (15%) preserved before and after an extension.
+pub const DEFAULT_MIN_FREE_STORAGE_RATIO: f64 = 0.15;
+/// Default minimum free storage inodes ratio (10%) preserved before and after an extension.
+pub const DEFAULT_MIN_FREE_INODES_RATIO: f64 = 0.10;
+/// Default minimum free CPU ratio (15%) preserved before and after an extension.
+pub const DEFAULT_MIN_FREE_CPU_RATIO: f64 = 0.15;
+/// Default maximum single automatic storage step increase (20 GiB).
+pub const DEFAULT_AUTO_RAISE_MAX_STORAGE_STEP_BYTES: u64 = 20 << 30;
+/// Default maximum single automatic CPU step increase (4000 millicores = 4 cores).
+pub const DEFAULT_AUTO_RAISE_MAX_CPU_STEP_MILLI: u64 = 4_000;
+
+/// Hierarchical execution scope for multi-dimensional resource budgeting and sealing.
+///
+/// Canonical scope paths:
+/// - `Project` -> `project/{project_id}`
+/// - `Thread` -> `project/{project_id}/thread/{thread_id}`
+/// - `MicroTask` -> `project/{project_id}/thread/{thread_id}/task/{task_id}`
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResourceScope {
+    Project {
+        project_id: String,
+    },
+    Thread {
+        project_id: String,
+        thread_id: String,
+    },
+    MicroTask {
+        project_id: String,
+        thread_id: String,
+        task_id: String,
+    },
+}
+
+/// Errors produced while validating scopes, budgets, seals, or hierarchical bounds.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResourceSealError {
+    #[error("invalid scope identifier for {field}: {detail}")]
+    InvalidScope { field: String, detail: String },
+    #[error("invalid scope path {path:?}: {detail}")]
+    InvalidScopePath { path: String, detail: String },
+    #[error("invalid resource budget field {field}: {detail}")]
+    InvalidBudget { field: String, detail: String },
+    #[error("scope {child} is not a descendant of {parent}")]
+    NotDescendant { child: String, parent: String },
+    #[error("dimension {dimension} ({requested}) exceeds sealed ceiling ({ceiling}) on {scope}")]
+    CeilingExceeded {
+        scope: String,
+        dimension: String,
+        requested: String,
+        ceiling: String,
+    },
+}
+
+fn validate_scope_ident(field: &str, value: &str) -> Result<(), ResourceSealError> {
+    if value.is_empty() {
+        return Err(ResourceSealError::InvalidScope {
+            field: field.to_string(),
+            detail: "must not be empty".to_string(),
+        });
+    }
+    if value.len() > MAX_SCOPE_IDENT_LEN {
+        return Err(ResourceSealError::InvalidScope {
+            field: field.to_string(),
+            detail: format!("exceeds maximum length of {MAX_SCOPE_IDENT_LEN}"),
+        });
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ResourceSealError::InvalidScope {
+            field: field.to_string(),
+            detail: "must contain only ASCII [A-Za-z0-9._-] characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+impl ResourceScope {
+    pub fn project(project_id: impl Into<String>) -> Self {
+        Self::Project {
+            project_id: project_id.into(),
+        }
+    }
+
+    pub fn thread(project_id: impl Into<String>, thread_id: impl Into<String>) -> Self {
+        Self::Thread {
+            project_id: project_id.into(),
+            thread_id: thread_id.into(),
+        }
+    }
+
+    pub fn micro_task(
+        project_id: impl Into<String>,
+        thread_id: impl Into<String>,
+        task_id: impl Into<String>,
+    ) -> Self {
+        Self::MicroTask {
+            project_id: project_id.into(),
+            thread_id: thread_id.into(),
+            task_id: task_id.into(),
+        }
+    }
+
+    /// Validates all scope identifier components.
+    pub fn validate(&self) -> Result<(), ResourceSealError> {
+        match self {
+            Self::Project { project_id } => validate_scope_ident("project_id", project_id),
+            Self::Thread {
+                project_id,
+                thread_id,
+            } => {
+                validate_scope_ident("project_id", project_id)?;
+                validate_scope_ident("thread_id", thread_id)
+            }
+            Self::MicroTask {
+                project_id,
+                thread_id,
+                task_id,
+            } => {
+                validate_scope_ident("project_id", project_id)?;
+                validate_scope_ident("thread_id", thread_id)?;
+                validate_scope_ident("task_id", task_id)
+            }
+        }
+    }
+
+    /// Canonical ACL-compatible scope path.
+    pub fn path(&self) -> String {
+        match self {
+            Self::Project { project_id } => format!("project/{project_id}"),
+            Self::Thread {
+                project_id,
+                thread_id,
+            } => format!("project/{project_id}/thread/{thread_id}"),
+            Self::MicroTask {
+                project_id,
+                thread_id,
+                task_id,
+            } => format!("project/{project_id}/thread/{thread_id}/task/{task_id}"),
+        }
+    }
+
+    /// Parses a canonical scope path (`project/{p}`, `project/{p}/thread/{t}`,
+    /// `project/{p}/thread/{t}/task/{k}`).
+    pub fn parse_path(raw: &str) -> Result<Self, ResourceSealError> {
+        let trimmed = raw.trim();
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        let scope = match parts.as_slice() {
+            ["project", p] => Self::Project {
+                project_id: (*p).to_string(),
+            },
+            ["project", p, "thread", t] => Self::Thread {
+                project_id: (*p).to_string(),
+                thread_id: (*t).to_string(),
+            },
+            ["project", p, "thread", t, "task", k] => Self::MicroTask {
+                project_id: (*p).to_string(),
+                thread_id: (*t).to_string(),
+                task_id: (*k).to_string(),
+            },
+            _ => {
+                return Err(ResourceSealError::InvalidScopePath {
+                    path: raw.to_string(),
+                    detail: "expected project/{p}, project/{p}/thread/{t}, or project/{p}/thread/{t}/task/{k}"
+                        .to_string(),
+                });
+            }
+        };
+        scope.validate()?;
+        Ok(scope)
+    }
+
+    /// Returns the immediate parent scope, or `None` for top-level `Project` scopes.
+    pub fn parent(&self) -> Option<Self> {
+        match self {
+            Self::Project { .. } => None,
+            Self::Thread { project_id, .. } => Some(Self::Project {
+                project_id: project_id.clone(),
+            }),
+            Self::MicroTask {
+                project_id,
+                thread_id,
+                ..
+            } => Some(Self::Thread {
+                project_id: project_id.clone(),
+                thread_id: thread_id.clone(),
+            }),
+        }
+    }
+
+    /// Returns all ancestor scopes from immediate parent up to root `Project`.
+    pub fn ancestors(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        let mut cur = self.parent();
+        while let Some(p) = cur {
+            cur = p.parent();
+            out.push(p);
+        }
+        out
+    }
+
+    /// Returns `true` if `self` is a strict descendant of `ancestor`.
+    pub fn is_descendant_of(&self, ancestor: &Self) -> bool {
+        match (self, ancestor) {
+            (Self::Thread { project_id: cp, .. }, Self::Project { project_id: ap }) => cp == ap,
+            (Self::MicroTask { project_id: cp, .. }, Self::Project { project_id: ap }) => cp == ap,
+            (
+                Self::MicroTask {
+                    project_id: cp,
+                    thread_id: ct,
+                    ..
+                },
+                Self::Thread {
+                    project_id: ap,
+                    thread_id: at,
+                },
+            ) => cp == ap && ct == at,
+            _ => false,
+        }
+    }
+
+    pub fn project_id(&self) -> &str {
+        match self {
+            Self::Project { project_id }
+            | Self::Thread { project_id, .. }
+            | Self::MicroTask { project_id, .. } => project_id,
+        }
+    }
+
+    pub fn thread_id(&self) -> Option<&str> {
+        match self {
+            Self::Project { .. } => None,
+            Self::Thread { thread_id, .. } | Self::MicroTask { thread_id, .. } => Some(thread_id),
+        }
+    }
+
+    pub fn task_id(&self) -> Option<&str> {
+        match self {
+            Self::MicroTask { task_id, .. } => Some(task_id),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ResourceScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.path())
+    }
+}
+
+/// PSI pressure caps for a single resource dimension (CPU, memory, or I/O).
+///
+/// Each value is a percentage in `[0.0, 100.0]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressureCap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub some_avg10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub some_avg60: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub some_avg300: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_avg10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_avg60: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_avg300: Option<f64>,
+}
+
+impl PressureCap {
+    pub fn validate(&self, prefix: &str) -> Result<(), ResourceSealError> {
+        for (name, val) in [
+            ("some_avg10", self.some_avg10),
+            ("some_avg60", self.some_avg60),
+            ("some_avg300", self.some_avg300),
+            ("full_avg10", self.full_avg10),
+            ("full_avg60", self.full_avg60),
+            ("full_avg300", self.full_avg300),
+        ] {
+            if let Some(v) = val
+                && (!v.is_finite() || !(0.0..=100.0).contains(&v))
+            {
+                return Err(ResourceSealError::InvalidBudget {
+                    field: format!("{prefix}.{name}"),
+                    detail: format!("must be finite within [0.0, 100.0], got {v}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a violation description if live PSI exceeds any configured cap.
+    pub fn check_pressure(&self, some: &Pressure, full: &Pressure) -> Option<String> {
+        if let Some(cap) = self.some_avg10
+            && some.avg10 > cap
+        {
+            return Some(format!("some.avg10 {:.2}% > cap {:.2}%", some.avg10, cap));
+        }
+        if let Some(cap) = self.some_avg60
+            && some.avg60 > cap
+        {
+            return Some(format!("some.avg60 {:.2}% > cap {:.2}%", some.avg60, cap));
+        }
+        if let Some(cap) = self.some_avg300
+            && some.avg300 > cap
+        {
+            return Some(format!("some.avg300 {:.2}% > cap {:.2}%", some.avg300, cap));
+        }
+        if let Some(cap) = self.full_avg10
+            && full.avg10 > cap
+        {
+            return Some(format!("full.avg10 {:.2}% > cap {:.2}%", full.avg10, cap));
+        }
+        if let Some(cap) = self.full_avg60
+            && full.avg60 > cap
+        {
+            return Some(format!("full.avg60 {:.2}% > cap {:.2}%", full.avg60, cap));
+        }
+        if let Some(cap) = self.full_avg300
+            && full.avg300 > cap
+        {
+            return Some(format!("full.avg300 {:.2}% > cap {:.2}%", full.avg300, cap));
+        }
+        None
+    }
+
+    /// Ensures every specified cap in `self` is at least as strict (`<=`) as `parent`.
+    pub fn validate_within_parent(
+        &self,
+        parent: &Self,
+        scope_path: &str,
+        prefix: &str,
+    ) -> Result<(), ResourceSealError> {
+        for (name, child_v, parent_v) in [
+            ("some_avg10", self.some_avg10, parent.some_avg10),
+            ("some_avg60", self.some_avg60, parent.some_avg60),
+            ("some_avg300", self.some_avg300, parent.some_avg300),
+            ("full_avg10", self.full_avg10, parent.full_avg10),
+            ("full_avg60", self.full_avg60, parent.full_avg60),
+            ("full_avg300", self.full_avg300, parent.full_avg300),
+        ] {
+            if let (Some(c), Some(p)) = (child_v, parent_v)
+                && c > p
+            {
+                return Err(ResourceSealError::CeilingExceeded {
+                    scope: scope_path.to_string(),
+                    dimension: format!("{prefix}.{name}"),
+                    requested: format!("{c:.2}%"),
+                    ceiling: format!("{p:.2}%"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Multi-dimensional PSI pressure thresholds covering CPU, memory, and I/O.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressureThresholds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<PressureCap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<PressureCap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io: Option<PressureCap>,
+}
+
+impl PressureThresholds {
+    pub fn conservative_default() -> Self {
+        Self {
+            cpu: Some(PressureCap {
+                some_avg10: Some(25.0),
+                some_avg60: Some(20.0),
+                some_avg300: Some(15.0),
+                full_avg10: Some(10.0),
+                full_avg60: Some(5.0),
+                full_avg300: Some(5.0),
+            }),
+            memory: Some(PressureCap {
+                some_avg10: Some(DEFAULT_AUTO_RAISE_MAX_PSI_SOME_AVG10),
+                some_avg60: Some(DEFAULT_AUTO_RAISE_MAX_PSI_SOME_AVG60),
+                some_avg300: Some(5.0),
+                full_avg10: Some(DEFAULT_AUTO_RAISE_MAX_PSI_FULL_AVG10),
+                full_avg60: Some(DEFAULT_AUTO_RAISE_MAX_PSI_FULL_AVG60),
+                full_avg300: Some(1.0),
+            }),
+            io: Some(PressureCap {
+                some_avg10: Some(20.0),
+                some_avg60: Some(15.0),
+                some_avg300: Some(10.0),
+                full_avg10: Some(10.0),
+                full_avg60: Some(5.0),
+                full_avg300: Some(5.0),
+            }),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ResourceSealError> {
+        if let Some(ref cpu) = self.cpu {
+            cpu.validate("pressure.cpu")?;
+        }
+        if let Some(ref mem) = self.memory {
+            mem.validate("pressure.memory")?;
+        }
+        if let Some(ref io) = self.io {
+            io.validate("pressure.io")?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_within_parent(
+        &self,
+        parent: &Self,
+        scope_path: &str,
+    ) -> Result<(), ResourceSealError> {
+        if let (Some(c), Some(p)) = (&self.cpu, &parent.cpu) {
+            c.validate_within_parent(p, scope_path, "pressure.cpu")?;
+        }
+        if let (Some(c), Some(p)) = (&self.memory, &parent.memory) {
+            c.validate_within_parent(p, scope_path, "pressure.memory")?;
+        }
+        if let (Some(c), Some(p)) = (&self.io, &parent.io) {
+            c.validate_within_parent(p, scope_path, "pressure.io")?;
+        }
+        Ok(())
+    }
+}
+
+/// Multi-dimensional resource budget across CPU, memory, disk/SSD/storage, I/O, and PSI.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceBudget {
+    /// CPU quota ceiling in millicores (1000 = 1 full core).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_milli: Option<u64>,
+    /// Optional cgroup v2 `cpu.weight` in `[1, 10000]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<u64>,
+    /// Soft memory throttling boundary (`memory.high`) in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_high_bytes: Option<u64>,
+    /// Hard memory ceiling (`memory.max`) in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max_bytes: Option<u64>,
+    /// Optional swap ceiling (`memory.swap.max`) in bytes (`Some(0)` disables swap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_max_bytes: Option<u64>,
+    /// Disk / SSD space quota in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_bytes: Option<u64>,
+    /// Disk / SSD inode quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_inodes: Option<u64>,
+    /// Block I/O read bandwidth cap in bytes per second (`io.max` `rbps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_read_bps: Option<u64>,
+    /// Block I/O write bandwidth cap in bytes per second (`io.max` `wbps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_write_bps: Option<u64>,
+    /// Block I/O read operations per second cap (`io.max` `riops`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_read_iops: Option<u64>,
+    /// Block I/O write operations per second cap (`io.max` `wiops`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_write_iops: Option<u64>,
+    /// Optional PSI pressure caps for CPU, memory, and I/O.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<PressureThresholds>,
+}
+
+impl ResourceBudget {
+    /// Returns `true` if no dimension is configured.
+    pub fn is_empty(&self) -> bool {
+        self.cpu_milli.is_none()
+            && self.cpu_weight.is_none()
+            && self.memory_high_bytes.is_none()
+            && self.memory_max_bytes.is_none()
+            && self.swap_max_bytes.is_none()
+            && self.storage_bytes.is_none()
+            && self.storage_inodes.is_none()
+            && self.io_read_bps.is_none()
+            && self.io_write_bps.is_none()
+            && self.io_read_iops.is_none()
+            && self.io_write_iops.is_none()
+            && self.pressure.is_none()
+    }
+
+    /// Validates internal invariants across all configured dimensions.
+    pub fn validate(&self) -> Result<(), ResourceSealError> {
+        if let Some(0) = self.cpu_milli {
+            return Err(ResourceSealError::InvalidBudget {
+                field: "cpu_milli".to_string(),
+                detail: "must be greater than zero".to_string(),
+            });
+        }
+        if let Some(w) = self.cpu_weight
+            && !(1..=10_000).contains(&w)
+        {
+            return Err(ResourceSealError::InvalidBudget {
+                field: "cpu_weight".to_string(),
+                detail: format!("must be within [1, 10000], got {w}"),
+            });
+        }
+        if let Some(0) = self.memory_high_bytes {
+            return Err(ResourceSealError::InvalidBudget {
+                field: "memory_high_bytes".to_string(),
+                detail: "must be greater than zero".to_string(),
+            });
+        }
+        if let Some(0) = self.memory_max_bytes {
+            return Err(ResourceSealError::InvalidBudget {
+                field: "memory_max_bytes".to_string(),
+                detail: "must be greater than zero".to_string(),
+            });
+        }
+        if let (Some(high), Some(max)) = (self.memory_high_bytes, self.memory_max_bytes)
+            && high > max
+        {
+            return Err(ResourceSealError::InvalidBudget {
+                field: "memory_high_bytes".to_string(),
+                detail: format!("memory_high_bytes ({high}) must be <= memory_max_bytes ({max})"),
+            });
+        }
+        for (name, val) in [
+            ("storage_bytes", self.storage_bytes),
+            ("storage_inodes", self.storage_inodes),
+            ("io_read_bps", self.io_read_bps),
+            ("io_write_bps", self.io_write_bps),
+            ("io_read_iops", self.io_read_iops),
+            ("io_write_iops", self.io_write_iops),
+        ] {
+            if let Some(0) = val {
+                return Err(ResourceSealError::InvalidBudget {
+                    field: name.to_string(),
+                    detail: "must be greater than zero".to_string(),
+                });
+            }
+        }
+        if let Some(ref pressure) = self.pressure {
+            pressure.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Merges a partial requested budget onto `self`, keeping existing values for `None` fields.
+    pub fn merged_with(&self, requested: &Self) -> Self {
+        Self {
+            cpu_milli: requested.cpu_milli.or(self.cpu_milli),
+            cpu_weight: requested.cpu_weight.or(self.cpu_weight),
+            memory_high_bytes: requested.memory_high_bytes.or(self.memory_high_bytes),
+            memory_max_bytes: requested.memory_max_bytes.or(self.memory_max_bytes),
+            swap_max_bytes: requested.swap_max_bytes.or(self.swap_max_bytes),
+            storage_bytes: requested.storage_bytes.or(self.storage_bytes),
+            storage_inodes: requested.storage_inodes.or(self.storage_inodes),
+            io_read_bps: requested.io_read_bps.or(self.io_read_bps),
+            io_write_bps: requested.io_write_bps.or(self.io_write_bps),
+            io_read_iops: requested.io_read_iops.or(self.io_read_iops),
+            io_write_iops: requested.io_write_iops.or(self.io_write_iops),
+            pressure: requested.pressure.or(self.pressure),
+        }
+    }
+}
+
+/// Seal state for a resource scope.
+///
+/// When `sealed` is `true`, no child scope or extension may exceed `ceiling` across
+/// any configured dimension.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceSeal {
+    pub sealed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_reason: Option<String>,
+    pub ceiling: ResourceBudget,
+}
+
+impl ResourceSeal {
+    pub fn sealed(
+        ceiling: ResourceBudget,
+        sealed_by: impl Into<String>,
+        seal_reason: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            sealed: true,
+            sealed_at: Some(now),
+            sealed_by: Some(sealed_by.into()),
+            seal_reason: Some(seal_reason.into()),
+            ceiling,
+        }
+    }
+
+    pub fn unsealed(ceiling: ResourceBudget) -> Self {
+        Self {
+            sealed: false,
+            sealed_at: None,
+            sealed_by: None,
+            seal_reason: None,
+            ceiling,
+        }
+    }
+}
+
+/// Live host resource snapshot extending memory/PSI with CPU, disk/SSD storage,
+/// inodes, and CPU/I/O PSI pressure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostResourceSnapshot {
+    pub memory: HostMemorySnapshot,
+    #[serde(default)]
+    pub cpu_total_milli: u64,
+    #[serde(default)]
+    pub cpu_available_milli: u64,
+    #[serde(default)]
+    pub cpu_psi_some: Pressure,
+    #[serde(default)]
+    pub cpu_psi_full: Pressure,
+    #[serde(default)]
+    pub cpu_psi_available: bool,
+    #[serde(default)]
+    pub storage_total_bytes: u64,
+    #[serde(default)]
+    pub storage_available_bytes: u64,
+    #[serde(default)]
+    pub storage_total_inodes: u64,
+    #[serde(default)]
+    pub storage_available_inodes: u64,
+    #[serde(default)]
+    pub io_psi_some: Pressure,
+    #[serde(default)]
+    pub io_psi_full: Pressure,
+    #[serde(default)]
+    pub io_psi_available: bool,
+}
+
+impl HostResourceSnapshot {
+    pub fn from_memory(memory: HostMemorySnapshot) -> Self {
+        Self {
+            memory,
+            ..Self::default()
+        }
+    }
+
+    pub fn storage_available_ratio(&self) -> f64 {
+        if self.storage_total_bytes == 0 {
+            return 0.0;
+        }
+        (self.storage_available_bytes as f64 / self.storage_total_bytes as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn storage_available_ratio_after(&self, delta_bytes: u64) -> f64 {
+        if self.storage_total_bytes == 0 {
+            return 0.0;
+        }
+        let projected = self.storage_available_bytes.saturating_sub(delta_bytes);
+        (projected as f64 / self.storage_total_bytes as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn inodes_available_ratio(&self) -> f64 {
+        if self.storage_total_inodes == 0 {
+            return 0.0;
+        }
+        (self.storage_available_inodes as f64 / self.storage_total_inodes as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn inodes_available_ratio_after(&self, delta_inodes: u64) -> f64 {
+        if self.storage_total_inodes == 0 {
+            return 0.0;
+        }
+        let projected = self.storage_available_inodes.saturating_sub(delta_inodes);
+        (projected as f64 / self.storage_total_inodes as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn cpu_available_ratio(&self) -> f64 {
+        if self.cpu_total_milli == 0 {
+            return 0.0;
+        }
+        (self.cpu_available_milli as f64 / self.cpu_total_milli as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn cpu_available_ratio_after(&self, delta_milli: u64) -> f64 {
+        if self.cpu_total_milli == 0 {
+            return 0.0;
+        }
+        let projected = self.cpu_available_milli.saturating_sub(delta_milli);
+        (projected as f64 / self.cpu_total_milli as f64).clamp(0.0, 1.0)
+    }
+
+    /// Reads local host memory, CPU/memory/I/O PSI, and `statvfs` storage metrics for `storage_path`.
+    pub fn read_local_for_path(storage_path: &Path) -> Result<Self, String> {
+        let memory = HostMemorySnapshot::read_local()?;
+        let mut snap = Self::from_memory(memory);
+
+        if let Some((some, full)) = parse_psi_file(Path::new("/proc/pressure/cpu")) {
+            snap.cpu_psi_some = some;
+            snap.cpu_psi_full = full;
+            snap.cpu_psi_available = true;
+        }
+        if let Some((some, full)) = parse_psi_file(Path::new("/proc/pressure/io")) {
+            snap.io_psi_some = some;
+            snap.io_psi_full = full;
+            snap.io_psi_available = true;
+        }
+
+        #[cfg(unix)]
+        if let Ok((total_b, avail_b, total_i, avail_i)) = read_statvfs(storage_path) {
+            snap.storage_total_bytes = total_b;
+            snap.storage_available_bytes = avail_b;
+            snap.storage_total_inodes = total_i;
+            snap.storage_available_inodes = avail_i;
+        }
+
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u64)
+            .unwrap_or(0);
+        if cores > 0 {
+            snap.cpu_total_milli = cores.saturating_mul(1_000);
+            snap.cpu_available_milli = snap.cpu_total_milli;
+        }
+
+        Ok(snap)
+    }
+}
+
+fn parse_psi_file(path: &Path) -> Option<(Pressure, Pressure)> {
+    let f = File::open(path).ok()?;
+    let mut some: Option<Pressure> = None;
+    let mut full: Option<Pressure> = None;
+    for line_res in BufReader::new(f).lines() {
+        let line = line_res.ok()?;
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let mut p = Pressure::default();
+        let mut saw_10 = false;
+        let mut saw_60 = false;
+        for kv in &parts[1..] {
+            let (k, v) = kv.split_once('=')?;
+            match k {
+                "avg10" => {
+                    let val: f64 = v.parse().ok()?;
+                    if !val.is_finite() || val < 0.0 {
+                        return None;
+                    }
+                    p.avg10 = val;
+                    saw_10 = true;
+                }
+                "avg60" => {
+                    let val: f64 = v.parse().ok()?;
+                    if !val.is_finite() || val < 0.0 {
+                        return None;
+                    }
+                    p.avg60 = val;
+                    saw_60 = true;
+                }
+                "avg300" => {
+                    let val: f64 = v.parse().ok()?;
+                    if !val.is_finite() || val < 0.0 {
+                        return None;
+                    }
+                    p.avg300 = val;
+                }
+                "total" => {
+                    p.total = v.parse().ok()?;
+                }
+                _ => return None,
+            }
+        }
+        if !saw_10 || !saw_60 {
+            return None;
+        }
+        match parts[0] {
+            "some" => some = Some(p),
+            "full" => full = Some(p),
+            _ => return None,
+        }
+    }
+    // Note: `/proc/pressure/cpu` on older kernels may omit `full`; accept `some` alone for CPU.
+    let s = some?;
+    Some((s, full.unwrap_or_default()))
+}
+
+#[cfg(unix)]
+fn read_statvfs(path: &Path) -> Result<(u64, u64, u64, u64), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("path contains interior NUL: {}", path.display()))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(format!(
+            "statvfs({}): {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let total_bytes = stat.f_blocks.saturating_mul(frsize);
+    let avail_bytes = stat.f_bavail.saturating_mul(frsize);
+    let total_inodes = stat.f_files;
+    let avail_inodes = stat.f_favail;
+    Ok((total_bytes, avail_bytes, total_inodes, avail_inodes))
+}
+
+/// Policy controlling automatic vs owner-approved multi-dimensional resource extensions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionHeadroomPolicy {
+    pub min_free_memory_ratio: f64,
+    pub max_swap_used_ratio: f64,
+    pub min_free_storage_ratio: f64,
+    pub min_free_inodes_ratio: f64,
+    pub min_free_cpu_ratio: f64,
+    pub pressure_thresholds: PressureThresholds,
+    pub require_memory_psi: bool,
+    pub require_io_psi: bool,
+    pub require_cpu_psi: bool,
+    pub auto_raise_max_step_ratio: f64,
+    pub auto_raise_max_memory_step_bytes: u64,
+    pub auto_raise_max_storage_step_bytes: u64,
+    pub auto_raise_max_cpu_step_milli: u64,
+}
+
+impl Default for ExtensionHeadroomPolicy {
+    fn default() -> Self {
+        Self {
+            min_free_memory_ratio: DEFAULT_AUTO_RAISE_MIN_FREE_RATIO,
+            max_swap_used_ratio: DEFAULT_AUTO_RAISE_MAX_SWAP_USED_RATIO,
+            min_free_storage_ratio: DEFAULT_MIN_FREE_STORAGE_RATIO,
+            min_free_inodes_ratio: DEFAULT_MIN_FREE_INODES_RATIO,
+            min_free_cpu_ratio: DEFAULT_MIN_FREE_CPU_RATIO,
+            pressure_thresholds: PressureThresholds::conservative_default(),
+            require_memory_psi: true,
+            require_io_psi: false,
+            require_cpu_psi: false,
+            auto_raise_max_step_ratio: DEFAULT_AUTO_RAISE_MAX_STEP_RATIO,
+            auto_raise_max_memory_step_bytes: DEFAULT_AUTO_RAISE_MAX_STEP_BYTES,
+            auto_raise_max_storage_step_bytes: DEFAULT_AUTO_RAISE_MAX_STORAGE_STEP_BYTES,
+            auto_raise_max_cpu_step_milli: DEFAULT_AUTO_RAISE_MAX_CPU_STEP_MILLI,
+        }
+    }
+}
+
+/// Deterministic outcome of evaluating a multi-dimensional resource extension request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ExtensionEvaluation {
+    AutoGranted {
+        new_budget: ResourceBudget,
+        reason: String,
+    },
+    RequiresOwnerApproval {
+        code: String,
+        reason: String,
+        target_budget: ResourceBudget,
+    },
+    Denied {
+        code: String,
+        reason: String,
+    },
+}
+
+/// Checks that `budget` does not exceed `ceiling` across any configured dimension.
+pub fn validate_budget_within_ceiling(
+    scope_path: &str,
+    budget: &ResourceBudget,
+    ceiling: &ResourceBudget,
+) -> Result<(), ResourceSealError> {
+    budget.validate()?;
+    ceiling.validate()?;
+
+    let check_u64 =
+        |dim: &str, req: Option<u64>, cap: Option<u64>| -> Result<(), ResourceSealError> {
+            if let (Some(r), Some(c)) = (req, cap)
+                && r > c
+            {
+                return Err(ResourceSealError::CeilingExceeded {
+                    scope: scope_path.to_string(),
+                    dimension: dim.to_string(),
+                    requested: r.to_string(),
+                    ceiling: c.to_string(),
+                });
+            }
+            Ok(())
+        };
+
+    check_u64("cpu_milli", budget.cpu_milli, ceiling.cpu_milli)?;
+    check_u64("cpu_weight", budget.cpu_weight, ceiling.cpu_weight)?;
+    check_u64(
+        "memory_high_bytes",
+        budget.memory_high_bytes,
+        ceiling.memory_high_bytes,
+    )?;
+    check_u64(
+        "memory_max_bytes",
+        budget.memory_max_bytes,
+        ceiling.memory_max_bytes,
+    )?;
+    // Also ensure child's memory_high_bytes never exceeds parent's memory_max_bytes.
+    check_u64(
+        "memory_high_bytes",
+        budget.memory_high_bytes,
+        ceiling.memory_max_bytes,
+    )?;
+    check_u64(
+        "swap_max_bytes",
+        budget.swap_max_bytes,
+        ceiling.swap_max_bytes,
+    )?;
+    check_u64("storage_bytes", budget.storage_bytes, ceiling.storage_bytes)?;
+    check_u64(
+        "storage_inodes",
+        budget.storage_inodes,
+        ceiling.storage_inodes,
+    )?;
+    check_u64("io_read_bps", budget.io_read_bps, ceiling.io_read_bps)?;
+    check_u64("io_write_bps", budget.io_write_bps, ceiling.io_write_bps)?;
+    check_u64("io_read_iops", budget.io_read_iops, ceiling.io_read_iops)?;
+    check_u64("io_write_iops", budget.io_write_iops, ceiling.io_write_iops)?;
+
+    if let (Some(child_p), Some(parent_p)) = (&budget.pressure, &ceiling.pressure) {
+        child_p.validate_within_parent(parent_p, scope_path)?;
+    }
+
+    Ok(())
+}
+
+/// Validates that a child scope's budget stays within its ancestor's sealed ceiling
+/// across all dimensions (CPU, memory, storage bytes/inodes, I/O bandwidth/IOPS, PSI).
+pub fn validate_child_within_parent(
+    child_scope: &ResourceScope,
+    child_budget: &ResourceBudget,
+    parent_scope: &ResourceScope,
+    parent_seal: &ResourceSeal,
+) -> Result<(), ResourceSealError> {
+    child_scope.validate()?;
+    parent_scope.validate()?;
+    child_budget.validate()?;
+    parent_seal.ceiling.validate()?;
+
+    if !child_scope.is_descendant_of(parent_scope) {
+        return Err(ResourceSealError::NotDescendant {
+            child: child_scope.path(),
+            parent: parent_scope.path(),
+        });
+    }
+
+    if !parent_seal.sealed {
+        return Ok(());
+    }
+
+    validate_budget_within_ceiling(&parent_scope.path(), child_budget, &parent_seal.ceiling)
+}
+
+fn exceeds_step_ratio(current: Option<u64>, requested: u64, ratio: f64) -> bool {
+    match current {
+        Some(cur) if cur > 0 => {
+            let max_next = ((cur as f64) * ratio).floor() as u64;
+            requested > max_next
+        }
+        _ => false,
+    }
+}
+
+/// Evaluates a multi-dimensional extension request against:
+/// 1. Parent/ancestor sealed ceilings (hard fail-closed; never overridable on child).
+/// 2. Live host headroom and CPU/memory/I/O PSI pressure.
+/// 3. The scope's own seal and automatic step limits (requiring owner approval when exceeded).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_extension_against_seal_and_headroom(
+    scope: &ResourceScope,
+    current_budget: &ResourceBudget,
+    requested_budget: &ResourceBudget,
+    self_seal: Option<&ResourceSeal>,
+    ancestor_seals: &[(ResourceScope, ResourceSeal)],
+    host: &HostResourceSnapshot,
+    policy: &ExtensionHeadroomPolicy,
+    owner_approved: bool,
+) -> ExtensionEvaluation {
+    if let Err(e) = scope.validate() {
+        return ExtensionEvaluation::Denied {
+            code: "invalid_scope".to_string(),
+            reason: e.to_string(),
+        };
+    }
+
+    let effective = current_budget.merged_with(requested_budget);
+    if let Err(e) = effective.validate() {
+        return ExtensionEvaluation::Denied {
+            code: "invalid_budget".to_string(),
+            reason: e.to_string(),
+        };
+    }
+
+    // 1. Ancestor sealed ceilings are absolute and fail closed.
+    for (ancestor_scope, ancestor_seal) in ancestor_seals {
+        if let Err(e) =
+            validate_child_within_parent(scope, &effective, ancestor_scope, ancestor_seal)
+        {
+            return ExtensionEvaluation::Denied {
+                code: "parent_seal_exceeded".to_string(),
+                reason: e.to_string(),
+            };
+        }
+    }
+
+    // Compute positive deltas across dimensions.
+    let delta_mem = effective
+        .memory_max_bytes
+        .unwrap_or(0)
+        .saturating_sub(current_budget.memory_max_bytes.unwrap_or(0));
+    let delta_storage = effective
+        .storage_bytes
+        .unwrap_or(0)
+        .saturating_sub(current_budget.storage_bytes.unwrap_or(0));
+    let delta_inodes = effective
+        .storage_inodes
+        .unwrap_or(0)
+        .saturating_sub(current_budget.storage_inodes.unwrap_or(0));
+    let delta_cpu = effective
+        .cpu_milli
+        .unwrap_or(0)
+        .saturating_sub(current_budget.cpu_milli.unwrap_or(0));
+    let io_increasing = effective.io_read_bps.unwrap_or(0)
+        > current_budget.io_read_bps.unwrap_or(0)
+        || effective.io_write_bps.unwrap_or(0) > current_budget.io_write_bps.unwrap_or(0)
+        || effective.io_read_iops.unwrap_or(0) > current_budget.io_read_iops.unwrap_or(0)
+        || effective.io_write_iops.unwrap_or(0) > current_budget.io_write_iops.unwrap_or(0);
+
+    // 2. Live host headroom & PSI checks.
+    if delta_mem > 0 {
+        if host.memory.total_bytes == 0 {
+            return ExtensionEvaluation::Denied {
+                code: "host_memory_unknown".to_string(),
+                reason: "host memory telemetry unavailable; failing closed".to_string(),
+            };
+        }
+        if policy.require_memory_psi && !host.memory.psi_available {
+            return ExtensionEvaluation::Denied {
+                code: "host_memory_psi_unavailable".to_string(),
+                reason: "host memory PSI telemetry unavailable; failing closed".to_string(),
+            };
+        }
+        let avail = host.memory.available_ratio();
+        if avail < policy.min_free_memory_ratio {
+            return ExtensionEvaluation::Denied {
+                code: "host_memory_pressure".to_string(),
+                reason: format!(
+                    "host available RAM {:.1}% is below {:.1}% safety floor",
+                    avail * 100.0,
+                    policy.min_free_memory_ratio * 100.0
+                ),
+            };
+        }
+        let projected = host.memory.available_ratio_after(delta_mem);
+        if projected < policy.min_free_memory_ratio {
+            return ExtensionEvaluation::Denied {
+                code: "host_memory_headroom_insufficient".to_string(),
+                reason: format!(
+                    "granting +{delta_mem} B would drop host available RAM from {:.1}% to {:.1}% (below {:.1}% floor)",
+                    avail * 100.0,
+                    projected * 100.0,
+                    policy.min_free_memory_ratio * 100.0
+                ),
+            };
+        }
+        let swap_used = host.memory.swap_used_ratio();
+        if host.memory.swap_total_bytes > 0 && swap_used > policy.max_swap_used_ratio {
+            return ExtensionEvaluation::Denied {
+                code: "host_swap_pressure".to_string(),
+                reason: format!(
+                    "host swap usage {:.1}% exceeds {:.1}% threshold",
+                    swap_used * 100.0,
+                    policy.max_swap_used_ratio * 100.0
+                ),
+            };
+        }
+        if host.memory.psi_available
+            && let Some(ref cap) = policy.pressure_thresholds.memory
+            && let Some(detail) = cap.check_pressure(&host.memory.psi_some, &host.memory.psi_full)
+        {
+            return ExtensionEvaluation::Denied {
+                code: "host_memory_psi_pressure".to_string(),
+                reason: format!("host memory PSI elevated ({detail})"),
+            };
+        }
+    }
+
+    if delta_storage > 0 {
+        if host.storage_total_bytes == 0 {
+            return ExtensionEvaluation::Denied {
+                code: "host_storage_unknown".to_string(),
+                reason: "host storage telemetry unavailable; failing closed".to_string(),
+            };
+        }
+        let avail = host.storage_available_ratio();
+        if avail < policy.min_free_storage_ratio {
+            return ExtensionEvaluation::Denied {
+                code: "host_storage_pressure".to_string(),
+                reason: format!(
+                    "host available storage {:.1}% is below {:.1}% safety floor",
+                    avail * 100.0,
+                    policy.min_free_storage_ratio * 100.0
+                ),
+            };
+        }
+        let projected = host.storage_available_ratio_after(delta_storage);
+        if projected < policy.min_free_storage_ratio {
+            return ExtensionEvaluation::Denied {
+                code: "host_storage_headroom_insufficient".to_string(),
+                reason: format!(
+                    "granting +{delta_storage} B storage would drop free space from {:.1}% to {:.1}% (below {:.1}% floor)",
+                    avail * 100.0,
+                    projected * 100.0,
+                    policy.min_free_storage_ratio * 100.0
+                ),
+            };
+        }
+    }
+
+    if delta_inodes > 0 {
+        if host.storage_total_inodes == 0 {
+            return ExtensionEvaluation::Denied {
+                code: "host_inodes_unknown".to_string(),
+                reason: "host inode telemetry unavailable; failing closed".to_string(),
+            };
+        }
+        let avail = host.inodes_available_ratio();
+        if avail < policy.min_free_inodes_ratio {
+            return ExtensionEvaluation::Denied {
+                code: "host_inodes_pressure".to_string(),
+                reason: format!(
+                    "host available inodes {:.1}% is below {:.1}% safety floor",
+                    avail * 100.0,
+                    policy.min_free_inodes_ratio * 100.0
+                ),
+            };
+        }
+        let projected = host.inodes_available_ratio_after(delta_inodes);
+        if projected < policy.min_free_inodes_ratio {
+            return ExtensionEvaluation::Denied {
+                code: "host_inodes_headroom_insufficient".to_string(),
+                reason: format!(
+                    "granting +{delta_inodes} inodes would drop free inodes from {:.1}% to {:.1}% (below {:.1}% floor)",
+                    avail * 100.0,
+                    projected * 100.0,
+                    policy.min_free_inodes_ratio * 100.0
+                ),
+            };
+        }
+    }
+
+    if delta_storage > 0 || delta_inodes > 0 || io_increasing {
+        if policy.require_io_psi && !host.io_psi_available {
+            return ExtensionEvaluation::Denied {
+                code: "host_io_psi_unavailable".to_string(),
+                reason: "host I/O PSI telemetry unavailable; failing closed".to_string(),
+            };
+        }
+        if host.io_psi_available
+            && let Some(ref cap) = policy.pressure_thresholds.io
+            && let Some(detail) = cap.check_pressure(&host.io_psi_some, &host.io_psi_full)
+        {
+            return ExtensionEvaluation::Denied {
+                code: "host_io_psi_pressure".to_string(),
+                reason: format!("host I/O PSI elevated ({detail})"),
+            };
+        }
+    }
+
+    if delta_cpu > 0 {
+        if host.cpu_total_milli > 0 {
+            let avail = host.cpu_available_ratio();
+            if avail < policy.min_free_cpu_ratio {
+                return ExtensionEvaluation::Denied {
+                    code: "host_cpu_pressure".to_string(),
+                    reason: format!(
+                        "host available CPU {:.1}% is below {:.1}% safety floor",
+                        avail * 100.0,
+                        policy.min_free_cpu_ratio * 100.0
+                    ),
+                };
+            }
+            let projected = host.cpu_available_ratio_after(delta_cpu);
+            if projected < policy.min_free_cpu_ratio {
+                return ExtensionEvaluation::Denied {
+                    code: "host_cpu_headroom_insufficient".to_string(),
+                    reason: format!(
+                        "granting +{delta_cpu}m CPU would drop free CPU from {:.1}% to {:.1}% (below {:.1}% floor)",
+                        avail * 100.0,
+                        projected * 100.0,
+                        policy.min_free_cpu_ratio * 100.0
+                    ),
+                };
+            }
+        }
+        if policy.require_cpu_psi && !host.cpu_psi_available {
+            return ExtensionEvaluation::Denied {
+                code: "host_cpu_psi_unavailable".to_string(),
+                reason: "host CPU PSI telemetry unavailable; failing closed".to_string(),
+            };
+        }
+        if host.cpu_psi_available
+            && let Some(ref cap) = policy.pressure_thresholds.cpu
+            && let Some(detail) = cap.check_pressure(&host.cpu_psi_some, &host.cpu_psi_full)
+        {
+            return ExtensionEvaluation::Denied {
+                code: "host_cpu_psi_pressure".to_string(),
+                reason: format!("host CPU PSI elevated ({detail})"),
+            };
+        }
+    }
+
+    // 3. Check scope's own seal: exceeding a sealed ceiling requires explicit owner approval.
+    if let Some(seal) = self_seal
+        && seal.sealed
+        && let Err(e) = validate_budget_within_ceiling(&scope.path(), &effective, &seal.ceiling)
+        && !owner_approved
+    {
+        return ExtensionEvaluation::RequiresOwnerApproval {
+            code: "scope_sealed".to_string(),
+            reason: format!(
+                "requested extension exceeds sealed ceiling on {}: {e}",
+                scope.path()
+            ),
+            target_budget: effective,
+        };
+    }
+
+    // 4. Check automatic step limits (require owner approval if exceeded).
+    if !owner_approved {
+        if delta_mem > policy.auto_raise_max_memory_step_bytes
+            || effective.memory_max_bytes.is_some_and(|m| {
+                exceeds_step_ratio(
+                    current_budget.memory_max_bytes,
+                    m,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+        {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "memory_step_exceeds_auto_limit".to_string(),
+                reason: format!(
+                    "requested memory increase (+{delta_mem} B) exceeds automatic step policy"
+                ),
+                target_budget: effective,
+            };
+        }
+        if delta_storage > policy.auto_raise_max_storage_step_bytes
+            || effective.storage_bytes.is_some_and(|s| {
+                exceeds_step_ratio(
+                    current_budget.storage_bytes,
+                    s,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+        {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "storage_step_exceeds_auto_limit".to_string(),
+                reason: format!(
+                    "requested storage increase (+{delta_storage} B) exceeds automatic step policy"
+                ),
+                target_budget: effective,
+            };
+        }
+        if delta_cpu > policy.auto_raise_max_cpu_step_milli
+            || effective.cpu_milli.is_some_and(|c| {
+                exceeds_step_ratio(
+                    current_budget.cpu_milli,
+                    c,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+        {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "cpu_step_exceeds_auto_limit".to_string(),
+                reason: format!(
+                    "requested CPU increase (+{delta_cpu}m) exceeds automatic step policy"
+                ),
+                target_budget: effective,
+            };
+        }
+    }
+
+    ExtensionEvaluation::AutoGranted {
+        new_budget: effective,
+        reason: if owner_approved {
+            "owner-approved extension within parent ceilings and host headroom".to_string()
+        } else {
+            "automatic extension within sealed ceilings and host headroom".to_string()
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    fn calm_host() -> HostResourceSnapshot {
+        HostResourceSnapshot {
+            memory: HostMemorySnapshot {
+                total_bytes: 128 * GIB,
+                available_bytes: 80 * GIB,
+                swap_total_bytes: 16 * GIB,
+                swap_free_bytes: 15 * GIB,
+                psi_some: Pressure {
+                    avg10: 0.2,
+                    avg60: 0.1,
+                    avg300: 0.05,
+                    total: 100,
+                },
+                psi_full: Pressure::default(),
+                psi_available: true,
+            },
+            cpu_total_milli: 32_000,
+            cpu_available_milli: 24_000,
+            cpu_psi_some: Pressure {
+                avg10: 1.0,
+                avg60: 0.5,
+                avg300: 0.2,
+                total: 50,
+            },
+            cpu_psi_full: Pressure::default(),
+            cpu_psi_available: true,
+            storage_total_bytes: 1000 * GIB,
+            storage_available_bytes: 600 * GIB,
+            storage_total_inodes: 10_000_000,
+            storage_available_inodes: 8_000_000,
+            io_psi_some: Pressure {
+                avg10: 0.5,
+                avg60: 0.3,
+                avg300: 0.1,
+                total: 20,
+            },
+            io_psi_full: Pressure::default(),
+            io_psi_available: true,
+        }
+    }
+
+    #[test]
+    fn scope_paths_parse_and_hierarchy_works() {
+        let proj = ResourceScope::project("alpha");
+        let thread = ResourceScope::thread("alpha", "t-1");
+        let task = ResourceScope::micro_task("alpha", "t-1", "k-9");
+
+        assert_eq!(proj.path(), "project/alpha");
+        assert_eq!(thread.path(), "project/alpha/thread/t-1");
+        assert_eq!(task.path(), "project/alpha/thread/t-1/task/k-9");
+
+        assert_eq!(ResourceScope::parse_path(&proj.path()).unwrap(), proj);
+        assert_eq!(ResourceScope::parse_path(&thread.path()).unwrap(), thread);
+        assert_eq!(ResourceScope::parse_path(&task.path()).unwrap(), task);
+
+        assert_eq!(task.parent(), Some(thread.clone()));
+        assert_eq!(thread.parent(), Some(proj.clone()));
+        assert_eq!(proj.parent(), None);
+        assert_eq!(task.ancestors(), vec![thread.clone(), proj.clone()]);
+
+        assert!(thread.is_descendant_of(&proj));
+        assert!(task.is_descendant_of(&thread));
+        assert!(task.is_descendant_of(&proj));
+        assert!(!proj.is_descendant_of(&thread));
+        assert!(!task.is_descendant_of(&ResourceScope::project("beta")));
+
+        assert!(ResourceScope::parse_path("project/a/bad/b").is_err());
+        assert!(ResourceScope::parse_path("project/a*").is_err());
+        assert!(ResourceScope::parse_path("project/").is_err());
+    }
+
+    #[test]
+    fn child_within_parent_enforces_all_dimensions() {
+        let proj = ResourceScope::project("p1");
+        let thread = ResourceScope::thread("p1", "t1");
+        let task = ResourceScope::micro_task("p1", "t1", "k1");
+
+        let ceiling = ResourceBudget {
+            cpu_milli: Some(8_000),
+            cpu_weight: Some(500),
+            memory_high_bytes: Some(12 * GIB),
+            memory_max_bytes: Some(16 * GIB),
+            swap_max_bytes: Some(GIB),
+            storage_bytes: Some(50 * GIB),
+            storage_inodes: Some(500_000),
+            io_read_bps: Some(500 << 20),
+            io_write_bps: Some(250 << 20),
+            io_read_iops: Some(10_000),
+            io_write_iops: Some(5_000),
+            pressure: Some(PressureThresholds::conservative_default()),
+        };
+        let seal = ResourceSeal::sealed(ceiling.clone(), "owner-1", "project cap", Utc::now());
+
+        let valid_child = ResourceBudget {
+            cpu_milli: Some(4_000),
+            memory_high_bytes: Some(6 * GIB),
+            memory_max_bytes: Some(8 * GIB),
+            storage_bytes: Some(20 * GIB),
+            storage_inodes: Some(100_000),
+            io_write_bps: Some(100 << 20),
+            io_write_iops: Some(2_000),
+            ..Default::default()
+        };
+        assert!(validate_child_within_parent(&thread, &valid_child, &proj, &seal).is_ok());
+        assert!(validate_child_within_parent(&task, &valid_child, &proj, &seal).is_ok());
+
+        // Exceeding storage_bytes fails closed.
+        let mut over_storage = valid_child.clone();
+        over_storage.storage_bytes = Some(60 * GIB);
+        assert!(matches!(
+            validate_child_within_parent(&thread, &over_storage, &proj, &seal),
+            Err(ResourceSealError::CeilingExceeded { dimension, .. }) if dimension == "storage_bytes"
+        ));
+
+        // Exceeding io_write_iops fails closed.
+        let mut over_iops = valid_child.clone();
+        over_iops.io_write_iops = Some(6_000);
+        assert!(matches!(
+            validate_child_within_parent(&task, &over_iops, &proj, &seal),
+            Err(ResourceSealError::CeilingExceeded { dimension, .. }) if dimension == "io_write_iops"
+        ));
+
+        // Exceeding CPU fails closed.
+        let mut over_cpu = valid_child.clone();
+        over_cpu.cpu_milli = Some(12_000);
+        assert!(matches!(
+            validate_child_within_parent(&thread, &over_cpu, &proj, &seal),
+            Err(ResourceSealError::CeilingExceeded { dimension, .. }) if dimension == "cpu_milli"
+        ));
+    }
+
+    #[test]
+    fn extension_evaluation_checks_parent_seal_headroom_psi_and_owner_approval() {
+        let proj = ResourceScope::project("p1");
+        let thread = ResourceScope::thread("p1", "t1");
+        let policy = ExtensionHeadroomPolicy::default();
+        let host = calm_host();
+
+        let parent_seal = ResourceSeal::sealed(
+            ResourceBudget {
+                cpu_milli: Some(8_000),
+                memory_max_bytes: Some(16 * GIB),
+                storage_bytes: Some(40 * GIB),
+                ..Default::default()
+            },
+            "owner",
+            "project seal",
+            Utc::now(),
+        );
+        let current = ResourceBudget {
+            cpu_milli: Some(2_000),
+            memory_max_bytes: Some(4 * GIB),
+            storage_bytes: Some(10 * GIB),
+            ..Default::default()
+        };
+        let self_seal = ResourceSeal::sealed(
+            ResourceBudget {
+                cpu_milli: Some(4_000),
+                memory_max_bytes: Some(8 * GIB),
+                storage_bytes: Some(20 * GIB),
+                ..Default::default()
+            },
+            "owner",
+            "thread seal",
+            Utc::now(),
+        );
+
+        // Within self seal + auto step + headroom -> AutoGranted.
+        let ok_req = ResourceBudget {
+            memory_max_bytes: Some(8 * GIB),
+            storage_bytes: Some(20 * GIB),
+            ..Default::default()
+        };
+        let dec = validate_extension_against_seal_and_headroom(
+            &thread,
+            &current,
+            &ok_req,
+            Some(&self_seal),
+            &[(proj.clone(), parent_seal.clone())],
+            &host,
+            &policy,
+            false,
+        );
+        assert!(matches!(dec, ExtensionEvaluation::AutoGranted { .. }));
+
+        // Exceeds self seal but within parent seal -> RequiresOwnerApproval when unapproved.
+        let above_self = ResourceBudget {
+            memory_max_bytes: Some(12 * GIB),
+            ..Default::default()
+        };
+        let dec = validate_extension_against_seal_and_headroom(
+            &thread,
+            &current,
+            &above_self,
+            Some(&self_seal),
+            &[(proj.clone(), parent_seal.clone())],
+            &host,
+            &policy,
+            false,
+        );
+        assert!(
+            matches!(dec, ExtensionEvaluation::RequiresOwnerApproval { ref code, .. } if code == "scope_sealed")
+        );
+
+        // Same request with owner approval -> AutoGranted (within parent seal).
+        let dec = validate_extension_against_seal_and_headroom(
+            &thread,
+            &current,
+            &above_self,
+            Some(&self_seal),
+            &[(proj.clone(), parent_seal.clone())],
+            &host,
+            &policy,
+            true,
+        );
+        assert!(matches!(dec, ExtensionEvaluation::AutoGranted { .. }));
+
+        // Exceeds parent seal -> ALWAYS Denied even with owner_approved = true.
+        let above_parent = ResourceBudget {
+            memory_max_bytes: Some(20 * GIB),
+            ..Default::default()
+        };
+        let dec = validate_extension_against_seal_and_headroom(
+            &thread,
+            &current,
+            &above_parent,
+            Some(&self_seal),
+            &[(proj.clone(), parent_seal.clone())],
+            &host,
+            &policy,
+            true,
+        );
+        assert!(
+            matches!(dec, ExtensionEvaluation::Denied { ref code, .. } if code == "parent_seal_exceeded")
+        );
+
+        // Elevated I/O PSI blocks storage extension.
+        let mut stressed = host;
+        stressed.io_psi_full.avg60 = 12.0;
+        let storage_req = ResourceBudget {
+            storage_bytes: Some(15 * GIB),
+            ..Default::default()
+        };
+        let dec = validate_extension_against_seal_and_headroom(
+            &thread,
+            &current,
+            &storage_req,
+            Some(&self_seal),
+            &[(proj, parent_seal)],
+            &stressed,
+            &policy,
+            false,
+        );
+        assert!(
+            matches!(dec, ExtensionEvaluation::Denied { ref code, .. } if code == "host_io_psi_pressure")
+        );
+    }
+}

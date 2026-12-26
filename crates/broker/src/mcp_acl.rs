@@ -544,13 +544,15 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
     if IpCidr::parse(item).is_some() {
         return Ok(());
     }
-    if let Some((left, right)) = item.split_once('/') {
-        if left.is_empty() || right.is_empty() || right.contains('/') {
+    if item.contains('/') {
+        let segments: Vec<&str> = item.split('/').collect();
+        if segments.len() < 2 || segments.iter().any(|s| s.is_empty()) {
             return Err(format!(
                 "rule '{label}': targets entry {item:?} is malformed"
             ));
         }
         // Reject invalid CIDR strings such as "10.0.0.0/33" or "2001:db8::/129".
+        let left = segments[0];
         let looks_like_ip = left.parse::<IpAddr>().is_ok()
             || left.bytes().all(|b| b.is_ascii_digit() || b == b'.')
             || left.contains(':');
@@ -559,13 +561,17 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
                 "rule '{label}': targets entry {item:?} is not a valid IP CIDR"
             ));
         }
-        if left.contains('*') || (right.contains('*') && right != "*") {
-            return Err(format!(
-                "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
-            ));
-        }
-        if right != "*" && IpCidr::parse(right).is_none() {
-            validate_non_cidr_target_part(label, item, right)?;
+        // Only allow "*" as the final segment (e.g. "kind/*", "project/p1/*").
+        for (idx, seg) in segments.iter().enumerate() {
+            let is_last = idx + 1 == segments.len();
+            if seg.contains('*') && !(is_last && *seg == "*") {
+                return Err(format!(
+                    "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
+                ));
+            }
+            if *seg != "*" && !(segments.len() == 2 && is_last && IpCidr::parse(seg).is_some()) {
+                validate_non_cidr_target_part(label, item, seg)?;
+            }
         }
         return Ok(());
     }
@@ -662,6 +668,14 @@ impl McpAclRule {
             if let (Some(rule_cidr), Some(rc)) = (IpCidr::parse(entry), req_cidr) {
                 return rule_cidr.contains_cidr(&rc);
             }
+            // Composite/hierarchical prefix wildcard: "{prefix}/*" matches any target
+            // starting with "{prefix}/" (e.g. "db-read/*", "project/p1/*").
+            if let Some(prefix) = entry.strip_suffix("/*")
+                && let Some(rest) = v.strip_prefix(prefix)
+                && rest.starts_with('/')
+            {
+                return true;
+            }
             // Composite access target "{kind}/{target}" (or "{kind}/*") is matched by "{kind}/*".
             if let Some((kind, _)) = req_composite
                 && let Some((ek, et)) = entry.split_once('/')
@@ -695,6 +709,28 @@ impl McpAclRule {
         };
         list.iter().any(|entry| {
             if entry == v {
+                return true;
+            }
+            // Hierarchical prefix wildcard Deny "{prefix}/*" blocks any "{prefix}/..." target.
+            if let Some(prefix) = entry.strip_suffix("/*")
+                && let Some(rest) = v.strip_prefix(prefix)
+                && rest.starts_with('/')
+            {
+                return true;
+            }
+            // Hierarchical parent Deny "{prefix}" blocks child targets "{prefix}/...".
+            if req_cidr.is_none()
+                && IpCidr::parse(entry).is_none()
+                && let Some(rest) = v.strip_prefix(entry)
+                && rest.starts_with('/')
+            {
+                return true;
+            }
+            // Targetless prefix request "{prefix}/*" is blocked fail-closed by any Deny under "{prefix}/...".
+            if let Some(req_prefix) = v.strip_suffix("/*")
+                && let Some(rest) = entry.strip_prefix(req_prefix)
+                && rest.starts_with('/')
+            {
                 return true;
             }
             if let (Some(rule_cidr), Some(rc)) = (IpCidr::parse(entry), req_cidr) {

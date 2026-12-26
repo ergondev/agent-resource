@@ -28,6 +28,7 @@ pub mod pods;
 pub mod podstorage;
 pub mod procgroups;
 pub mod proctree;
+pub mod resource_seal;
 #[cfg(feature = "t3-state")]
 pub mod t3state;
 pub mod text;

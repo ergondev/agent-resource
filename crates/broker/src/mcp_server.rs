@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use agent_resource_core::resource_seal::{ResourceBudget, ResourceScope};
+
 use crate::mcp_acl::{
     IpCidr, JsonStderrAuditSink, MAX_AUDIT_FIELD_LEN, McpAclDecision, McpAclPolicy, McpAuditEvent,
     McpAuditSink, McpAuthError, McpAuthenticator, McpPrincipal, McpRateLimiter, TrustZone,
@@ -69,6 +71,9 @@ pub const MCP_TOOL_CATALOG: &[&str] = &[
     "egress_status",
     "egress_grant",
     "egress_revoke",
+    "scope_status",
+    "scope_seal",
+    "scope_extend",
 ];
 
 /// Strict typed arguments for `resource_self`.
@@ -228,10 +233,50 @@ pub struct EgressRevokeArgs {
     pub reason: Option<String>,
 }
 
+fn default_seal_true() -> bool {
+    true
+}
+
+/// Strict typed arguments for `scope_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeStatusArgs {
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+/// Strict typed arguments for `scope_seal`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeSealArgs {
+    pub scope: String,
+    #[serde(default = "default_seal_true")]
+    pub sealed: bool,
+    pub ceiling: ResourceBudget,
+    pub reason: String,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+/// Strict typed arguments for `scope_extend`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeExtendArgs {
+    pub scope: String,
+    pub requested: ResourceBudget,
+    pub reason: String,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
 /// Typed, normalized MCP tool invocation passed to [`McpToolExecutor`].
 ///
 /// Raw unvalidated JSON never reaches executor implementations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum McpToolCall {
     ResourceSelf(ResourceSelfArgs),
     ResourceRaise(ResourceRaiseArgs),
@@ -245,6 +290,9 @@ pub enum McpToolCall {
     EgressStatus(EgressStatusArgs),
     EgressGrant(EgressGrantArgs),
     EgressRevoke(EgressRevokeArgs),
+    ScopeStatus(ScopeStatusArgs),
+    ScopeSeal(ScopeSealArgs),
+    ScopeExtend(ScopeExtendArgs),
 }
 
 /// Error returned when parsing and normalizing a tool call's arguments.
@@ -475,6 +523,57 @@ impl McpToolCall {
                 args.reason = normalize_optional_str(args.reason);
                 Ok(Self::EgressRevoke(args))
             }
+            "scope_status" => {
+                let mut args: ScopeStatusArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                if let Some(raw_scope) = args.scope {
+                    let parsed = ResourceScope::parse_path(&raw_scope).map_err(|e| {
+                        McpToolParseError::InvalidParams(format!(
+                            "invalid scope for scope_status: {e}"
+                        ))
+                    })?;
+                    args.scope = Some(parsed.path());
+                }
+                Ok(Self::ScopeStatus(args))
+            }
+            "scope_seal" => {
+                let mut args: ScopeSealArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                let parsed = ResourceScope::parse_path(&args.scope).map_err(|e| {
+                    McpToolParseError::InvalidParams(format!("invalid scope for scope_seal: {e}"))
+                })?;
+                args.scope = parsed.path();
+                args.ceiling.validate().map_err(|e| {
+                    McpToolParseError::InvalidParams(format!("invalid ceiling for scope_seal: {e}"))
+                })?;
+                args.reason = normalize_required_field("reason", args.reason)?;
+                args.approval_id = normalize_optional_str(args.approval_id);
+                args.request_id = normalize_optional_str(args.request_id);
+                Ok(Self::ScopeSeal(args))
+            }
+            "scope_extend" => {
+                let mut args: ScopeExtendArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                let parsed = ResourceScope::parse_path(&args.scope).map_err(|e| {
+                    McpToolParseError::InvalidParams(format!("invalid scope for scope_extend: {e}"))
+                })?;
+                args.scope = parsed.path();
+                if args.requested.is_empty() {
+                    return Err(McpToolParseError::InvalidParams(
+                        "scope_extend 'requested' budget must specify at least one dimension"
+                            .to_string(),
+                    ));
+                }
+                args.requested.validate().map_err(|e| {
+                    McpToolParseError::InvalidParams(format!(
+                        "invalid requested budget for scope_extend: {e}"
+                    ))
+                })?;
+                args.reason = normalize_required_field("reason", args.reason)?;
+                args.approval_id = normalize_optional_str(args.approval_id);
+                args.request_id = normalize_optional_str(args.request_id);
+                Ok(Self::ScopeExtend(args))
+            }
             other => Err(McpToolParseError::UnknownTool(other.to_string())),
         }
     }
@@ -494,6 +593,9 @@ impl McpToolCall {
             Self::EgressStatus(_) => "egress_status",
             Self::EgressGrant(_) => "egress_grant",
             Self::EgressRevoke(_) => "egress_revoke",
+            Self::ScopeStatus(_) => "scope_status",
+            Self::ScopeSeal(_) => "scope_seal",
+            Self::ScopeExtend(_) => "scope_extend",
         }
     }
 
@@ -520,6 +622,9 @@ impl McpToolCall {
             Self::EgressStatus(a) => a.target.iter().cloned().collect(),
             Self::EgressGrant(a) => a.cidrs.clone(),
             Self::EgressRevoke(a) => a.target.iter().cloned().collect(),
+            Self::ScopeStatus(a) => a.scope.iter().cloned().collect(),
+            Self::ScopeSeal(a) => vec![a.scope.clone()],
+            Self::ScopeExtend(a) => vec![a.scope.clone()],
         }
     }
 
@@ -790,6 +895,53 @@ pub fn standard_tool_definitions() -> Vec<McpToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        McpToolDefinition {
+            name: "scope_status".to_string(),
+            description: "Inspect hierarchical resource budgets, seals, and extensions for a Project/Thread/MicroTask scope."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "description": "Optional canonical scope path (project/{p}, project/{p}/thread/{t}, project/{p}/thread/{t}/task/{k})." }
+                },
+                "additionalProperties": false
+            }),
+        },
+        McpToolDefinition {
+            name: "scope_seal".to_string(),
+            description: "Seal or update the multi-dimensional resource ceiling (CPU, memory, storage, I/O, PSI) for a scope."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "description": "Canonical scope path." },
+                    "sealed": { "type": "boolean", "description": "Whether the scope ceiling is sealed (default true)." },
+                    "ceiling": { "type": "object", "description": "Multi-dimensional ResourceBudget ceiling." },
+                    "reason": { "type": "string", "description": "Justification for sealing or updating the ceiling." },
+                    "approval_id": { "type": "string", "description": "Optional settled structured approval identifier." },
+                    "request_id": { "type": "string", "description": "Optional idempotency request identifier." }
+                },
+                "required": ["scope", "ceiling", "reason"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDefinition {
+            name: "scope_extend".to_string(),
+            description: "Request a headroom-aware multi-dimensional resource extension for a scope within parent sealed ceilings."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "description": "Canonical scope path." },
+                    "requested": { "type": "object", "description": "Requested ResourceBudget dimensions." },
+                    "reason": { "type": "string", "description": "Justification for the extension." },
+                    "approval_id": { "type": "string", "description": "Optional settled structured approval identifier." },
+                    "request_id": { "type": "string", "description": "Optional idempotency request identifier." }
+                },
+                "required": ["scope", "requested", "reason"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -798,7 +950,12 @@ pub fn standard_tool_definitions() -> Vec<McpToolDefinition> {
 pub fn is_mutating_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "resource_raise" | "ssh_lease" | "access_grant" | "egress_grant"
+        "resource_raise"
+            | "ssh_lease"
+            | "access_grant"
+            | "egress_grant"
+            | "scope_seal"
+            | "scope_extend"
     )
 }
 

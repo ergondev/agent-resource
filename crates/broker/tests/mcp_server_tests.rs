@@ -1324,3 +1324,116 @@ async fn r4_regression_m2_pre_auth_valid_tokens_never_locked_out() {
         );
     }
 }
+
+#[tokio::test]
+async fn scope_tools_enforce_hierarchical_acl_and_deny_unknown_fields() {
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let acl = McpAclPolicy::try_new(vec![
+        McpAclRule {
+            id: Some("allow-proj-a".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["acme".to_string()],
+            workspaces: vec!["ws-alpha".to_string()],
+            pods: vec!["agent-pod-1".to_string()],
+            agents: vec!["builder".to_string()],
+            tools: vec![
+                "scope_status".to_string(),
+                "scope_seal".to_string(),
+                "scope_extend".to_string(),
+            ],
+            targets: vec!["project/proj-a".to_string(), "project/proj-a/*".to_string()],
+        },
+        McpAclRule {
+            id: Some("deny-secret-thread".to_string()),
+            effect: McpAclEffect::Deny,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["project/proj-a/thread/secret".to_string()],
+        },
+    ])
+    .unwrap();
+
+    let state = build_state(acl, McpRateLimiter::new(50, Duration::from_secs(60)), audit);
+    let base = spawn_mcp(state).await;
+    let client = reqwest::Client::new();
+
+    // Allowed nested MicroTask path under project/proj-a/*
+    let ok_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("secret-pod-token-1")
+        .header("content-type", "application/json")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "scope_extend",
+                "arguments": {
+                    "scope": "project/proj-a/thread/t1/task/k1",
+                    "requested": { "cpu_milli": 2000, "storage_bytes": 10737418240u64 },
+                    "reason": "build artifacts"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp["result"]["isError"], false);
+
+    // Denied child under explicitly denied parent thread
+    let deny_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("secret-pod-token-1")
+        .header("content-type", "application/json")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "scope_status",
+                "arguments": { "scope": "project/proj-a/thread/secret/task/k9" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deny_resp["error"]["code"], -32003);
+
+    // Unknown field rejected by #[serde(deny_unknown_fields)] -> -32602
+    let unknown_field: Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("secret-pod-token-1")
+        .header("content-type", "application/json")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "scope_seal",
+                "arguments": {
+                    "scope": "project/proj-a",
+                    "ceiling": { "cpu_milli": 4000 },
+                    "reason": "cap",
+                    "extra_bogus": true
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unknown_field["error"]["code"], -32602);
+}
