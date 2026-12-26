@@ -274,9 +274,19 @@ fn api_error_to_mcp(err: ApiError) -> McpToolExecutionOutput {
 }
 
 fn non_pod_caller_for_principal(principal: &McpPrincipal) -> PodCaller {
-    // Include org and workspace in both uid and thread (all validated to ASCII
-    // [A-Za-z0-9._-], never containing ':') so distinct orgs/workspaces with the
-    // same token_id and agent cannot collide or see/revoke each other's grants.
+    // Include a 16-hex SHA-256 prefix of (trust_zone, org, workspace, token_id, agent)
+    // followed by token_id before org/workspace so distinct orgs/workspaces/tokens never
+    // collide and OpenSSH certificate key_id (`t=`, capped at 64 chars) remains distinct
+    // and readable even with long org/workspace names.
+    let scope_key = format!(
+        "{}\0{}\0{}\0{}\0{}",
+        principal.trust_zone,
+        principal.org,
+        principal.workspace,
+        principal.token_id,
+        principal.agent
+    );
+    let hash16 = agent_resource_broker::thread_grants::thread_hash(&scope_key);
     PodCaller {
         pod: String::new(),
         uid: format!(
@@ -289,12 +299,8 @@ fn non_pod_caller_for_principal(principal: &McpPrincipal) -> PodCaller {
         ),
         node: String::new(),
         thread: format!(
-            "mcp:{}:{}:{}:{}:{}",
-            principal.trust_zone,
-            principal.org,
-            principal.workspace,
-            principal.token_id,
-            principal.agent
+            "mcp:{hash16}:{}:{}:{}:{}",
+            principal.token_id, principal.org, principal.workspace, principal.agent
         ),
         machine: principal.org.clone(),
     }
@@ -1156,13 +1162,54 @@ impl BrokerMcpExecutor {
         }
         let mut kinds = serde_json::Map::new();
         for name in access.kind_names() {
+            if let Some(ref kind_filter) = args.kind
+                && &name != kind_filter
+            {
+                continue;
+            }
             if let Some(k) = access.kinds.get(&name) {
+                let filtered_targets: Vec<String> = if let Some(ref target_filter) = args.target {
+                    if let Some((tf_kind, tf_target)) = target_filter.split_once('/') {
+                        if tf_kind != name {
+                            continue;
+                        }
+                        if tf_target == "*" {
+                            k.targets.clone()
+                        } else {
+                            let matched: Vec<String> = k
+                                .targets
+                                .iter()
+                                .filter(|t| t.as_str() == tf_target)
+                                .cloned()
+                                .collect();
+                            if matched.is_empty() {
+                                continue;
+                            }
+                            matched
+                        }
+                    } else if target_filter == &name {
+                        k.targets.clone()
+                    } else {
+                        let matched: Vec<String> = k
+                            .targets
+                            .iter()
+                            .filter(|t| *t == target_filter)
+                            .cloned()
+                            .collect();
+                        if matched.is_empty() {
+                            continue;
+                        }
+                        matched
+                    }
+                } else {
+                    k.targets.clone()
+                };
                 kinds.insert(
                     name,
                     serde_json::json!({
                         "defaultMinutes": k.default_minutes,
                         "maxMinutes": k.max_minutes,
-                        "targets": k.targets,
+                        "targets": filtered_targets,
                     }),
                 );
             }

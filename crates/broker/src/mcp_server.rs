@@ -1352,12 +1352,25 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerIp {
     }
 }
 
+/// Formats a canonicalized IP address into a rate-limit bucket key, grouping
+/// IPv6 addresses by `/64` so a single IPv6 subnet cannot exhaust the limiter map.
+fn format_peer_bucket(ip: IpAddr) -> String {
+    match canonicalize_ip(ip) {
+        IpAddr::V4(v4) => format!("ip:{v4}"),
+        IpAddr::V6(v6) => {
+            let prefix64 = u128::from_be_bytes(v6.octets()) & (!0u128 << 64);
+            format!("ip:{}/64", std::net::Ipv6Addr::from(prefix64))
+        }
+    }
+}
+
 /// Computes a bounded, spoof-resistant rate-limit bucket key for unauthenticated
 /// or pre-auth requests.
 ///
 /// - Uses the verified peer `IpAddr` from `ConnectInfo<SocketAddr>` (canonicalizing
-///   IPv4-mapped IPv6 addresses to IPv4) when available, falling back to the
-///   bounded constant `"peer:unknown"` in tests without `ConnectInfo`.
+///   IPv4-mapped IPv6 addresses to IPv4 and grouping IPv6 addresses by `/64`) when
+///   available, falling back to the bounded constant `"peer:unknown"` in tests
+///   without `ConnectInfo`.
 /// - Only parses `X-Forwarded-For` when the peer IP matches `trusted_proxies`,
 ///   walking all `X-Forwarded-For` header lines from last to first and entries
 ///   right to left within each line, enforcing bounded total length and entry count,
@@ -1374,7 +1387,7 @@ fn unauth_bucket_key(
     let peer = canonicalize_ip(raw_peer);
     let is_trusted_proxy = trusted_proxies.iter().any(|cidr| cidr.contains_ip(peer));
     if !is_trusted_proxy {
-        return format!("ip:{peer}");
+        return format_peer_bucket(peer);
     }
     let xff_headers: Vec<&HeaderValue> = headers.get_all("x-forwarded-for").iter().collect();
     let total_bytes: usize = xff_headers.iter().map(|h| h.len()).sum();
@@ -1382,7 +1395,7 @@ fn unauth_bucket_key(
         let mut inspected = 0usize;
         for raw_xff in xff_headers.into_iter().rev() {
             let Ok(xff) = raw_xff.to_str() else {
-                return format!("ip:{peer}");
+                return format_peer_bucket(peer);
             };
             for part in xff.rsplit(',') {
                 let trimmed = part.trim();
@@ -1391,22 +1404,22 @@ fn unauth_bucket_key(
                 }
                 inspected += 1;
                 if inspected > MAX_XFF_ENTRIES {
-                    return format!("ip:{peer}");
+                    return format_peer_bucket(peer);
                 }
                 let Ok(parsed_ip) = trimmed.parse::<IpAddr>() else {
-                    return format!("ip:{peer}");
+                    return format_peer_bucket(peer);
                 };
                 let canonical = canonicalize_ip(parsed_ip);
                 if !trusted_proxies
                     .iter()
                     .any(|cidr| cidr.contains_ip(canonical))
                 {
-                    return format!("ip:{canonical}");
+                    return format_peer_bucket(canonical);
                 }
             }
         }
     }
-    format!("ip:{peer}")
+    format_peer_bucket(peer)
 }
 
 fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> Response {
@@ -1454,12 +1467,14 @@ async fn authenticate_and_rate_limit(
     req_id: &Option<Value>,
     method: &str,
 ) -> Result<McpCallContext, Response> {
-    // Reserve a pre-auth slot in the dedicated failed-auth bucket BEFORE invoking
-    // the authenticator so concurrent bad-token bursts cannot bypass the cap,
-    // and refund the slot immediately when authentication succeeds.
+    // Acquire an in-flight pre-auth slot in the dedicated failed-auth bucket
+    // BEFORE invoking the authenticator. In-flight slots are tracked separately
+    // from failures and released automatically by RAII Drop if the request
+    // succeeds or is aborted, while failures convert the slot into a recorded
+    // failure so concurrent bad-token bursts cannot exceed the cap.
     let auth_bucket = format!("auth:{peer_bucket}");
-    let reservation = match st.unauth_rate_limiter.reserve_key(&auth_bucket) {
-        Ok(ts) => ts,
+    let permit = match st.unauth_rate_limiter.acquire_auth_slot(&auth_bucket).await {
+        Ok(p) => p,
         Err(limit_err) => {
             st.audit
                 .emit(McpAuditEvent::auth_denied(method, "unauth_rate_limited"));
@@ -1476,10 +1491,11 @@ async fn authenticate_and_rate_limit(
     let principal = match st.authenticator.authenticate(headers).await {
         Ok(p) => match p.validate() {
             Ok(()) => {
-                st.unauth_rate_limiter.refund_key(&auth_bucket, reservation);
+                drop(permit);
                 p
             }
             Err(detail) => {
+                permit.record_failure();
                 return Err(auth_error_response(
                     st,
                     method,
@@ -1487,7 +1503,10 @@ async fn authenticate_and_rate_limit(
                 ));
             }
         },
-        Err(err) => return Err(auth_error_response(st, method, err)),
+        Err(err) => {
+            permit.record_failure();
+            return Err(auth_error_response(st, method, err));
+        }
     };
     if let Err(limit_err) = st.rate_limiter.check(&principal) {
         st.audit.emit(McpAuditEvent::from_principal(

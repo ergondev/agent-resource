@@ -333,6 +333,8 @@ struct LeaseMeta {
     name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     namespace: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    uid: String,
     #[serde(
         rename = "resourceVersion",
         default,
@@ -438,6 +440,7 @@ impl KubeThreadGrantStore {
         &self,
         grant: &ThreadGrant,
         resource_version: String,
+        uid: String,
     ) -> Result<LeaseObj, ThreadGrantError> {
         let mut labels = HashMap::new();
         labels.insert(
@@ -469,6 +472,7 @@ impl KubeThreadGrantStore {
             metadata: LeaseMeta {
                 name: grant_lease_name(&grant.id),
                 namespace: self.namespace.clone(),
+                uid,
                 resource_version,
                 labels,
                 annotations,
@@ -494,7 +498,11 @@ impl ThreadGrantStore for KubeThreadGrantStore {
             .await
         {
             Ok(existing) => {
-                let lease = self.build_lease(&grant, existing.metadata.resource_version)?;
+                let lease = self.build_lease(
+                    &grant,
+                    existing.metadata.resource_version,
+                    existing.metadata.uid,
+                )?;
                 self.api
                     .do_empty(
                         Method::PUT,
@@ -507,7 +515,7 @@ impl ThreadGrantStore for KubeThreadGrantStore {
                 Ok(())
             }
             Err(e) if e.is_status(404) => {
-                let lease = self.build_lease(&grant, String::new())?;
+                let lease = self.build_lease(&grant, String::new(), String::new())?;
                 match self
                     .api
                     .do_empty(
@@ -531,8 +539,11 @@ impl ThreadGrantStore for KubeThreadGrantStore {
                                 Some(self.timeout),
                             )
                             .await?;
-                        let updated =
-                            self.build_lease(&grant, existing.metadata.resource_version)?;
+                        let updated = self.build_lease(
+                            &grant,
+                            existing.metadata.resource_version,
+                            existing.metadata.uid,
+                        )?;
                         self.api
                             .do_empty(
                                 Method::PUT,
@@ -646,7 +657,11 @@ impl ThreadGrantStore for KubeThreadGrantStore {
                     Err(e) => Err(ThreadGrantError::Kube(e)),
                 };
             }
-            let updated = self.build_lease(&grant, existing.metadata.resource_version)?;
+            let updated = self.build_lease(
+                &grant,
+                existing.metadata.resource_version,
+                existing.metadata.uid,
+            )?;
             match self
                 .api
                 .do_empty(
@@ -1013,5 +1028,175 @@ mod tests {
         // Calling remove_ssh_node on a deleted grant returns false and never recreates it.
         assert!(!store.remove_ssh_node(&gid, "node-c").await.unwrap());
         assert!(store.get(&gid).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn r4_regression_kube_remove_ssh_node_sends_uid_and_never_recreates_deleted_lease() {
+        use axum::{
+            Json, Router,
+            extract::{Path, State},
+            http::StatusCode,
+            routing::get,
+        };
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::{Mutex, Notify};
+
+        #[derive(Clone)]
+        struct FakeKubeState {
+            leases: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+            get_seen: Arc<Notify>,
+            allow_put: Arc<Notify>,
+            put_saw_uid: Arc<Mutex<Option<String>>>,
+        }
+
+        async fn get_lease(
+            State(st): State<FakeKubeState>,
+            Path((_ns, name)): Path<(String, String)>,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            let guard = st.leases.lock().await;
+            let res = guard
+                .get(&name)
+                .cloned()
+                .ok_or(StatusCode::NOT_FOUND)
+                .map(Json);
+            drop(guard);
+            st.get_seen.notify_one();
+            res
+        }
+
+        async fn put_lease(
+            State(st): State<FakeKubeState>,
+            Path((_ns, name)): Path<(String, String)>,
+            Json(body): Json<serde_json::Value>,
+        ) -> StatusCode {
+            st.allow_put.notified().await;
+            let req_uid = body["metadata"]["uid"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            *st.put_saw_uid.lock().await = Some(req_uid.clone());
+            let mut guard = st.leases.lock().await;
+            // Mimic real Kubernetes API server PUT semantics:
+            // - If the object was deleted and PUT omits metadata.uid, Kubernetes recreates it (201).
+            // - If the object was deleted and PUT carries metadata.uid, Kubernetes returns 409 Conflict.
+            match guard.entry(name) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if !req_uid.is_empty() {
+                        return StatusCode::CONFLICT;
+                    }
+                    e.insert(body);
+                    StatusCode::CREATED
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.insert(body);
+                    StatusCode::OK
+                }
+            }
+        }
+
+        async fn delete_lease(
+            State(st): State<FakeKubeState>,
+            Path((_ns, name)): Path<(String, String)>,
+        ) -> StatusCode {
+            if st.leases.lock().await.remove(&name).is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        }
+
+        let now = Utc::now();
+        let payload = ThreadGrantPayload::Ssh {
+            nodes: vec!["node-a".into(), "node-b".into(), "node-c".into()],
+            total_minutes: 60,
+        };
+        let grant = ThreadGrant {
+            id: ThreadGrant::deterministic_id("agents", "t1", &payload),
+            namespace: "agents".into(),
+            owner_thread: "t1".into(),
+            root_thread: "t1".into(),
+            scope: GrantScope::SameThread,
+            payload,
+            approval_id: "a1".into(),
+            approved_by: "owner".into(),
+            granted_at: now,
+            expires_at: now + TimeDelta::minutes(60),
+            revoked: false,
+            revoked_at: None,
+        };
+        let gid = grant.id.clone();
+        let lease_name = grant_lease_name(&gid);
+        let labels = ThreadGrantLabels::default();
+
+        let mut initial_leases = HashMap::new();
+        initial_leases.insert(
+            lease_name.clone(),
+            serde_json::json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {
+                    "name": lease_name,
+                    "namespace": "broker-ns",
+                    "uid": "11111111-2222-3333-4444-555555555555",
+                    "resourceVersion": "42",
+                    "annotations": {
+                        labels.data_annotation.clone(): serde_json::to_string(&grant).unwrap(),
+                    }
+                },
+                "spec": {}
+            }),
+        );
+
+        let fake_state = FakeKubeState {
+            leases: Arc::new(Mutex::new(initial_leases)),
+            get_seen: Arc::new(Notify::new()),
+            allow_put: Arc::new(Notify::new()),
+            put_saw_uid: Arc::new(Mutex::new(None)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}",
+                get(get_lease).put(put_lease).delete(delete_lease),
+            )
+            .with_state(fake_state.clone());
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("token");
+        std::fs::write(&tok, "fake-k8s-token").unwrap();
+        let api = KubeApi::new(format!("http://{addr}"), tok, reqwest::Client::new());
+        let store = Arc::new(KubeThreadGrantStore::new(api, "broker-ns"));
+
+        let store_task = Arc::clone(&store);
+        let gid_task = gid.clone();
+        let remove_handle =
+            tokio::spawn(async move { store_task.remove_ssh_node(&gid_task, "node-a").await });
+
+        // Wait until remove_ssh_node has completed GET, then delete the Lease (revoke-all race).
+        fake_state.get_seen.notified().await;
+        assert!(store.revoke(&gid).await.unwrap());
+        fake_state.allow_put.notify_one();
+
+        let removed = remove_handle.await.unwrap().unwrap();
+        assert!(
+            !removed,
+            "remove_ssh_node must return false after revoke-all deleted the Lease"
+        );
+        assert_eq!(
+            fake_state.put_saw_uid.lock().await.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555"),
+            "PUT must include metadata.uid from GET so Kubernetes returns 409 instead of recreating"
+        );
+        assert!(
+            store.get(&gid).await.unwrap().is_none(),
+            "deleted Lease must stay deleted and never be recreated by PUT"
+        );
     }
 }

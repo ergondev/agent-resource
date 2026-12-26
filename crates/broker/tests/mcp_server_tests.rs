@@ -1128,3 +1128,199 @@ async fn r3_regression_m3_m4_l4_l5_l6_l7() {
         assert_eq!(c3.targets(), vec!["prod-db".to_string()]);
     }
 }
+
+#[tokio::test]
+async fn r4_regression_m2_pre_auth_valid_tokens_never_locked_out() {
+    use agent_resource_broker::mcp_acl::{IpCidr, McpAuthError, McpAuthenticator, NoopAuditSink};
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+
+    struct SlowValidOrBadAuth;
+    #[async_trait]
+    impl McpAuthenticator for SlowValidOrBadAuth {
+        async fn authenticate(
+            &self,
+            headers: &axum::http::HeaderMap,
+        ) -> Result<McpPrincipal, McpAuthError> {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer good-tok")
+            {
+                Ok(principal_external())
+            } else {
+                Err(McpAuthError::InvalidToken)
+            }
+        }
+    }
+
+    let client = reqwest::Client::new();
+    let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+
+    // 1. Valid token from new address succeeds even after max_entries distinct addresses fail once,
+    //    and IPv6 /64 addresses share a single bucket.
+    {
+        let auth = Arc::new(
+            StaticBearerAuthenticator::new()
+                .with_token("good-tok", principal_external())
+                .unwrap(),
+        );
+        let state = McpServerState::new(
+            auth,
+            Arc::new(McpAclPolicy::deny_all()),
+            Arc::new(StubExecutor),
+        )
+        .with_allow_any_host(true)
+        .with_trusted_proxies(vec![IpCidr::parse("127.0.0.0/8").unwrap()])
+        .with_unauth_rate_limiter(McpRateLimiter::with_max_entries(
+            5,
+            Duration::from_secs(60),
+            8,
+        ))
+        .with_audit_sink(Arc::new(NoopAuditSink));
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                ln,
+                mcp_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let url = format!("http://{addr}/mcp");
+
+        for i in 0..16 {
+            let status = client
+                .post(&url)
+                .header("x-forwarded-for", format!("198.51.100.{i}"))
+                .bearer_auth("bad-tok")
+                .json(&rpc)
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let valid = client
+            .post(&url)
+            .header("x-forwarded-for", "203.0.113.99")
+            .bearer_auth("good-tok")
+            .json(&rpc)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            valid.status(),
+            StatusCode::OK,
+            "valid token from new address must succeed when unauth limiter map is full"
+        );
+
+        // IPv6 /64 grouping: 6 bad tokens from different hosts in the same /64 trigger 429.
+        let mut saw_429 = false;
+        for i in 1..=8 {
+            let st = client
+                .post(&url)
+                .header("x-forwarded-for", format!("2001:db8:abcd:1::{i}"))
+                .bearer_auth("bad-tok")
+                .json(&rpc)
+                .send()
+                .await
+                .unwrap()
+                .status();
+            if st == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(
+            saw_429,
+            "distinct IPv6 addresses within one /64 must share a single rate-limit bucket"
+        );
+    }
+
+    // 2. 20 concurrent valid requests with slow authenticator and unauth limit=5 -> 0 rejected.
+    // 3. 10 aborted valid requests during slow auth -> next valid request still returns 200.
+    {
+        let state = McpServerState::new(
+            Arc::new(SlowValidOrBadAuth),
+            Arc::new(McpAclPolicy::deny_all()),
+            Arc::new(StubExecutor),
+        )
+        .with_allow_any_host(true)
+        .with_unauth_rate_limiter(McpRateLimiter::new(5, Duration::from_secs(60)))
+        .with_rate_limiter(McpRateLimiter::new(200, Duration::from_secs(60)))
+        .with_audit_sink(Arc::new(NoopAuditSink));
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                ln,
+                mcp_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let url = format!("http://{addr}/mcp");
+
+        // 20 concurrent valid requests (4x the unauth limit of 5) must all return 200 OK.
+        let joins: Vec<_> = (0..20)
+            .map(|_| {
+                let c = client.clone();
+                let u = url.clone();
+                let body = rpc.clone();
+                tokio::spawn(async move {
+                    c.post(&u)
+                        .bearer_auth("good-tok")
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status()
+                })
+            })
+            .collect();
+        let mut rejected = 0;
+        for j in joins {
+            if j.await.unwrap() != StatusCode::OK {
+                rejected += 1;
+            }
+        }
+        assert_eq!(
+            rejected, 0,
+            "concurrent valid requests must not be rejected by pre-auth limiter"
+        );
+
+        // Abort 10 valid requests mid-authentication via short client timeout.
+        let short_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(20))
+            .build()
+            .unwrap();
+        let aborts: Vec<_> = (0..10)
+            .map(|_| {
+                let c = short_client.clone();
+                let u = url.clone();
+                let body = rpc.clone();
+                tokio::spawn(async move {
+                    let _ = c.post(&u).bearer_auth("good-tok").json(&body).send().await;
+                })
+            })
+            .collect();
+        for a in aborts {
+            let _ = a.await;
+        }
+        // Wait slightly for server handlers to observe disconnect / drop permits.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let after_abort = client
+            .post(&url)
+            .bearer_auth("good-tok")
+            .json(&rpc)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            after_abort.status(),
+            StatusCode::OK,
+            "aborted valid requests must release in-flight slots and never lock out valid tokens"
+        );
+    }
+}

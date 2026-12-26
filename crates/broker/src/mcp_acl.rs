@@ -346,6 +346,16 @@ impl IpCidr {
                     })
                 }
                 IpAddr::V6(v6) if prefix <= 128 => {
+                    if prefix >= 96
+                        && let Some(v4) = v6.to_ipv4_mapped()
+                    {
+                        let v4_prefix = prefix - 96;
+                        let mask = ipv4_mask(v4_prefix);
+                        return Some(Self::V4 {
+                            network: u32::from_be_bytes(v4.octets()) & mask,
+                            prefix: v4_prefix,
+                        });
+                    }
                     let mask = ipv6_mask(prefix);
                     Some(Self::V6 {
                         network: u128::from_be_bytes(v6.octets()) & mask,
@@ -356,7 +366,7 @@ impl IpCidr {
             }
         } else {
             let ip: IpAddr = s.parse().ok()?;
-            match ip {
+            match canonicalize_ip(ip) {
                 IpAddr::V4(v4) => Some(Self::V4 {
                     network: u32::from_be_bytes(v4.octets()),
                     prefix: 32,
@@ -469,25 +479,67 @@ pub struct McpAclRule {
 }
 
 fn is_malformed_dotted_ipv4(s: &str) -> bool {
-    s.contains('.')
-        && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && s.parse::<Ipv4Addr>().is_err()
+    if !s.contains('.') || s.parse::<Ipv4Addr>().is_ok() {
+        return false;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return true;
+    }
+    // Reject IPv4-like patterns such as "10.0.0.x" where the first 3 dotted labels
+    // are numeric octets.
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 4
+        && parts[..3]
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_ip_dash_range(s: &str) -> bool {
-    if let Some((start, end)) = s.split_once('-') {
-        !start.is_empty()
-            && !end.is_empty()
-            && (start.parse::<IpAddr>().is_ok() || is_malformed_dotted_ipv4(start))
-            && (end.parse::<IpAddr>().is_ok() || is_malformed_dotted_ipv4(end))
+    if let Some((raw_start, raw_end)) = s.split_once('-') {
+        let start = raw_start.trim();
+        let end = raw_end.trim();
+        let start_is_ip = start.parse::<IpAddr>().is_ok() || is_malformed_dotted_ipv4(start);
+        let end_is_ip_or_octet = end.parse::<IpAddr>().is_ok()
+            || is_malformed_dotted_ipv4(end)
+            || (!end.is_empty() && end.bytes().all(|b| b.is_ascii_digit()));
+        !start.is_empty() && !end.is_empty() && start_is_ip && end_is_ip_or_octet
     } else {
         false
     }
 }
 
+fn validate_non_cidr_target_part(label: &str, item: &str, part: &str) -> Result<(), String> {
+    if part.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} must not contain whitespace"
+        ));
+    }
+    if part.contains(':') {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} contains ':' but is not a valid IPv6 address or CIDR"
+        ));
+    }
+    if is_malformed_dotted_ipv4(part) {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} is a malformed IPv4 address"
+        ));
+    }
+    if is_ip_dash_range(part) {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} uses unsupported IP range syntax (use CIDR notation)"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
     if item == "*" {
         return Ok(());
+    }
+    if item.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} must not contain whitespace"
+        ));
     }
     if IpCidr::parse(item).is_some() {
         return Ok(());
@@ -512,10 +564,8 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
                 "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
             ));
         }
-        if is_malformed_dotted_ipv4(right) || is_ip_dash_range(right) {
-            return Err(format!(
-                "rule '{label}': targets entry {item:?} contains malformed IP or unsupported IP range"
-            ));
+        if right != "*" && IpCidr::parse(right).is_none() {
+            validate_non_cidr_target_part(label, item, right)?;
         }
         return Ok(());
     }
@@ -524,16 +574,7 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
             "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
         ));
     }
-    if is_malformed_dotted_ipv4(item) {
-        return Err(format!(
-            "rule '{label}': targets entry {item:?} is a malformed IPv4 address"
-        ));
-    }
-    if is_ip_dash_range(item) {
-        return Err(format!(
-            "rule '{label}': targets entry {item:?} uses unsupported IP range syntax (use CIDR notation)"
-        ));
-    }
+    validate_non_cidr_target_part(label, item, item)?;
     Ok(())
 }
 
@@ -1013,15 +1054,83 @@ pub struct McpRateLimitError {
     pub retry_after_secs: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SlidingWindowEntry {
     timestamps: VecDeque<Instant>,
+    in_flight: usize,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Default for SlidingWindowEntry {
+    fn default() -> Self {
+        Self {
+            timestamps: VecDeque::new(),
+            in_flight: 0,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct RateLimiterInner {
     map: HashMap<String, SlidingWindowEntry>,
     checks: u64,
+}
+
+/// RAII guard for an in-flight pre-auth slot obtained from [`McpRateLimiter::acquire_auth_slot`].
+///
+/// Dropping this guard releases the in-flight slot without recording a failure
+/// (used on successful authentication or client abort). Call [`Self::record_failure`]
+/// to atomically convert the in-flight slot into a recorded failed-auth attempt.
+pub struct McpAuthPermit {
+    state: Arc<Mutex<RateLimiterInner>>,
+    key: String,
+    settled: bool,
+}
+
+impl McpAuthPermit {
+    /// Atomically converts this in-flight slot into a recorded failure and wakes waiters.
+    pub fn record_failure(mut self) {
+        self.settled = true;
+        let now = Instant::now();
+        let notify = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = inner.map.get_mut(&self.key) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+                entry.timestamps.push_back(now);
+                Some(Arc::clone(&entry.notify))
+            } else {
+                None
+            }
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+    }
+}
+
+impl Drop for McpAuthPermit {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let notify = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = inner.map.get_mut(&self.key) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+                let n = Arc::clone(&entry.notify);
+                if entry.timestamps.is_empty() && entry.in_flight == 0 {
+                    inner.map.remove(&self.key);
+                }
+                Some(n)
+            } else {
+                None
+            }
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+    }
 }
 
 /// Per-key sliding-window rate limiter.
@@ -1089,8 +1198,22 @@ impl McpRateLimiter {
                     break;
                 }
             }
-            !entry.timestamps.is_empty()
+            !entry.timestamps.is_empty() || entry.in_flight > 0
         });
+    }
+
+    fn evict_lowest_idle(map: &mut HashMap<String, SlidingWindowEntry>) -> bool {
+        let candidate = map
+            .iter()
+            .filter(|(_, e)| e.in_flight == 0)
+            .min_by_key(|(_, e)| (e.timestamps.len(), e.timestamps.back().copied()))
+            .map(|(k, _)| k.clone());
+        if let Some(k) = candidate {
+            map.remove(&k);
+            true
+        } else {
+            false
+        }
     }
 
     fn principal_key(principal: &McpPrincipal) -> String {
@@ -1144,7 +1267,9 @@ impl McpRateLimiter {
             }
         }
         if entry.timestamps.is_empty() {
-            inner.map.remove(&norm);
+            if entry.in_flight == 0 {
+                inner.map.remove(&norm);
+            }
             return Ok(());
         }
         if entry.timestamps.len() >= self.max_requests {
@@ -1162,12 +1287,88 @@ impl McpRateLimiter {
         self.check_key_at(key, Instant::now())
     }
 
+    /// Acquires an in-flight pre-auth slot for `key`, tracking in-flight attempts
+    /// separately from recorded failures and returning an RAII [`McpAuthPermit`].
+    ///
+    /// - Immediately rejects with [`McpRateLimitError`] if `key` already has
+    ///   `>= max_requests` recorded failures within the trailing window.
+    /// - If `failures + in_flight >= max_requests` (meaning in-flight attempts are
+    ///   still resolving), waits asynchronously until an in-flight attempt finishes,
+    ///   then re-checks: if those attempts succeeded, valid concurrent requests proceed
+    ///   without spurious 429s; if they failed and hit `max_requests`, waiting requests
+    ///   are rejected immediately without calling the authenticator.
+    /// - Never rejects valid tokens due to `max_entries` map pressure: prunes expired
+    ///   entries, evicts the lowest-count idle entry, or falls back to a shared overflow
+    ///   bucket.
+    pub async fn acquire_auth_slot(&self, key: &str) -> Result<McpAuthPermit, McpRateLimitError> {
+        if self.max_requests == 0 || self.window.is_zero() {
+            return Err(McpRateLimitError {
+                retry_after_secs: 1,
+            });
+        }
+
+        let norm = Self::normalize_key(key);
+        loop {
+            let wait_future = {
+                let now = Instant::now();
+                let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                inner.checks = inner.checks.wrapping_add(1);
+                if inner.checks.is_multiple_of(Self::PRUNE_INTERVAL) {
+                    Self::prune_expired(&mut inner.map, self.window, now);
+                }
+
+                let actual_key = if inner.map.contains_key(&norm)
+                    || inner.map.len() < self.max_entries
+                {
+                    norm.clone()
+                } else {
+                    Self::prune_expired(&mut inner.map, self.window, now);
+                    if inner.map.len() < self.max_entries || Self::evict_lowest_idle(&mut inner.map)
+                    {
+                        norm.clone()
+                    } else {
+                        "__overflow__".to_string()
+                    }
+                };
+
+                let entry = inner.map.entry(actual_key.clone()).or_default();
+                while let Some(&front) = entry.timestamps.front() {
+                    if now.duration_since(front) >= self.window {
+                        entry.timestamps.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+
+                if entry.timestamps.len() >= self.max_requests {
+                    let oldest = entry.timestamps.front().copied().unwrap_or(now);
+                    let elapsed = now.duration_since(oldest);
+                    let remaining = self.window.saturating_sub(elapsed);
+                    let retry_after_secs = remaining.as_secs().max(1);
+                    return Err(McpRateLimitError { retry_after_secs });
+                }
+
+                if entry.timestamps.len() + entry.in_flight < self.max_requests {
+                    entry.in_flight += 1;
+                    return Ok(McpAuthPermit {
+                        state: Arc::clone(&self.state),
+                        key: actual_key,
+                        settled: false,
+                    });
+                }
+
+                // Failures are below the limit, but in-flight attempts fill the remaining
+                // budget. Register for wakeup before dropping the lock.
+                Arc::clone(&entry.notify).notified_owned()
+            };
+
+            wait_future.await;
+        }
+    }
+
     /// Reserves one request unit for `key` before an expensive async operation
     /// (such as authentication) and returns the reservation timestamp so callers
     /// can refund it via [`Self::refund_key`] on success.
-    ///
-    /// Prevents concurrent bad-token bursts from bypassing the rate limit while
-    /// an authenticator is still in flight.
     pub fn reserve_key(&self, key: &str) -> Result<Instant, McpRateLimitError> {
         let now = Instant::now();
         self.check_key_at(key, now)?;
@@ -1182,7 +1383,7 @@ impl McpRateLimiter {
             if let Some(pos) = entry.timestamps.iter().rposition(|&t| t == token) {
                 entry.timestamps.remove(pos);
             }
-            if entry.timestamps.is_empty() {
+            if entry.timestamps.is_empty() && entry.in_flight == 0 {
                 inner.map.remove(&norm);
             }
         }
@@ -2096,5 +2297,77 @@ mod tests {
         assert!(rl.reserve_key("auth:ip:1.2.3.4").is_err());
         rl.refund_key("auth:ip:1.2.3.4", t1);
         assert!(rl.reserve_key("auth:ip:1.2.3.4").is_ok());
+    }
+
+    #[test]
+    fn r4_regression_l2_ip_cidr_parse_canonicalizes_ipv4_mapped_ipv6() {
+        let deny = IpCidr::parse("10.0.0.0/8").unwrap();
+        let mapped = IpCidr::parse("::ffff:10.0.0.5").unwrap();
+        assert!(deny.contains_cidr(&mapped));
+        assert!(deny.overlaps(&mapped));
+        assert_eq!(mapped, IpCidr::parse("10.0.0.5/32").unwrap());
+
+        let mapped_net = IpCidr::parse("::ffff:10.0.0.0/104").unwrap();
+        assert_eq!(mapped_net, deny);
+
+        let proxy = IpCidr::parse("::ffff:127.0.0.1").unwrap();
+        assert!(proxy.contains_ip("127.0.0.1".parse().unwrap()));
+        assert!(proxy.contains_ip("::ffff:127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn r4_regression_l3_rejects_ip_like_malformed_deny_entries() {
+        let allow_all = McpAclRule {
+            id: Some("allow".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::ExternalAgent],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        for bad in [
+            "10.0.0.0-255",
+            "10.0.0.0 - 10.0.0.255",
+            "10.0.0.x",
+            "10.0.0.5:22",
+            "2001:db8::zz",
+            "db-read/10.0.0.5:5432",
+        ] {
+            let deny = McpAclRule {
+                id: Some("bad-deny".to_string()),
+                effect: McpAclEffect::Deny,
+                targets: vec![bad.to_string()],
+                ..allow_all.clone()
+            };
+            assert!(
+                McpAclPolicy::try_new(vec![allow_all.clone(), deny]).is_err(),
+                "malformed IP-like deny entry {bad:?} must be rejected at policy validation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_regression_m2_acquire_auth_slot_map_full_concurrent_and_abort() {
+        // 1. Filling max_entries with 1-failure buckets must not reject a new valid caller.
+        let rl = McpRateLimiter::with_max_entries(5, Duration::from_secs(60), 8);
+        for i in 0..8 {
+            let p = rl
+                .acquire_auth_slot(&format!("auth:ip:10.0.0.{i}"))
+                .await
+                .unwrap();
+            p.record_failure();
+        }
+        let fresh = rl.acquire_auth_slot("auth:ip:198.51.100.1").await.unwrap();
+        drop(fresh); // valid auth -> 0 failures
+
+        // 2. Aborting / dropping permits before completion leaves 0 failures.
+        for _ in 0..10 {
+            let p = rl.acquire_auth_slot("auth:ip:198.51.100.2").await.unwrap();
+            drop(p);
+        }
+        assert!(rl.is_limited_key("auth:ip:198.51.100.2").is_ok());
     }
 }

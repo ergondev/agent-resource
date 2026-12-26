@@ -7122,5 +7122,82 @@ mod mcp_security_regressions {
                 1
             );
         }
+
+        // R4 L1: access_status filters the kinds catalogue as well as grants.
+        {
+            let (_d, mut st, _) = base().await;
+            st.access = Some(Arc::new(AccessBroker::new(vec![
+                AccessKind::db_read(vec!["prod-db".into(), "dev-db".into()]),
+                AccessKind::metrics_scrape(vec!["prom".into()]),
+            ])));
+            let url = serve(
+                st,
+                vec![("pod-token", pod_principal())],
+                vec![
+                    rule(
+                        TrustZone::InClusterPod,
+                        McpAclEffect::Allow,
+                        &["access_status"],
+                        &["*"],
+                    ),
+                    rule(
+                        TrustZone::InClusterPod,
+                        McpAclEffect::Deny,
+                        &["access_status"],
+                        &["db-read/prod-db"],
+                    ),
+                ],
+            )
+            .await;
+            let res = call_mcp(
+                &url,
+                "pod-token",
+                "access_status",
+                json!({"kind": "metrics-scrape"}),
+            )
+            .await;
+            assert_eq!(res["result"]["isError"], false);
+            let kinds = res["result"]["structuredContent"]["kinds"]
+                .as_object()
+                .unwrap();
+            assert!(kinds.contains_key("metrics-scrape"));
+            assert!(
+                !kinds.contains_key("db-read"),
+                "access_status kind=metrics-scrape must not leak denied db-read catalogue: {kinds:?}"
+            );
+
+            let res_dev = call_mcp(
+                &url,
+                "pod-token",
+                "access_status",
+                json!({"kind": "db-read", "target": "dev-db"}),
+            )
+            .await;
+            assert_eq!(res_dev["result"]["isError"], false);
+            let db_targets = res_dev["result"]["structuredContent"]["kinds"]["db-read"]["targets"]
+                .as_array()
+                .unwrap();
+            assert_eq!(db_targets, &vec![json!("dev-db")]);
+        }
+
+        // R4 L4: SSH certificate key_id stays distinct for two tokens with long org/workspace names.
+        {
+            let long_org = "organization-with-a-very-long-identifier-name-0123456789";
+            let long_ws = "workspace-with-a-very-long-identifier-name-9876543210";
+            let mut p1 = ext_principal_org(long_org, long_ws);
+            p1.token_id = "tok-alpha".into();
+            let mut p2 = ext_principal_org(long_org, long_ws);
+            p2.token_id = "tok-beta".into();
+            let c1 = super::super::non_pod_caller_for_principal(&p1);
+            let c2 = super::super::non_pod_caller_for_principal(&p2);
+            let k1 = agent_resource_broker::ssh::key_id_token(&c1.thread);
+            let k2 = agent_resource_broker::ssh::key_id_token(&c2.thread);
+            assert_ne!(
+                k1, k2,
+                "truncated 64-char SSH key_id thread token must remain distinct for different tokens"
+            );
+            assert!(k1.contains("tok-alpha"));
+            assert!(k2.contains("tok-beta"));
+        }
     }
 }
