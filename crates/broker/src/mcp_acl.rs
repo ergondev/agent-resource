@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -58,15 +59,32 @@ impl McpPrincipal {
     }
 }
 
+/// Maximum length for principal identifier fields.
+pub const MAX_PRINCIPAL_IDENT_LEN: usize = 256;
+/// Maximum length for audit event string fields (`tool`, `target`, `reason`).
+pub const MAX_AUDIT_FIELD_LEN: usize = 256;
+
 fn validate_ident(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{field} must not be empty"));
     }
-    if value.trim().is_empty() {
-        return Err(format!("{field} must not be whitespace only"));
+    if value.len() > MAX_PRINCIPAL_IDENT_LEN {
+        return Err(format!(
+            "{field} exceeds maximum length of {MAX_PRINCIPAL_IDENT_LEN}"
+        ));
     }
-    if value.chars().any(char::is_control) {
-        return Err(format!("{field} must not contain control characters"));
+    if value.trim() != value {
+        return Err(format!(
+            "{field} must not contain leading or trailing whitespace"
+        ));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(format!(
+            "{field} must contain only ASCII [A-Za-z0-9._:-] characters"
+        ));
     }
     Ok(())
 }
@@ -78,6 +96,8 @@ pub enum McpAuthError {
     MissingToken,
     #[error("invalid bearer token")]
     InvalidToken,
+    #[error("duplicate bearer token")]
+    DuplicateToken,
     #[error("invalid principal: {0}")]
     InvalidPrincipal(String),
     #[error("authentication backend error: {0}")]
@@ -143,6 +163,13 @@ impl StaticBearerAuthenticator {
             .validate()
             .map_err(McpAuthError::InvalidPrincipal)?;
         let digest = sha256_bytes(raw_token.as_bytes());
+        if self
+            .entries
+            .iter()
+            .any(|e| constant_time_eq_32(&e.digest, &digest))
+        {
+            return Err(McpAuthError::DuplicateToken);
+        }
         self.entries.push(StaticBearerEntry { digest, principal });
         Ok(self)
     }
@@ -156,6 +183,13 @@ impl StaticBearerAuthenticator {
         principal
             .validate()
             .map_err(McpAuthError::InvalidPrincipal)?;
+        if self
+            .entries
+            .iter()
+            .any(|e| constant_time_eq_32(&e.digest, &digest))
+        {
+            return Err(McpAuthError::DuplicateToken);
+        }
         self.entries.push(StaticBearerEntry { digest, principal });
         Ok(self)
     }
@@ -270,33 +304,165 @@ impl fmt::Display for McpAclLayer {
     }
 }
 
+/// Parsed IPv4 or IPv6 CIDR prefix for ACL target containment and overlap checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, prefix: u8 },
+    V6 { network: u128, prefix: u8 },
+}
+
+impl IpCidr {
+    /// Parses `a.b.c.d/p`, `a.b.c.d` (`/32`), `addr6/p`, or `addr6` (`/128`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some((ip_part, prefix_part)) = s.split_once('/') {
+            let ip: IpAddr = ip_part.parse().ok()?;
+            let prefix: u8 = prefix_part.parse().ok()?;
+            match ip {
+                IpAddr::V4(v4) if prefix <= 32 => {
+                    let mask = ipv4_mask(prefix);
+                    Some(Self::V4 {
+                        network: u32::from_be_bytes(v4.octets()) & mask,
+                        prefix,
+                    })
+                }
+                IpAddr::V6(v6) if prefix <= 128 => {
+                    let mask = ipv6_mask(prefix);
+                    Some(Self::V6 {
+                        network: u128::from_be_bytes(v6.octets()) & mask,
+                        prefix,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            let ip: IpAddr = s.parse().ok()?;
+            match ip {
+                IpAddr::V4(v4) => Some(Self::V4 {
+                    network: u32::from_be_bytes(v4.octets()),
+                    prefix: 32,
+                }),
+                IpAddr::V6(v6) => Some(Self::V6 {
+                    network: u128::from_be_bytes(v6.octets()),
+                    prefix: 128,
+                }),
+            }
+        }
+    }
+
+    /// Returns `true` if `self` completely contains `other` (`other` is a subnet of or equal to `self`).
+    pub fn contains_cidr(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (
+                Self::V4 {
+                    network: n1,
+                    prefix: p1,
+                },
+                Self::V4 {
+                    network: n2,
+                    prefix: p2,
+                },
+            ) => p1 <= p2 && (n2 & ipv4_mask(p1)) == n1,
+            (
+                Self::V6 {
+                    network: n1,
+                    prefix: p1,
+                },
+                Self::V6 {
+                    network: n2,
+                    prefix: p2,
+                },
+            ) => p1 <= p2 && (n2 & ipv6_mask(p1)) == n1,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `self` and `other` share at least one IP address.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.contains_cidr(other) || other.contains_cidr(self)
+    }
+
+    /// Returns canonical string representation (`network/prefix`).
+    pub fn canonical_string(&self) -> String {
+        match *self {
+            Self::V4 { network, prefix } => format!("{}/{}", Ipv4Addr::from(network), prefix),
+            Self::V6 { network, prefix } => format!("{}/{}", Ipv6Addr::from(network), prefix),
+        }
+    }
+}
+
+const fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        !0u32 << (32 - prefix)
+    }
+}
+
+const fn ipv6_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 128 {
+        u128::MAX
+    } else {
+        !0u128 << (128 - prefix)
+    }
+}
+
 /// Single multi-layer ACL rule.
 ///
 /// Every allowlist field is fail-closed: an empty vector matches NOTHING.
 /// Explicit wildcard `"*"` must be configured when matching all values of a
 /// string field (`orgs`, `workspaces`, `pods`, `agents`, `tools`, `targets`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpAclRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub effect: McpAclEffect,
-    #[serde(default)]
     pub trust_zones: Vec<TrustZone>,
-    #[serde(default)]
     pub orgs: Vec<String>,
-    #[serde(default)]
     pub workspaces: Vec<String>,
-    #[serde(default)]
     pub pods: Vec<String>,
-    #[serde(default)]
     pub agents: Vec<String>,
-    #[serde(default)]
     pub tools: Vec<String>,
-    #[serde(default)]
     pub targets: Vec<String>,
 }
 
 impl McpAclRule {
+    /// Validates that no match layer is empty and no string entry is empty or malformed.
+    pub fn validate(&self) -> Result<(), String> {
+        let label = self.id.as_deref().unwrap_or("<unnamed>");
+        if self.trust_zones.is_empty() {
+            return Err(format!("rule '{label}': trust_zones must not be empty"));
+        }
+        for (field, list) in [
+            ("orgs", &self.orgs),
+            ("workspaces", &self.workspaces),
+            ("pods", &self.pods),
+            ("agents", &self.agents),
+            ("tools", &self.tools),
+            ("targets", &self.targets),
+        ] {
+            if list.is_empty() {
+                return Err(format!("rule '{label}': {field} must not be empty"));
+            }
+            for item in list {
+                if item.is_empty() || item.trim() != item || item.chars().any(char::is_control) {
+                    return Err(format!(
+                        "rule '{label}': {field} contains empty, whitespace-padded, or control-char entry"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn matches_trust_zone(&self, zone: TrustZone) -> bool {
         !self.trust_zones.is_empty() && self.trust_zones.contains(&zone)
     }
@@ -319,6 +485,53 @@ impl McpAclRule {
             Some(v) => list.iter().any(|entry| entry == v),
             None => false,
         }
+    }
+
+    fn matches_target_for_allow(list: &[String], value: Option<&str>) -> bool {
+        if list.is_empty() {
+            return false;
+        }
+        if list.iter().any(|entry| entry == "*") {
+            return true;
+        }
+        let Some(v) = value else {
+            return false;
+        };
+        let req_cidr = IpCidr::parse(v);
+        list.iter().any(|entry| {
+            if entry == v {
+                return true;
+            }
+            if let (Some(rule_cidr), Some(rc)) = (IpCidr::parse(entry), req_cidr) {
+                return rule_cidr.contains_cidr(&rc);
+            }
+            false
+        })
+    }
+
+    fn matches_target_for_deny(list: &[String], value: Option<&str>) -> bool {
+        if list.is_empty() {
+            return false;
+        }
+        if list.iter().any(|entry| entry == "*") {
+            return true;
+        }
+        // Fail closed: when a target-scoped Deny rule matches principal & tool,
+        // a targetless call (e.g. broad "revoke all") must be denied rather than
+        // bypassing the target-scoped Deny.
+        let Some(v) = value else {
+            return true;
+        };
+        let req_cidr = IpCidr::parse(v);
+        list.iter().any(|entry| {
+            if entry == v {
+                return true;
+            }
+            if let (Some(rule_cidr), Some(rc)) = (IpCidr::parse(entry), req_cidr) {
+                return rule_cidr.overlaps(&rc);
+            }
+            false
+        })
     }
 
     /// Returns `true` if every layer matches `(principal, tool, target)`.
@@ -351,7 +564,11 @@ impl McpAclRule {
         if !Self::matches_required_str(&self.tools, tool) {
             return Some(McpAclLayer::Tool);
         }
-        if !Self::matches_optional_str(&self.targets, target) {
+        let target_ok = match self.effect {
+            McpAclEffect::Allow => Self::matches_target_for_allow(&self.targets, target),
+            McpAclEffect::Deny => Self::matches_target_for_deny(&self.targets, target),
+        };
+        if !target_ok {
             return Some(McpAclLayer::Target);
         }
         None
@@ -416,6 +633,7 @@ impl McpAclDecision {
 /// - Empty allowlist fields within a rule match nothing.
 /// - Any matching `Deny` rule overrides all `Allow` rules at every layer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpAclPolicy {
     #[serde(default)]
     pub rules: Vec<McpAclRule>,
@@ -426,9 +644,55 @@ impl McpAclPolicy {
         Self { rules }
     }
 
+    /// Constructs and validates an [`McpAclPolicy`], rejecting any rule with
+    /// empty or malformed match layers.
+    pub fn try_new(rules: Vec<McpAclRule>) -> Result<Self, String> {
+        let policy = Self { rules };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validates all rules in the policy.
+    pub fn validate(&self) -> Result<(), String> {
+        for rule in &self.rules {
+            rule.validate()?;
+        }
+        Ok(())
+    }
+
     /// Empty default-deny policy.
     pub fn deny_all() -> Self {
         Self { rules: Vec::new() }
+    }
+
+    /// Evaluates `(principal, tool, targets)` across the full normalized target set.
+    ///
+    /// - If `targets` is empty, evaluates `(principal, tool, None)`.
+    /// - If `targets` is non-empty, requires zero matching `Deny` rules on ANY target
+    ///   and at least one matching `Allow` rule on EVERY target.
+    pub fn evaluate_targets(
+        &self,
+        principal: &McpPrincipal,
+        tool: &str,
+        targets: &[String],
+    ) -> McpAclDecision {
+        if targets.is_empty() {
+            return self.evaluate(principal, tool, None);
+        }
+        // Check Deny across all targets first so explicit Deny always takes precedence.
+        for t in targets {
+            let decision = self.evaluate(principal, tool, Some(t.as_str()));
+            if decision.layer() == Some(McpAclLayer::ExplicitDeny) {
+                return decision;
+            }
+        }
+        for t in targets {
+            let decision = self.evaluate(principal, tool, Some(t.as_str()));
+            if !decision.is_allow() {
+                return decision;
+            }
+        }
+        McpAclDecision::Allow
     }
 
     /// Evaluates `(principal, tool, target)` against all rules.
@@ -454,12 +718,24 @@ impl McpAclPolicy {
             };
         }
         if let Some(t) = target
-            && (t.is_empty() || t.chars().any(char::is_control))
+            && (t.is_empty() || t.trim() != t || t.chars().any(char::is_control))
         {
             return McpAclDecision::Deny {
                 layer: McpAclLayer::Target,
                 reason: "invalid target value".to_string(),
             };
+        }
+
+        // Fail closed if any Deny rule is malformed (e.g. empty match layer).
+        for rule in &self.rules {
+            if rule.effect == McpAclEffect::Deny
+                && let Err(err) = rule.validate()
+            {
+                return McpAclDecision::Deny {
+                    layer: McpAclLayer::ExplicitDeny,
+                    reason: format!("invalid deny rule fails closed: {err}"),
+                };
+            }
         }
 
         // Explicit Deny always wins across every rule and layer.
@@ -555,40 +831,21 @@ pub struct McpRateLimitError {
     pub retry_after_secs: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PrincipalRateKey {
-    token_id: String,
-    org: String,
-    workspace: String,
-    agent: String,
+#[derive(Debug, Default)]
+struct SlidingWindowEntry {
+    timestamps: VecDeque<Instant>,
 }
 
-impl From<&McpPrincipal> for PrincipalRateKey {
-    fn from(p: &McpPrincipal) -> Self {
-        Self {
-            token_id: p.token_id.clone(),
-            org: p.org.clone(),
-            workspace: p.workspace.clone(),
-            agent: p.agent.clone(),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct WindowEntry {
-    window_start: Instant,
-    count: usize,
-}
-
-/// Per-principal fixed-window rate limiter.
+/// Per-key sliding-window rate limiter.
 ///
-/// Fails closed if `max_requests == 0` or `window` is zero.
+/// Prevents boundary double-bursts by tracking exact request timestamps within
+/// the trailing `window`. Fails closed if `max_requests == 0` or `window` is zero.
 #[derive(Clone)]
 pub struct McpRateLimiter {
     max_requests: usize,
     window: Duration,
     max_entries: usize,
-    state: Arc<Mutex<HashMap<PrincipalRateKey, WindowEntry>>>,
+    state: Arc<Mutex<HashMap<String, SlidingWindowEntry>>>,
 }
 
 impl McpRateLimiter {
@@ -607,6 +864,13 @@ impl McpRateLimiter {
         }
     }
 
+    fn principal_key(principal: &McpPrincipal) -> String {
+        format!(
+            "p:{}:{}:{}:{}",
+            principal.token_id, principal.org, principal.workspace, principal.agent
+        )
+    }
+
     /// Checks and consumes one request unit for `principal`.
     pub fn check(&self, principal: &McpPrincipal) -> Result<(), McpRateLimitError> {
         self.check_at(principal, Instant::now())
@@ -618,17 +882,36 @@ impl McpRateLimiter {
         principal: &McpPrincipal,
         now: Instant,
     ) -> Result<(), McpRateLimitError> {
+        let key = Self::principal_key(principal);
+        self.check_key_at(&key, now)
+    }
+
+    /// Checks and consumes one request unit for an arbitrary bucket key (e.g. client IP or unauth bucket).
+    pub fn check_key(&self, key: &str) -> Result<(), McpRateLimitError> {
+        self.check_key_at(key, Instant::now())
+    }
+
+    /// Deterministic clock entry point for arbitrary keys.
+    pub fn check_key_at(&self, key: &str, now: Instant) -> Result<(), McpRateLimitError> {
         if self.max_requests == 0 || self.window.is_zero() {
             return Err(McpRateLimitError {
                 retry_after_secs: 1,
             });
         }
 
-        let key = PrincipalRateKey::from(principal);
         let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
-        if map.len() >= self.max_entries && !map.contains_key(&key) {
-            map.retain(|_, entry| now.duration_since(entry.window_start) < self.window);
+        if map.len() >= self.max_entries && !map.contains_key(key) {
+            map.retain(|_, entry| {
+                while let Some(&front) = entry.timestamps.front() {
+                    if now.duration_since(front) >= self.window {
+                        entry.timestamps.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !entry.timestamps.is_empty()
+            });
             if map.len() >= self.max_entries {
                 return Err(McpRateLimitError {
                     retry_after_secs: self.window.as_secs().max(1),
@@ -636,27 +919,33 @@ impl McpRateLimiter {
             }
         }
 
-        let entry = map.entry(key).or_insert(WindowEntry {
-            window_start: now,
-            count: 0,
-        });
-
-        let elapsed = now.duration_since(entry.window_start);
-        if elapsed >= self.window {
-            entry.window_start = now;
-            entry.count = 1;
-            return Ok(());
+        let entry = map.entry(key.to_string()).or_default();
+        while let Some(&front) = entry.timestamps.front() {
+            if now.duration_since(front) >= self.window {
+                entry.timestamps.pop_front();
+            } else {
+                break;
+            }
         }
 
-        if entry.count >= self.max_requests {
+        if entry.timestamps.len() >= self.max_requests {
+            let oldest = entry.timestamps.front().copied().unwrap_or(now);
+            let elapsed = now.duration_since(oldest);
             let remaining = self.window.saturating_sub(elapsed);
             let retry_after_secs = remaining.as_secs().max(1);
             return Err(McpRateLimitError { retry_after_secs });
         }
 
-        entry.count += 1;
+        entry.timestamps.push_back(now);
         Ok(())
     }
+}
+
+fn truncate_audit_str(s: String, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s;
+    }
+    s.chars().take(max_chars).collect()
 }
 
 /// Secret-safe structured audit record emitted for every MCP `tools/call`.
@@ -702,12 +991,31 @@ impl McpAuditEvent {
             workspace: principal.workspace.clone(),
             pod: principal.pod.clone(),
             agent: principal.agent.clone(),
-            tool: tool.into(),
-            target,
+            tool: truncate_audit_str(tool.into(), MAX_AUDIT_FIELD_LEN),
+            target: target.map(|t| truncate_audit_str(t, MAX_AUDIT_FIELD_LEN)),
             decision: decision.into(),
             deny_layer,
             approval_id,
-            reason,
+            reason: reason.map(|r| truncate_audit_str(r, MAX_AUDIT_FIELD_LEN)),
+        }
+    }
+
+    /// Secret-safe audit record for failed authentication attempts (never includes raw tokens).
+    pub fn auth_denied(method: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            timestamp: Utc::now(),
+            token_id: "unauthenticated".to_string(),
+            trust_zone: TrustZone::ExternalAgent,
+            org: String::new(),
+            workspace: String::new(),
+            pod: None,
+            agent: String::new(),
+            tool: truncate_audit_str(method.into(), MAX_AUDIT_FIELD_LEN),
+            target: None,
+            decision: "auth_denied".to_string(),
+            deny_layer: Some(McpAclLayer::Principal),
+            approval_id: None,
+            reason: Some(truncate_audit_str(reason.into(), MAX_AUDIT_FIELD_LEN)),
         }
     }
 }
@@ -991,5 +1299,174 @@ mod tests {
         assert!(limiter.check_at(&p, t0 + Duration::from_secs(5)).is_ok());
         assert!(limiter.check_at(&p, t0 + Duration::from_secs(10)).is_err());
         assert!(limiter.check_at(&p, t0 + Duration::from_secs(61)).is_ok());
+    }
+
+    #[test]
+    fn sliding_window_prevents_boundary_double_burst() {
+        let p = sample_principal(TrustZone::ExternalAgent);
+        let t0 = Instant::now();
+        let limiter = McpRateLimiter::new(2, Duration::from_secs(60));
+        // Two requests near end of first 60s window
+        assert!(limiter.check_at(&p, t0 + Duration::from_secs(55)).is_ok());
+        assert!(limiter.check_at(&p, t0 + Duration::from_secs(59)).is_ok());
+        // At t0+61s, both prior timestamps are still within the trailing 60s window!
+        assert!(limiter.check_at(&p, t0 + Duration::from_secs(61)).is_err());
+        // Once t0+55s ages out at t0+115s, one slot opens
+        assert!(limiter.check_at(&p, t0 + Duration::from_secs(115)).is_ok());
+    }
+
+    #[test]
+    fn principal_validation_rejects_whitespace_wildcard_and_bidi_chars() {
+        for bad in [
+            " acme",
+            "acme ",
+            "*",
+            "acme*",
+            "acme\u{200B}corp",
+            "acme\u{202E}corp",
+            "acme/corp",
+        ] {
+            let mut p = sample_principal(TrustZone::ExternalAgent);
+            p.org = bad.to_string();
+            assert!(
+                p.validate().is_err(),
+                "expected principal with org={bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_token_digest_is_rejected() {
+        let p1 = sample_principal(TrustZone::ExternalAgent);
+        let p2 = sample_principal(TrustZone::InternalService);
+        let auth = StaticBearerAuthenticator::new()
+            .with_token("same-secret-token", p1)
+            .unwrap();
+        let err = auth
+            .with_token("same-secret-token", p2)
+            .expect_err("duplicate token must be rejected");
+        assert!(matches!(err, McpAuthError::DuplicateToken));
+    }
+
+    #[test]
+    fn acl_policy_rejects_unknown_fields_missing_layers_and_targetless_bypass() {
+        // Missing fields / typo in JSON must fail deserialization
+        let bad_missing = serde_json::from_str::<McpAclPolicy>(
+            r#"{"rules":[{"id":"no-ssh","effect":"deny","tools":["ssh_lease"]}]}"#,
+        );
+        assert!(bad_missing.is_err());
+
+        let bad_typo = serde_json::from_str::<McpAclPolicy>(
+            r#"{"rules":[{"id":"typo","effect":"deny","trust_zones":["external_agent"],"orgs":["*"],"workspaces":["*"],"pods":["*"],"agents":["*"],"tools":["ssh_lease"],"target":["*"]}]}"#,
+        );
+        assert!(bad_typo.is_err());
+
+        // try_new rejects empty match layers
+        let mut empty_layer = base_allow_rule();
+        empty_layer.tools.clear();
+        assert!(McpAclPolicy::try_new(vec![empty_layer]).is_err());
+
+        // Broken Deny rule fails closed even if constructed via ::new
+        let broken_deny = McpAclRule {
+            id: Some("broken".to_string()),
+            effect: McpAclEffect::Deny,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec![],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["ssh_lease".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        let policy = McpAclPolicy::new(vec![base_allow_rule(), broken_deny]);
+        let p = sample_principal(TrustZone::InClusterPod);
+        assert!(!policy.evaluate(&p, "resource_self", None).is_allow());
+
+        // Target-scoped Deny denies targetless call (None)
+        let target_deny = McpAclRule {
+            id: Some("deny-prod".to_string()),
+            effect: McpAclEffect::Deny,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["ssh_lease".to_string()],
+            targets: vec!["node-prod".to_string()],
+        };
+        let policy2 = McpAclPolicy::new(vec![base_allow_rule(), target_deny]);
+        assert!(!policy2.evaluate(&p, "ssh_lease", None).is_allow());
+        assert!(
+            policy2
+                .evaluate(&p, "ssh_lease", Some("node-dev"))
+                .is_allow()
+        );
+    }
+
+    #[test]
+    fn cidr_containment_and_overlap_enforced_in_acl() {
+        let p = sample_principal(TrustZone::InClusterPod);
+        let mut allow = base_allow_rule();
+        allow.tools = vec!["egress_grant".to_string()];
+        allow.targets = vec!["10.0.0.0/8".to_string()];
+        let deny = McpAclRule {
+            id: Some("deny-10-1".to_string()),
+            effect: McpAclEffect::Deny,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["egress_grant".to_string()],
+            targets: vec!["10.1.0.0/16".to_string()],
+        };
+        let policy = McpAclPolicy::new(vec![allow, deny]);
+
+        // Subnet inside 10.0.0.0/8 outside 10.1.0.0/16 is allowed
+        assert!(
+            policy
+                .evaluate_targets(&p, "egress_grant", &["10.2.0.5/32".to_string()])
+                .is_allow()
+        );
+        // Host inside denied 10.1.0.0/16 is denied
+        assert!(
+            !policy
+                .evaluate_targets(&p, "egress_grant", &["10.1.2.3/32".to_string()])
+                .is_allow()
+        );
+        // Supernet 0.0.0.0/0 overlaps denied 10.1.0.0/16 -> denied
+        assert!(
+            !policy
+                .evaluate_targets(&p, "egress_grant", &["0.0.0.0/0".to_string()])
+                .is_allow()
+        );
+        // Multi-target with one denied -> denied
+        assert!(
+            !policy
+                .evaluate_targets(
+                    &p,
+                    "egress_grant",
+                    &["10.2.0.5/32".to_string(), "10.1.0.1/32".to_string()]
+                )
+                .is_allow()
+        );
+    }
+
+    #[test]
+    fn audit_event_truncates_long_fields() {
+        let p = sample_principal(TrustZone::ExternalAgent);
+        let long = "x".repeat(500);
+        let ev = McpAuditEvent::from_principal(
+            &p,
+            &long,
+            Some(long.clone()),
+            "deny",
+            None,
+            None,
+            Some(long.clone()),
+        );
+        assert!(ev.tool.len() <= MAX_AUDIT_FIELD_LEN);
+        assert!(ev.target.as_deref().unwrap().len() <= MAX_AUDIT_FIELD_LEN);
+        assert!(ev.reason.as_deref().unwrap().len() <= MAX_AUDIT_FIELD_LEN);
     }
 }

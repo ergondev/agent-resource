@@ -22,8 +22,8 @@ use agent_resource_broker::access::{
 };
 use agent_resource_broker::approval_backend::{
     ApprovalBackend, CallbackCacheError, CallbackDecisionCache, CallbackReplayCache,
-    DEFAULT_CALLBACK_MAX_SKEW, HttpApprovalBackend, SubmittedRequestStore, callback_replay_key,
-    verify_callback_signature,
+    DEFAULT_CALLBACK_MAX_SKEW, HttpApprovalBackend, SubmissionReceipt, SubmittedRequestStore,
+    callback_replay_key, verify_callback_signature,
 };
 use agent_resource_broker::approval_failover::{
     ApprovalFailover, ApprovalMirror, NoopApprovalMirror,
@@ -43,9 +43,12 @@ use agent_resource_broker::lan_egress::{
 use agent_resource_broker::ledger::{
     KubeLedger, LEDGER_SWEEP_PERIOD, Ledger, LedgerError, SpentApproval, sweep_cutoff,
 };
-use agent_resource_broker::mcp_acl::McpPrincipal;
+use agent_resource_broker::mcp_acl::{McpPrincipal, TrustZone};
 use agent_resource_broker::mcp_server::{
-    McpServerState, McpToolExecutionOutput, McpToolExecutor, is_mutating_tool, mcp_router,
+    AccessGrantArgs, AccessRevokeArgs, AccessStatusArgs, EgressGrantArgs, EgressRevokeArgs,
+    EgressStatusArgs, McpCallContext, McpServerState, McpToolCall, McpToolExecutionOutput,
+    McpToolExecutor, ResourceRaiseArgs, ResourceRaiseRevokeArgs, ResourceSelfArgs, SshLeaseArgs,
+    SshRevokeArgs, SshStatusArgs, mcp_router,
 };
 use agent_resource_broker::podraise::{
     IdentifiedPod, PodRaiseRequest, PodRaiser, PodSelfResponse, newer_owner_deny, parse_milli_cpu,
@@ -98,6 +101,7 @@ const MAX_SECRET_BODY_BYTES: usize = 2 << 20;
 
 pub type HostPressureFn = Arc<dyn Fn(&str) -> Option<HostMemorySnapshot> + Send + Sync>;
 pub type ExtraMetricsFn = Arc<dyn Fn() -> String + Send + Sync>;
+pub type McpServerBuilderFn = Box<dyn FnOnce(Arc<BrokerState>) -> McpServerState + Send>;
 
 /// Pluggable host memory telemetry source for multi-node broker deployments.
 ///
@@ -133,7 +137,7 @@ pub struct BrokerExtensions {
     pub extra_access_kinds: Vec<AccessKind>,
     pub extra_routes: Option<Router>,
     pub extra_metrics: Option<ExtraMetricsFn>,
-    pub mcp: Option<McpServerState>,
+    pub mcp: Option<McpServerBuilderFn>,
 }
 
 #[derive(Clone)]
@@ -248,401 +252,1512 @@ pub fn broker_router_with_extensions(state: BrokerState, extra_routes: Option<Ro
     }
 }
 
-fn action_kind_for_mcp_tool(tool: &str) -> Option<ApprovalActionKind> {
-    match tool {
-        "resource_raise" => Some(ApprovalActionKind::PodRaise),
-        "ssh_lease" => Some(ApprovalActionKind::SshLease),
-        "access_grant" => Some(ApprovalActionKind::AccessGrant),
-        "egress_grant" => Some(ApprovalActionKind::LanEgress),
-        _ => None,
-    }
+fn api_error_to_mcp(err: ApiError) -> McpToolExecutionOutput {
+    McpToolExecutionOutput::err(&err.code, err.message)
 }
 
-fn caller_for_mcp_principal(principal: &McpPrincipal) -> PodCaller {
+fn non_pod_caller_for_principal(principal: &McpPrincipal) -> PodCaller {
     PodCaller {
-        pod: principal.pod.clone().unwrap_or_default(),
-        uid: String::new(),
-        session: principal.workspace.clone(),
+        pod: String::new(),
+        uid: format!("mcp:{}:{}", principal.trust_zone, principal.token_id),
+        session: format!(
+            "mcp:{}:{}:{}",
+            principal.trust_zone, principal.org, principal.workspace
+        ),
         node: String::new(),
-        thread: principal.agent.clone(),
+        thread: format!(
+            "mcp:{}:{}:{}",
+            principal.trust_zone, principal.token_id, principal.agent
+        ),
         machine: principal.org.clone(),
     }
 }
 
-/// `McpToolExecutor` implementation backed by [`BrokerState`].
+fn annotate_non_pod_reason(principal: &McpPrincipal, reason: &str) -> String {
+    format!(
+        "{reason} [mcp trust_zone={} token_id={} org={} workspace={} agent={}]",
+        principal.trust_zone,
+        principal.token_id,
+        principal.org,
+        principal.workspace,
+        principal.agent
+    )
+}
+
+fn parse_single_ipv4_target(raw: &str) -> Result<std::net::Ipv4Addr, Box<McpToolExecutionOutput>> {
+    let trimmed = raw.trim();
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let prefix: u8 = prefix_part.parse().map_err(|_| {
+            Box::new(McpToolExecutionOutput::err(
+                "invalid_ip",
+                format!("invalid CIDR prefix in {trimmed:?}"),
+            ))
+        })?;
+        if prefix != 32 {
+            return Err(Box::new(McpToolExecutionOutput::err(
+                "invalid_ip",
+                format!("LAN egress target must be a single IPv4 /32 address, got {trimmed:?}"),
+            )));
+        }
+        ip_part.parse::<std::net::Ipv4Addr>().map_err(|_| {
+            Box::new(McpToolExecutionOutput::err(
+                "invalid_ip",
+                format!("ip must be a single valid IPv4 address, got {trimmed:?}"),
+            ))
+        })
+    } else {
+        trimmed.parse::<std::net::Ipv4Addr>().map_err(|_| {
+            Box::new(McpToolExecutionOutput::err(
+                "invalid_ip",
+                format!("ip must be a single valid IPv4 address, got {trimmed:?}"),
+            ))
+        })
+    }
+}
+
+/// `McpToolExecutor` implementation backed by the live [`BrokerState`].
 ///
-/// Mutating tools enforce ADR 0031 structured owner approvals exclusively
-/// through [`ApprovalBackend`] with zero native prompt fallback.
+/// Reuses the broker's real identity verification, lineage resolution,
+/// validators, ADR 0031 structured approval pipeline, spent-approval ledger,
+/// and grant stores with zero native prompt fallback.
 #[derive(Clone)]
 pub struct BrokerMcpExecutor {
-    state: BrokerState,
+    state: Arc<BrokerState>,
 }
 
 impl BrokerMcpExecutor {
-    pub fn new(state: BrokerState) -> Self {
+    pub fn new(state: Arc<BrokerState>) -> Self {
         Self { state }
     }
 
-    fn build_mcp_approval_request(
+    /// Verifies caller pod identity via `PodRaiser::identify` for `InClusterPod`
+    /// and fails closed for non-pod trust zones or unverified pods.
+    async fn require_verified_pod(
         &self,
-        principal: &McpPrincipal,
-        tool: &str,
-        target: Option<&str>,
-        arguments: &serde_json::Value,
-        explicit_approval_id: Option<&str>,
-    ) -> StructuredApprovalRequest {
-        let now = Utc::now();
-        let caller = caller_for_mcp_principal(principal);
-        let reason = arguments
-            .get("reason")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("MCP tool request");
-        let namespace = &self.state.pods.namespace;
-        let window = self.state.approval_window;
-        match tool {
-            "ssh_lease" => {
-                let nodes: Vec<String> = arguments
-                    .get("nodes")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .filter(|v: &Vec<String>| !v.is_empty())
-                    .unwrap_or_else(|| vec![target.unwrap_or("unknown").to_string()]);
-                let mins = arguments
-                    .get("minutes")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(SSH_DEFAULT_MINUTES)
-                    .clamp(1, SSH_MAX_MINUTES);
-                build_ssh_lease_request(
-                    &caller,
-                    namespace,
-                    Vec::new(),
-                    &nodes,
-                    mins,
-                    SSH_MAX_MINUTES,
-                    reason,
-                    explicit_approval_id,
-                    now,
-                    window,
-                )
+        ctx: &McpCallContext,
+        requested_target: Option<&str>,
+    ) -> Result<IdentifiedPod, Box<McpToolExecutionOutput>> {
+        if ctx.principal.trust_zone != TrustZone::InClusterPod {
+            return Err(Box::new(McpToolExecutionOutput::err(
+                "pod_identity_required",
+                format!(
+                    "tool requires trust_zone 'in_cluster_pod' (got '{}')",
+                    ctx.principal.trust_zone
+                ),
+            )));
+        }
+        let Some(token) = ctx.bearer_token() else {
+            return Err(Box::new(McpToolExecutionOutput::err(
+                "pod_identity_unavailable",
+                "in-cluster pod bearer token is unavailable for verification",
+            )));
+        };
+        let identified = self
+            .state
+            .pods
+            .identify(token)
+            .await
+            .map_err(|e| Box::new(api_error_to_mcp(e)))?;
+        if let Some(ref claimed_pod) = ctx.principal.pod
+            && claimed_pod != &identified.caller.pod
+        {
+            return Err(Box::new(McpToolExecutionOutput::err(
+                "pod_identity_mismatch",
+                "authenticated principal pod does not match verified Kubernetes pod",
+            )));
+        }
+        if let Some(target) = requested_target
+            && target != identified.caller.pod
+        {
+            return Err(Box::new(McpToolExecutionOutput::err(
+                "target_mismatch",
+                "requested target pod does not match caller pod",
+            )));
+        }
+        Ok(identified)
+    }
+
+    /// Resolves caller identity + lineage for tools that also support
+    /// `InternalService` / `ExternalAgent` (currently SSH tools).
+    async fn resolve_ssh_caller(
+        &self,
+        ctx: &McpCallContext,
+    ) -> Result<(PodCaller, Vec<String>), Box<McpToolExecutionOutput>> {
+        match ctx.principal.trust_zone {
+            TrustZone::InClusterPod => {
+                let id = self.require_verified_pod(ctx, None).await?;
+                let lineage = resolve_caller_lineage(&self.state, &id.caller)
+                    .await
+                    .map_err(|e| Box::new(api_error_to_mcp(e)))?;
+                Ok((id.caller, lineage))
             }
-            "access_grant" => {
-                let kind_name = arguments
-                    .get("kind")
-                    .and_then(serde_json::Value::as_str)
-                    .or(target)
-                    .unwrap_or("access");
-                let mins = arguments
-                    .get("minutes")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(30)
-                    .clamp(1, 240);
-                let target_str = target.unwrap_or(kind_name);
-                let kind = AccessKind {
-                    name: kind_name.to_string(),
-                    label_key: self.state.access_label.clone(),
-                    label_value: kind_name.to_string(),
-                    default_minutes: mins,
-                    max_minutes: 240,
-                    description: format!("MCP access grant for {kind_name}"),
-                    targets: vec![target_str.to_string()],
-                    require_owner_approval: true,
-                };
-                build_access_grant_request(
-                    &caller,
-                    namespace,
-                    Vec::new(),
-                    &kind,
-                    target_str,
-                    mins,
-                    reason,
-                    explicit_approval_id,
-                    now,
-                    window,
-                )
-            }
-            "egress_grant" => {
-                let ip: std::net::Ipv4Addr = arguments
-                    .get("cidrs")
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| s.split('/').next())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
-                let ports: Vec<u16> = arguments
-                    .get("ports")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(serde_json::Value::as_u64)
-                            .filter_map(|p| u16::try_from(p).ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mins = arguments
-                    .get("minutes")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(LAN_EGRESS_DEFAULT_MINUTES)
-                    .clamp(1, LAN_EGRESS_MAX_MINUTES);
-                build_lan_egress_request(
-                    &caller,
-                    namespace,
-                    Vec::new(),
-                    ip,
-                    &ports,
-                    mins,
-                    reason,
-                    explicit_approval_id,
-                    now,
-                    window,
-                )
-            }
-            _ => {
-                let req_mem = arguments
-                    .get("memory")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| parse_size(s).ok())
-                    .map(|b| b.v);
-                let req_cpu = arguments
-                    .get("cpu")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| parse_milli_cpu(s).ok());
-                build_pod_raise_request(
-                    &caller,
-                    namespace,
-                    Vec::new(),
-                    0,
-                    req_mem,
-                    req_mem.unwrap_or(0),
-                    0,
-                    req_cpu,
-                    req_cpu.unwrap_or(0),
-                    None,
-                    self.state.auto_raise.min_free_ratio,
-                    reason,
-                    explicit_approval_id,
-                    now,
-                    window,
-                )
+            TrustZone::InternalService | TrustZone::ExternalAgent => {
+                let caller = non_pod_caller_for_principal(&ctx.principal);
+                let lineage = vec![caller.thread.clone()];
+                Ok((caller, lineage))
             }
         }
     }
 
+    /// Runs the shared ADR 0031 structured approval pipeline (zero native fallback).
+    ///
+    /// - When `explicit_id` is supplied, validates it via `lookup_structured_grant`
+    ///   (binding `request_hash`, `thread_id`, `action`, `approval_callback_cache`,
+    ///   expiry, and owner actor). Never allows caller-minted approval IDs.
+    /// - When `explicit_id` is absent, submits (or deduplicates via
+    ///   `find_active_by_hash`) through `submit_structured_approval_request`.
+    /// - Fails closed with `approval_backend_error` on backend or receipt errors.
     async fn enforce_structured_approval(
         &self,
-        principal: &McpPrincipal,
-        tool: &str,
-        target: Option<&str>,
-        arguments: &serde_json::Value,
-    ) -> Result<String, Box<McpToolExecutionOutput>> {
-        let expected_action = action_kind_for_mcp_tool(tool);
-        let explicit_id = arguments
-            .get("approval_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        approval_req: &StructuredApprovalRequest,
+        explicit_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<ValidatedGrant, Box<McpToolExecutionOutput>> {
+        if self.state.approval_backend.is_none()
+            && self.state.approval_callback_hmac_secret_file.is_none()
+        {
+            return Err(Box::new(McpToolExecutionOutput::err(
+                "approval_unsupported",
+                "no structured approval backend is configured",
+            )));
+        }
 
-        let Some(ref backend) = self.state.approval_backend else {
-            let req =
-                self.build_mcp_approval_request(principal, tool, target, arguments, explicit_id);
-            let id = req.approval_id.clone();
-            return Err(Box::new(McpToolExecutionOutput::approval_required(
-                Some(id.clone()),
-                serde_json::json!({
+        if let Some(raw_id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+            match lookup_structured_grant(&self.state, approval_req, Some(raw_id), now).await {
+                Ok(Some(grant)) => return Ok(grant),
+                Ok(None) => {
+                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                        Some(raw_id.to_string()),
+                        "approval_unknown",
+                        "approval_id does not match a submitted approval request",
+                    )));
+                }
+                Err(api_err) => {
+                    if api_err.code == "approval_backend_error" {
+                        return Err(Box::new(McpToolExecutionOutput::err(
+                            "approval_backend_error",
+                            api_err.message,
+                        )));
+                    }
+                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                        Some(raw_id.to_string()),
+                        &api_err.code,
+                        api_err.message,
+                    )));
+                }
+            }
+        }
+
+        match submit_structured_approval_request(&self.state, approval_req, now).await {
+            Ok((req, receipt)) => {
+                let approval_id = req.approval_id.clone();
+                let mut payload = serde_json::json!({
                     "ok": false,
                     "code": "approval_required",
                     "schema_version": APPROVAL_CONTRACT_VERSION,
                     "native_prompt_fallback": false,
-                    "approval_id": id,
+                    "approval_id": approval_id,
                     "approval_request": req,
-                }),
-            )));
+                });
+                if let Some(url) = receipt.and_then(|r| r.card_url) {
+                    payload["card_url"] = serde_json::json!(url);
+                }
+                Err(Box::new(McpToolExecutionOutput::approval_required(
+                    Some(approval_id),
+                    payload,
+                )))
+            }
+            Err(api_err) => Err(Box::new(McpToolExecutionOutput::err(
+                &api_err.code,
+                api_err.message,
+            ))),
+        }
+    }
+
+    async fn exec_resource_self(
+        &self,
+        ctx: &McpCallContext,
+        args: ResourceSelfArgs,
+    ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, args.target.as_deref()).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        let now = Utc::now();
+        let mut reapplied = Vec::new();
+        let lineage = match resolve_caller_lineage(&self.state, &id.caller).await {
+            Ok(l) => l,
+            Err(e) => return api_error_to_mcp(e),
+        };
+        let (mem_limit_bytes, cpu_limit_milli, raise_reapplied) =
+            maybe_reapply_pod_raise(&self.state, &id, &lineage, now).await;
+        if raise_reapplied {
+            reapplied.push("pod-raise".to_string());
+        }
+        let (_entries, access_reapplied) =
+            reattach_pod_access_grants(&self.state, &id, &lineage, now).await;
+        reapplied.extend(access_reapplied);
+
+        let (memory_high_bytes, soft_overhead_bytes) = if id.is_guaranteed_qos() {
+            (mem_limit_bytes, 0)
+        } else if raise_reapplied && mem_limit_bytes > id.mem_limit_bytes {
+            let soft = self.state.soft_overhead.for_max(mem_limit_bytes);
+            (soft.memory_high, soft.overhead_bytes)
+        } else if id.mem_request_bytes > 0 && id.mem_request_bytes < mem_limit_bytes {
+            (id.mem_request_bytes, mem_limit_bytes - id.mem_request_bytes)
+        } else {
+            let soft = self.state.soft_overhead.for_max(mem_limit_bytes);
+            (soft.memory_high, soft.overhead_bytes)
         };
 
-        if let Some(approval_id) = explicit_id {
-            if !is_valid_approval_id(approval_id) {
-                return Err(Box::new(McpToolExecutionOutput::approval_denied(
-                    Some(approval_id.to_string()),
-                    "invalid_approval_id",
-                    "approval_id must match ^[A-Za-z0-9_-]{1,128}$",
-                )));
+        McpToolExecutionOutput::ok(serde_json::json!({
+            "ok": true,
+            "pod": id.caller.pod,
+            "uid": id.caller.uid,
+            "session": id.caller.session,
+            "node": id.caller.node,
+            "thread": id.caller.thread,
+            "memoryLimitBytes": mem_limit_bytes,
+            "memoryHighBytes": memory_high_bytes,
+            "softOverheadBytes": soft_overhead_bytes,
+            "cpuLimitMilli": cpu_limit_milli,
+            "maxMemoryBytes": self.state.pods.max_memory_bytes,
+            "maxCpuMilli": self.state.pods.max_cpu_milli,
+            "autoRaiseEnabled": self.state.auto_raise.enabled,
+            "autoRaiseMaxMemoryBytes": self.state.auto_raise.max_auto_memory_bytes,
+            "reappliedGrants": reapplied,
+        }))
+    }
+
+    async fn exec_resource_raise(
+        &self,
+        ctx: &McpCallContext,
+        args: ResourceRaiseArgs,
+    ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, args.target.as_deref()).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        let mem_bytes = if let Some(ref mem_str) = args.memory {
+            let parsed = parse_size(mem_str)
+                .ok()
+                .filter(|b| !b.inf)
+                .map(|b| b.v)
+                .ok_or_else(|| format!("invalid memory size {mem_str:?}"))
+                .or_else(|_| agent_resource_broker::podraise::parse_quantity(mem_str));
+            match parsed {
+                Ok(b) => Some(b),
+                Err(e) => return McpToolExecutionOutput::err("bad_memory", e),
             }
-            let decision = match backend.get_decision_by_id(approval_id).await {
-                Ok(d) => d,
-                Err(err) => {
-                    log_approval_backend_error("mcp_get_decision_by_id", &err.to_string());
-                    return Err(Box::new(McpToolExecutionOutput::err(
-                        "approval_backend_unavailable",
-                        "structured approval backend unavailable",
-                    )));
+        } else {
+            None
+        };
+        let cpu_milli = if let Some(ref cpu_str) = args.cpu {
+            match parse_milli_cpu(cpu_str) {
+                Ok(c) => Some(c),
+                Err(e) => return McpToolExecutionOutput::err("bad_cpu", e),
+            }
+        } else {
+            None
+        };
+        if mem_bytes.is_none() && cpu_milli.is_none() {
+            return McpToolExecutionOutput::err(
+                "invalid_value",
+                "specify 'memory', 'cpu', or both",
+            );
+        }
+        if let Some(m) = mem_bytes
+            && m > self.state.pods.max_memory_bytes
+        {
+            return McpToolExecutionOutput::err(
+                "above_ceiling",
+                format!(
+                    "requested memory exceeds maximum pod ceiling ({})",
+                    self.state.pods.max_memory_bytes
+                ),
+            );
+        }
+        if let Some(c) = cpu_milli
+            && c > self.state.pods.max_cpu_milli
+        {
+            return McpToolExecutionOutput::err(
+                "above_ceiling",
+                format!(
+                    "requested CPU exceeds maximum pod ceiling ({}m)",
+                    self.state.pods.max_cpu_milli
+                ),
+            );
+        }
+
+        let now = Utc::now();
+        let owner_thread = id.caller.thread.trim().to_string();
+        let host_snap = (self.state.host_pressure)(&id.caller.node);
+        let lineage = match resolve_caller_lineage(&self.state, &id.caller).await {
+            Ok(l) => l,
+            Err(e) => return api_error_to_mcp(e),
+        };
+
+        // Never let caller choose approval_id when building the request.
+        let approval_req = build_pod_raise_request(
+            &id.caller,
+            &self.state.pods.namespace,
+            lineage.clone(),
+            id.mem_limit_bytes,
+            mem_bytes,
+            self.state.pods.max_memory_bytes,
+            id.cpu_limit_milli,
+            cpu_milli,
+            self.state.pods.max_cpu_milli,
+            host_snap.as_ref(),
+            self.state.auto_raise.min_free_ratio,
+            &args.reason,
+            None,
+            now,
+            self.state.approval_window,
+        );
+
+        let grant = match self
+            .enforce_structured_approval(&approval_req, args.approval_id.as_deref(), now)
+            .await
+        {
+            Ok(g) => g,
+            Err(out) => {
+                if out.reason.as_deref() == Some("owner_declined") && !owner_thread.is_empty() {
+                    let key_payload = ThreadGrantPayload::PodRaise {
+                        memory_bytes: None,
+                        cpu_milli: None,
+                    };
+                    let gid = ThreadGrant::deterministic_id(
+                        &self.state.pods.namespace,
+                        &owner_thread,
+                        &key_payload,
+                    );
+                    let _ = self.state.thread_grants.revoke(&gid).await;
+                }
+                return *out;
+            }
+        };
+
+        match check_structured_pod_raise_declined(
+            &self.state,
+            &lineage,
+            grant.decided_at,
+            &owner_thread,
+        )
+        .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                return McpToolExecutionOutput::approval_denied(
+                    Some(grant.approval_id),
+                    "owner_declined",
+                    "a newer owner decline supersedes this pod raise approval",
+                );
+            }
+            Err(e) => return api_error_to_mcp(e),
+        }
+
+        let granted_mem = grant
+            .granted
+            .memory_bytes
+            .map(|m| m.min(self.state.pods.max_memory_bytes));
+        let granted_cpu = grant
+            .granted
+            .cpu_millis
+            .map(|c| c.min(self.state.pods.max_cpu_milli));
+
+        let mut effective_mem = granted_mem.or(mem_bytes);
+        let mut effective_cpu = granted_cpu.or(cpu_milli);
+        let mut granted_bytes_meta: Option<u64> = None;
+        let mut applied_bytes_meta: Option<u64> = None;
+        let mut clamped_meta = false;
+
+        if let Some(gm) = effective_mem
+            && gm > id.mem_limit_bytes
+        {
+            let live_snap = (self.state.host_pressure)(&id.caller.node);
+            let min_bytes = id
+                .mem_limit_bytes
+                .max(256 << 20)
+                .min(self.state.pods.max_memory_bytes);
+            match clamp_memory_to_live_headroom(
+                gm,
+                id.mem_limit_bytes,
+                min_bytes,
+                live_snap.as_ref(),
+                self.state.auto_raise.min_free_ratio,
+            ) {
+                Ok(clamped) => {
+                    granted_bytes_meta = Some(clamped.granted_bytes);
+                    applied_bytes_meta = Some(clamped.applied_bytes);
+                    clamped_meta = clamped.clamped;
+                    effective_mem = Some(clamped.applied_bytes);
+                }
+                Err(e) => return api_error_to_mcp(e),
+            }
+        }
+        effective_mem = effective_mem.map(|m| m.min(self.state.pods.max_memory_bytes));
+        effective_cpu = effective_cpu.map(|c| c.min(self.state.pods.max_cpu_milli));
+
+        let claim_id = format!("pod-raise:{}", grant.approval_id);
+        let spent = SpentApproval {
+            id: claim_id.clone(),
+            use_kind: "pod-raise".to_string(),
+            pod_uid: id.caller.uid.clone(),
+            pod: id.caller.pod.clone(),
+            session: id.caller.session.clone(),
+            thread: id.caller.thread.clone(),
+            request_id: args.request_id.clone().unwrap_or_default(),
+            at: now,
+            keep_until: Some(now + TimeDelta::seconds(THREAD_GRANT_WINDOW.as_secs() as i64)),
+            review_node: id.caller.node.clone(),
+            result: None,
+        };
+        if let Err(e) = self.state.ledger.claim(spent).await {
+            if matches!(e, LedgerError::ApprovalSpent) {
+                return McpToolExecutionOutput::approval_denied(
+                    Some(grant.approval_id),
+                    "approval_spent",
+                    "approval already spent",
+                );
+            }
+            log_approval_backend_error("mcp_pod_raise_ledger_claim", &e.to_string());
+            return McpToolExecutionOutput::err(
+                "ledger_unavailable",
+                "cannot record the spent approval",
+            );
+        }
+
+        match self
+            .state
+            .pods
+            .resize_patch_with_overhead(
+                &id.caller.pod,
+                effective_mem,
+                effective_cpu,
+                id.is_guaranteed_qos(),
+                &self.state.soft_overhead,
+            )
+            .await
+        {
+            Ok(applied_soft) => {
+                let root_thread = lineage
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| owner_thread.clone());
+                persist_pod_raise_grant(
+                    &self.state,
+                    &id.caller.node,
+                    Some(&lineage),
+                    &owner_thread,
+                    &root_thread,
+                    granted_mem,
+                    granted_cpu,
+                    &grant.approval_id,
+                    "owner",
+                    grant.decided_at,
+                )
+                .await;
+
+                let mut resp = serde_json::json!({
+                    "ok": true,
+                    "pod": id.caller.pod,
+                    "memoryBytes": effective_mem,
+                    "cpuMilli": effective_cpu,
+                    "approvedBy": "owner",
+                    "ownerThread": owner_thread,
+                    "approval_id": grant.approval_id,
+                });
+                if let Some(gb) = granted_bytes_meta {
+                    resp["grantedBytes"] = serde_json::json!(gb);
+                }
+                if let Some(ab) = applied_bytes_meta {
+                    resp["appliedBytes"] = serde_json::json!(ab);
+                    resp["clamped"] = serde_json::json!(clamped_meta);
+                }
+                if let Some(soft) = applied_soft {
+                    resp["memoryHighBytes"] = serde_json::json!(soft.memory_high);
+                    resp["softOverheadBytes"] = serde_json::json!(soft.overhead_bytes);
+                }
+                let mut out = McpToolExecutionOutput::ok(resp);
+                out.approval_id = Some(grant.approval_id);
+                out.decision = Some("allow_approved".to_string());
+                out
+            }
+            Err(e) => {
+                let _ = self.state.ledger.release(&claim_id).await;
+                api_error_to_mcp(e)
+            }
+        }
+    }
+
+    async fn exec_resource_raise_revoke(
+        &self,
+        ctx: &McpCallContext,
+        args: ResourceRaiseRevokeArgs,
+    ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, args.target.as_deref()).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        let thread = id.caller.thread.trim();
+        if thread.is_empty() {
+            return McpToolExecutionOutput::ok(serde_json::json!({
+                "ok": true,
+                "revoked": false,
+            }));
+        }
+        let key_payload = ThreadGrantPayload::PodRaise {
+            memory_bytes: None,
+            cpu_milli: None,
+        };
+        let gid = ThreadGrant::deterministic_id(&self.state.pods.namespace, thread, &key_payload);
+        match self.state.thread_grants.revoke(&gid).await {
+            Ok(revoked) => McpToolExecutionOutput::ok(serde_json::json!({
+                "ok": true,
+                "revoked": revoked,
+            })),
+            Err(e) => McpToolExecutionOutput::err(
+                "grant_store_error",
+                format!("cannot revoke thread raise grant: {e}"),
+            ),
+        }
+    }
+
+    async fn exec_ssh_status(
+        &self,
+        ctx: &McpCallContext,
+        args: SshStatusArgs,
+    ) -> McpToolExecutionOutput {
+        let Some(ref ssh) = self.state.ssh else {
+            return McpToolExecutionOutput::err(
+                "subsystem_unavailable",
+                "pod ssh access is not set up on this backend",
+            );
+        };
+        let (caller, lineage) = match self.resolve_ssh_caller(ctx).await {
+            Ok(v) => v,
+            Err(out) => return *out,
+        };
+        let now = Utc::now();
+        let mut grants: Vec<SshGrant> = ssh
+            .active_grants(now)
+            .into_iter()
+            .filter(|g| g.pod_uid == caller.uid)
+            .collect();
+        if grants.is_empty()
+            && !caller.thread.trim().is_empty()
+            && let Ok(durable) = active_grants_for_lineage(
+                self.state.thread_grants.as_ref(),
+                &self.state.pods.namespace,
+                &lineage,
+                now,
+            )
+            .await
+        {
+            for g in durable {
+                if let ThreadGrantPayload::Ssh {
+                    nodes,
+                    total_minutes,
+                } = g.payload
+                {
+                    grants.push(SshGrant {
+                        id: g.id,
+                        pod_uid: caller.uid.clone(),
+                        pod: caller.pod.clone(),
+                        thread: caller.thread.clone(),
+                        session: caller.session.clone(),
+                        user: ssh_user_for(&caller.uid),
+                        uid: ssh_uid_for(&caller.uid),
+                        nodes,
+                        key_id: String::new(),
+                        serial: 0,
+                        issued_at: g.granted_at,
+                        expires_at: g.expires_at,
+                        total_minutes,
+                        cancelled: false,
+                    });
+                }
+            }
+        }
+        if let Some(ref target) = args.target {
+            grants.retain(|g| g.nodes.iter().any(|n| n == target));
+        }
+        McpToolExecutionOutput::ok(serde_json::json!({
+            "ok": true,
+            "grants": grants,
+        }))
+    }
+
+    async fn exec_ssh_lease(
+        &self,
+        ctx: &McpCallContext,
+        args: SshLeaseArgs,
+    ) -> McpToolExecutionOutput {
+        let Some(ref ssh) = self.state.ssh else {
+            return McpToolExecutionOutput::err(
+                "subsystem_unavailable",
+                "pod ssh access is not set up on this backend",
+            );
+        };
+        let (caller, lineage) = match self.resolve_ssh_caller(ctx).await {
+            Ok(v) => v,
+            Err(out) => return *out,
+        };
+        let public_key = match args.public_key.as_deref() {
+            Some(pk) if !pk.trim().is_empty() => pk.trim().to_string(),
+            _ => {
+                ssh.inc("bad_request");
+                return McpToolExecutionOutput::err("bad_request", "public_key is required");
+            }
+        };
+        let (nodes, mins) = match validate_ssh_nodes(
+            ssh.external_nodes.as_ref(),
+            &args.nodes,
+            args.minutes.unwrap_or(0),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                ssh.inc("bad_request");
+                return api_error_to_mcp(e);
+            }
+        };
+        let now = Utc::now();
+        let max_mins = nodes
+            .iter()
+            .filter_map(|n| ssh.external_nodes.get(n))
+            .map(|ext| (ext.max_minutes.max(1) as u64).min(SSH_MAX_MINUTES))
+            .min()
+            .unwrap_or(SSH_MAX_MINUTES);
+        let card_reason = if ctx.principal.trust_zone == TrustZone::InClusterPod {
+            args.reason.clone()
+        } else {
+            annotate_non_pod_reason(&ctx.principal, &args.reason)
+        };
+        let approval_req = build_ssh_lease_request(
+            &caller,
+            &self.state.pods.namespace,
+            lineage.clone(),
+            &nodes,
+            mins,
+            max_mins,
+            &card_reason,
+            None,
+            now,
+            self.state.approval_window,
+        );
+
+        let grant = match self
+            .enforce_structured_approval(&approval_req, args.approval_id.as_deref(), now)
+            .await
+        {
+            Ok(g) => g,
+            Err(out) => {
+                ssh.inc("not_approved");
+                return *out;
+            }
+        };
+
+        let granted_secs = grant.granted.duration_seconds.unwrap_or(mins * 60);
+        let effective_mins = duration_secs_to_minutes_floor(granted_secs).min(max_mins);
+        let verified_req = SshLeaseRequest {
+            public_key,
+            nodes,
+            minutes: effective_mins,
+            reason: card_reason,
+            request_id: args.request_id.unwrap_or_default(),
+            approval_id: grant.approval_id.clone(),
+        };
+        match ssh.lease(&caller, &verified_req, now).await {
+            Ok(resp) => {
+                if !caller.thread.trim().is_empty() {
+                    let root_thread = lineage
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| caller.thread.clone());
+                    let payload = ThreadGrantPayload::Ssh {
+                        nodes: resp.grant.nodes.clone(),
+                        total_minutes: resp.grant.total_minutes,
+                    };
+                    let tg = ThreadGrant {
+                        id: ThreadGrant::deterministic_id(
+                            &self.state.pods.namespace,
+                            caller.thread.trim(),
+                            &payload,
+                        ),
+                        namespace: self.state.pods.namespace.clone(),
+                        owner_thread: caller.thread.trim().to_string(),
+                        root_thread,
+                        scope: GrantScope::SameThread,
+                        payload,
+                        approval_id: grant.approval_id.clone(),
+                        approved_by: "owner".to_string(),
+                        granted_at: resp.grant.issued_at,
+                        expires_at: resp.grant.expires_at,
+                        revoked: false,
+                        revoked_at: None,
+                    };
+                    let _ = self.state.thread_grants.upsert(tg).await;
+                }
+                let mut payload = serde_json::to_value(&resp)
+                    .unwrap_or_else(|_| serde_json::json!({ "ok": true }));
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".to_string(), serde_json::json!(true));
+                    obj.insert(
+                        "approval_id".to_string(),
+                        serde_json::json!(grant.approval_id),
+                    );
+                }
+                let mut out = McpToolExecutionOutput::ok(payload);
+                out.approval_id = Some(grant.approval_id);
+                out.decision = Some("allow_approved".to_string());
+                out
+            }
+            Err(e) => api_error_to_mcp(e),
+        }
+    }
+
+    async fn exec_ssh_revoke(
+        &self,
+        ctx: &McpCallContext,
+        _args: SshRevokeArgs,
+    ) -> McpToolExecutionOutput {
+        let Some(ref ssh) = self.state.ssh else {
+            return McpToolExecutionOutput::err(
+                "subsystem_unavailable",
+                "pod ssh access is not set up on this backend",
+            );
+        };
+        let (caller, _) = match self.resolve_ssh_caller(ctx).await {
+            Ok(v) => v,
+            Err(out) => return *out,
+        };
+        let cancelled_pod = ssh.cancel(&caller.uid);
+        let cancelled_thread = ssh.cancel_for_thread(&caller.thread);
+        let mut cancelled_durable = false;
+        if !caller.thread.trim().is_empty() {
+            let key_payload = ThreadGrantPayload::Ssh {
+                nodes: Vec::new(),
+                total_minutes: 0,
+            };
+            let gid = ThreadGrant::deterministic_id(
+                &self.state.pods.namespace,
+                caller.thread.trim(),
+                &key_payload,
+            );
+            match self.state.thread_grants.revoke(&gid).await {
+                Ok(revoked) => {
+                    cancelled_durable = revoked;
+                }
+                Err(e) => {
+                    return McpToolExecutionOutput::err(
+                        "grant_revoke_failed",
+                        format!("cannot revoke durable ssh grant: {e}"),
+                    );
+                }
+            }
+        }
+        let cancelled = cancelled_pod || cancelled_thread || cancelled_durable;
+        McpToolExecutionOutput::ok(serde_json::json!({
+            "ok": true,
+            "cancelled": cancelled,
+        }))
+    }
+
+    async fn exec_access_status(
+        &self,
+        ctx: &McpCallContext,
+        args: AccessStatusArgs,
+    ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        let Some(ref access) = self.state.access else {
+            return McpToolExecutionOutput::err(
+                "subsystem_unavailable",
+                "access grants are not set up on this backend",
+            );
+        };
+        let now = Utc::now();
+        let lineage = match resolve_caller_lineage(&self.state, &id.caller).await {
+            Ok(l) => l,
+            Err(e) => return api_error_to_mcp(e),
+        };
+        let mut grants = reattach_pod_access_grants(&self.state, &id, &lineage, now)
+            .await
+            .0;
+        if let Some(ref target) = args.target {
+            grants.retain(|g| &g.target == target || &g.kind == target);
+        }
+        let mut kinds = serde_json::Map::new();
+        for name in access.kind_names() {
+            if let Some(k) = access.kinds.get(&name) {
+                kinds.insert(
+                    name,
+                    serde_json::json!({
+                        "defaultMinutes": k.default_minutes,
+                        "maxMinutes": k.max_minutes,
+                        "targets": k.targets,
+                    }),
+                );
+            }
+        }
+        McpToolExecutionOutput::ok(serde_json::json!({
+            "ok": true,
+            "grants": grants,
+            "kinds": kinds,
+        }))
+    }
+
+    async fn exec_access_grant(
+        &self,
+        ctx: &McpCallContext,
+        args: AccessGrantArgs,
+    ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        let Some(ref access) = self.state.access else {
+            return McpToolExecutionOutput::err(
+                "subsystem_unavailable",
+                "access grants are not set up on this backend",
+            );
+        };
+        let mut effective_req = AccessRequest {
+            kind: args.kind.clone(),
+            target: args.target.clone(),
+            minutes: args.minutes.unwrap_or(0),
+            reason: args.reason.clone(),
+            request_id: args.request_id.clone().unwrap_or_default(),
+            approval_id: args.approval_id.clone().unwrap_or_default(),
+        };
+        let kind = match effective_req.validate(&access.kinds) {
+            Ok(k) => k.clone(),
+            Err(e) => {
+                access.record_request(&effective_req.kind, "rejected").await;
+                return api_error_to_mcp(e);
+            }
+        };
+        if kind.targets.is_empty()
+            || !kind
+                .targets
+                .iter()
+                .any(|t| t == effective_req.target.trim())
+        {
+            access
+                .record_request(&effective_req.kind, "not_allowed")
+                .await;
+            return McpToolExecutionOutput::err(
+                "target_not_allowed",
+                format!(
+                    "target {:?} is not allowed for access kind {:?}",
+                    effective_req.target, effective_req.kind
+                ),
+            );
+        }
+
+        let now = Utc::now();
+        let mins = effective_req.effective_minutes(&kind);
+        let lineage = match resolve_caller_lineage(&self.state, &id.caller).await {
+            Ok(l) => l,
+            Err(e) => {
+                access.record_request(&effective_req.kind, "error").await;
+                return api_error_to_mcp(e);
+            }
+        };
+
+        let (approval_value, approved_by, claimed_approval_id, raw_approval_id) = if kind
+            .require_owner_approval
+        {
+            let approval_req = build_access_grant_request(
+                &id.caller,
+                &self.state.pods.namespace,
+                lineage.clone(),
+                &kind,
+                &effective_req.target,
+                mins,
+                &effective_req.reason,
+                None,
+                now,
+                self.state.approval_window,
+            );
+            let grant = match self
+                .enforce_structured_approval(&approval_req, args.approval_id.as_deref(), now)
+                .await
+            {
+                Ok(g) => g,
+                Err(out) => {
+                    access.record_request(&effective_req.kind, "denied").await;
+                    return *out;
                 }
             };
-            if let Some(decision) = decision {
-                if decision.schema_version != APPROVAL_CONTRACT_VERSION {
-                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
-                        Some(approval_id.to_string()),
-                        "unsupported_schema_version",
-                        "unsupported approval decision schema version",
-                    )));
-                }
-                if decision.actor_kind != DecisionActorKind::Owner {
-                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
-                        Some(approval_id.to_string()),
-                        "not_owner",
-                        "decision actor is not an owner",
-                    )));
-                }
-                if !decision.settled {
-                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
-                        Some(approval_id.to_string()),
-                        "approval_not_settled",
-                        "approval decision is not settled",
-                    )));
-                }
-                if let (Some(expected), Some(actual)) = (expected_action, decision.action)
-                    && expected != actual
-                {
-                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
-                        Some(approval_id.to_string()),
-                        "approval_mismatch",
-                        "approval decision action does not match requested tool",
-                    )));
-                }
-                let now = Utc::now();
-                if decision.decided_at > now + TimeDelta::seconds(MAX_DECISION_FUTURE_SKEW_SECS) {
-                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
-                        Some(approval_id.to_string()),
-                        "invalid_decision_timestamp",
-                        "decision timestamp is too far in the future",
-                    )));
-                }
-                match decision.decision {
-                    DecisionStatus::Approved => {
-                        let age = now.signed_duration_since(decision.decided_at);
-                        if age.num_seconds() > self.state.approval_window.as_secs() as i64 {
-                            return Err(Box::new(McpToolExecutionOutput::approval_denied(
-                                Some(approval_id.to_string()),
-                                "approval_expired",
-                                "approval decision has expired",
-                            )));
-                        }
-                        return Ok(approval_id.to_string());
-                    }
-                    DecisionStatus::Declined => {
-                        return Err(Box::new(McpToolExecutionOutput::approval_denied(
-                            Some(approval_id.to_string()),
-                            "owner_declined",
-                            "owner explicitly denied this approval request",
-                        )));
-                    }
-                }
-            }
-        }
+            let granted_secs = grant
+                .granted
+                .duration_seconds
+                .unwrap_or((mins.max(1) as u64) * 60);
+            let effective_mins = duration_secs_to_minutes_floor(granted_secs)
+                .min(kind.max_minutes.max(1) as u64) as i64;
+            effective_req.minutes = effective_mins;
 
-        // No settled decision found: submit a structured ADR 0031 request with zero native fallback.
-        let req = self.build_mcp_approval_request(principal, tool, target, arguments, explicit_id);
-        let approval_id = req.approval_id.clone();
-        let card_url = match backend.submit(&req).await {
-            Ok(receipt) => receipt.card_url,
-            Err(err) => {
-                log_approval_backend_error("mcp_submit", &err.to_string());
-                None
+            let claim_id = format!("access:{}:{}", kind.name, grant.approval_id);
+            let expires_at = now + TimeDelta::minutes(effective_mins);
+            let spent = SpentApproval {
+                id: claim_id.clone(),
+                use_kind: format!("access:{}", kind.name),
+                pod_uid: id.caller.uid.clone(),
+                pod: id.caller.pod.clone(),
+                session: id.caller.session.clone(),
+                thread: id.caller.thread.clone(),
+                request_id: effective_req.request_id.clone(),
+                at: now,
+                keep_until: Some(expires_at),
+                review_node: id.caller.node.clone(),
+                result: None,
+            };
+            if let Err(e) = self.state.ledger.claim(spent).await {
+                if matches!(e, LedgerError::ApprovalSpent) {
+                    access.record_request(&effective_req.kind, "denied").await;
+                    return McpToolExecutionOutput::approval_denied(
+                        Some(grant.approval_id),
+                        "approval_spent",
+                        "approval already spent",
+                    );
+                }
+                access.record_request(&effective_req.kind, "error").await;
+                return McpToolExecutionOutput::err(
+                    "ledger_unavailable",
+                    format!("cannot record the spent approval: {e}"),
+                );
+            }
+            (
+                approval_digest(&grant.approval_id),
+                "owner",
+                Some(claim_id),
+                Some(grant.approval_id),
+            )
+        } else {
+            ("auto".to_string(), "auto", None, None)
+        };
+
+        let entry = match access.build_entry(&effective_req, &approval_value, now) {
+            Ok(e) => e,
+            Err(e) => {
+                if let Some(ref aid) = claimed_approval_id {
+                    let _ = self.state.ledger.release(aid).await;
+                }
+                access.record_request(&effective_req.kind, "rejected").await;
+                return api_error_to_mcp(e);
             }
         };
-        let mut payload = serde_json::json!({
-            "ok": false,
-            "code": "approval_required",
-            "schema_version": APPROVAL_CONTRACT_VERSION,
-            "native_prompt_fallback": false,
-            "approval_id": approval_id,
-            "approval_request": req,
-        });
-        if let Some(url) = card_url {
-            payload["card_url"] = serde_json::json!(url);
+        let mut entries = active_entries(
+            &entries_of_key(&id.annotations, &self.state.access_annotation),
+            now,
+        );
+        entries.retain(|e| !(e.kind == entry.kind && e.target == entry.target));
+        entries.push(entry.clone());
+
+        let patch = access_patch_body(
+            &entries,
+            &access.kinds,
+            &self.state.access_label,
+            &self.state.access_annotation,
+            now,
+        );
+        let pod_path = format!(
+            "/api/v1/namespaces/{}/pods/{}",
+            urlencoding(&self.state.pods.namespace),
+            urlencoding(&id.caller.pod)
+        );
+        if let Err(e) = self
+            .state
+            .pods
+            .api
+            .do_empty(
+                reqwest::Method::PATCH,
+                &pod_path,
+                Some("application/merge-patch+json"),
+                Some(&patch),
+                Some(Duration::from_secs(10)),
+            )
+            .await
+        {
+            if let Some(ref aid) = claimed_approval_id {
+                let _ = self.state.ledger.release(aid).await;
+            }
+            access.record_request(&effective_req.kind, "error").await;
+            return McpToolExecutionOutput::err(
+                "patch_failed",
+                format!("cannot update pod access labels: {e}"),
+            );
         }
-        Err(Box::new(McpToolExecutionOutput::approval_required(
-            Some(approval_id),
-            payload,
-        )))
+        access.record_request(&effective_req.kind, "issued").await;
+        if !id.caller.thread.trim().is_empty() {
+            let root_thread = lineage
+                .last()
+                .cloned()
+                .unwrap_or_else(|| id.caller.thread.clone());
+            let scope = if entry.kind == "metrics-scrape" {
+                GrantScope::ThreadTree
+            } else {
+                GrantScope::SameThread
+            };
+            let payload = ThreadGrantPayload::Access {
+                access_kind: entry.kind.clone(),
+                target: entry.target.clone(),
+            };
+            let grant = ThreadGrant {
+                id: ThreadGrant::deterministic_id(
+                    &self.state.pods.namespace,
+                    id.caller.thread.trim(),
+                    &payload,
+                ),
+                namespace: self.state.pods.namespace.clone(),
+                owner_thread: id.caller.thread.trim().to_string(),
+                root_thread,
+                scope,
+                payload,
+                approval_id: entry.approval.clone(),
+                approved_by: approved_by.to_string(),
+                granted_at: entry.granted_at,
+                expires_at: entry.expires_at,
+                revoked: false,
+                revoked_at: None,
+            };
+            let _ = self.state.thread_grants.upsert(grant).await;
+        }
+        let mut out = McpToolExecutionOutput::ok(serde_json::json!({
+            "ok": true,
+            "kind": entry.kind,
+            "target": entry.target,
+            "approvedBy": approved_by,
+            "grantedAt": entry.granted_at,
+            "expiresAt": entry.expires_at,
+            "grant": entry,
+            "approval_id": raw_approval_id,
+        }));
+        out.approval_id = raw_approval_id;
+        out.decision = Some("allow_approved".to_string());
+        out
+    }
+
+    async fn exec_access_revoke(
+        &self,
+        ctx: &McpCallContext,
+        args: AccessRevokeArgs,
+    ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        let Some(ref access) = self.state.access else {
+            return McpToolExecutionOutput::err(
+                "subsystem_unavailable",
+                "access grants are not set up on this backend",
+            );
+        };
+        let target_filter = args.target.as_deref().unwrap_or("");
+        let now = Utc::now();
+        let active = active_entries(
+            &entries_of_key(&id.annotations, &self.state.access_annotation),
+            now,
+        );
+        let mut kept = Vec::new();
+        let mut revoked = Vec::new();
+        for entry in active {
+            let kind_matches = args.kind.is_empty() || entry.kind == args.kind;
+            let target_matches = target_filter.is_empty() || entry.target == target_filter;
+            if kind_matches && target_matches {
+                revoked.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        let patch = access_patch_body(
+            &kept,
+            &access.kinds,
+            &self.state.access_label,
+            &self.state.access_annotation,
+            now,
+        );
+        let pod_path = format!(
+            "/api/v1/namespaces/{}/pods/{}",
+            urlencoding(&self.state.pods.namespace),
+            urlencoding(&id.caller.pod)
+        );
+        if let Err(e) = self
+            .state
+            .pods
+            .api
+            .do_empty(
+                reqwest::Method::PATCH,
+                &pod_path,
+                Some("application/merge-patch+json"),
+                Some(&patch),
+                Some(Duration::from_secs(10)),
+            )
+            .await
+        {
+            return McpToolExecutionOutput::err(
+                "patch_failed",
+                format!("cannot revoke pod access labels: {e}"),
+            );
+        }
+        for e in &revoked {
+            access.record_request(&e.kind, "revoked").await;
+        }
+        if !id.caller.thread.trim().is_empty() {
+            let durable = match self
+                .state
+                .thread_grants
+                .list_for_thread(&self.state.pods.namespace, id.caller.thread.trim())
+                .await
+            {
+                Ok(grants) => grants,
+                Err(e) => {
+                    return McpToolExecutionOutput::err(
+                        "grant_revoke_failed",
+                        format!("cannot list durable access grants for revocation: {e}"),
+                    );
+                }
+            };
+            for g in durable {
+                if let ThreadGrantPayload::Access {
+                    ref access_kind,
+                    ref target,
+                } = g.payload
+                {
+                    let kind_matches = args.kind.is_empty() || access_kind == &args.kind;
+                    let target_matches = target_filter.is_empty() || target == target_filter;
+                    if kind_matches && target_matches {
+                        if let Err(e) = self.state.thread_grants.revoke(&g.id).await {
+                            return McpToolExecutionOutput::err(
+                                "grant_revoke_failed",
+                                format!("cannot revoke durable access grant: {e}"),
+                            );
+                        }
+                        if !revoked
+                            .iter()
+                            .any(|r| r.kind == *access_kind && r.target == *target)
+                        {
+                            revoked.push(AccessEntry {
+                                kind: access_kind.clone(),
+                                target: target.clone(),
+                                granted_at: g.granted_at,
+                                expires_at: g.expires_at,
+                                approval: g.approval_id,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        McpToolExecutionOutput::ok(serde_json::json!({
+            "ok": true,
+            "revoked": revoked,
+            "grants": kept,
+        }))
+    }
+
+    async fn exec_egress_status(
+        &self,
+        ctx: &McpCallContext,
+        args: EgressStatusArgs,
+    ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        let Some(ref lan_egress) = self.state.lan_egress else {
+            return McpToolExecutionOutput::err(
+                "subsystem_unavailable",
+                "dynamic LAN egress grants are not enabled on this broker",
+            );
+        };
+        let now = Utc::now();
+        let mut grants = match lan_egress
+            .list_for_pod(&id.caller.pod, &id.caller.uid, now)
+            .await
+        {
+            Ok(g) => g,
+            Err(e) => {
+                lan_egress.record_request("error").await;
+                return api_error_to_mcp(e);
+            }
+        };
+        if let Some(ref target) = args.target {
+            if let Ok(ip) = parse_single_ipv4_target(target) {
+                let ip_str = ip.to_string();
+                grants.retain(|g| g.ip == ip_str);
+            } else {
+                grants.retain(|g| &g.ip == target);
+            }
+        }
+        McpToolExecutionOutput::ok(serde_json::json!({
+            "ok": true,
+            "pod": id.caller.pod,
+            "grants": grants,
+            "allowedCidrs": lan_egress.config.allowed_cidr_strings(),
+            "deniedCidrs": lan_egress.config.denied_cidr_strings(),
+            "defaultMinutes": LAN_EGRESS_DEFAULT_MINUTES,
+            "maxMinutes": LAN_EGRESS_MAX_MINUTES,
+            "maxPorts": LAN_EGRESS_MAX_PORTS,
+        }))
+    }
+
+    async fn exec_egress_grant(
+        &self,
+        ctx: &McpCallContext,
+        args: EgressGrantArgs,
+    ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        let Some(ref lan_egress) = self.state.lan_egress else {
+            return McpToolExecutionOutput::err(
+                "subsystem_unavailable",
+                "dynamic LAN egress grants are not enabled on this broker",
+            );
+        };
+        let Some(session_label) = id
+            .labels
+            .get(SESSION_LABEL)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            lan_egress.record_request("rejected").await;
+            return McpToolExecutionOutput::err(
+                "missing_session_label",
+                format!("calling pod lacks required unique {SESSION_LABEL} label"),
+            );
+        };
+        if args.cidrs.len() != 1 {
+            lan_egress.record_request("rejected").await;
+            return McpToolExecutionOutput::err(
+                "invalid_ip",
+                "egress_grant requires exactly one single IPv4 /32 target",
+            );
+        }
+        let ip = match parse_single_ipv4_target(&args.cidrs[0]) {
+            Ok(ip) => ip,
+            Err(out) => {
+                lan_egress.record_request("rejected").await;
+                return *out;
+            }
+        };
+        let raw_req = LanEgressGrantRequest {
+            ip: ip.to_string(),
+            ports: args.ports.clone(),
+            minutes: args.minutes.unwrap_or(0),
+            reason: args.reason.clone(),
+            request_id: args.request_id.clone().unwrap_or_default(),
+            approval_id: args.approval_id.clone().unwrap_or_default(),
+        };
+        let validated = match raw_req.validate(&lan_egress.config) {
+            Ok(v) => v,
+            Err(e) => {
+                let metric = if matches!(e.code.as_str(), "ip_denied" | "ip_not_allowed") {
+                    "ip_denied"
+                } else {
+                    "rejected"
+                };
+                lan_egress.record_request(metric).await;
+                return api_error_to_mcp(e);
+            }
+        };
+
+        if !validated.request_id.is_empty()
+            && let Ok(prior) = self.state.ledger.for_pod(&id.caller.uid).await
+            && let Some(prev) = prior
+                .into_iter()
+                .find(|r| r.use_kind == "lan-egress" && r.request_id == validated.request_id)
+            && let Some(saved) = prev.result
+        {
+            lan_egress.record_request("replayed").await;
+            return McpToolExecutionOutput::ok(saved);
+        }
+
+        let now = Utc::now();
+        let lineage = match resolve_caller_lineage(&self.state, &id.caller).await {
+            Ok(l) => l,
+            Err(e) => {
+                lan_egress.record_request("error").await;
+                return api_error_to_mcp(e);
+            }
+        };
+        let approval_req = build_lan_egress_request(
+            &id.caller,
+            &self.state.pods.namespace,
+            lineage,
+            validated.ip,
+            &validated.ports,
+            validated.minutes,
+            &validated.reason,
+            None,
+            now,
+            self.state.approval_window,
+        );
+
+        let grant = match self
+            .enforce_structured_approval(&approval_req, args.approval_id.as_deref(), now)
+            .await
+        {
+            Ok(g) => g,
+            Err(out) => {
+                lan_egress.record_request("not_approved").await;
+                return *out;
+            }
+        };
+
+        let granted_secs = grant
+            .granted
+            .duration_seconds
+            .unwrap_or((validated.minutes.max(1) as u64) * 60);
+        let effective_mins =
+            duration_secs_to_minutes_floor(granted_secs).min(LAN_EGRESS_MAX_MINUTES as u64) as i64;
+        let expires_at = now + TimeDelta::minutes(effective_mins);
+        let claim_id = format!("lan-egress:{}", grant.approval_id);
+        let approval_id_digest = approval_digest(&grant.approval_id);
+        let mut spent = SpentApproval {
+            id: claim_id.clone(),
+            use_kind: "lan-egress".to_string(),
+            pod_uid: id.caller.uid.clone(),
+            pod: id.caller.pod.clone(),
+            session: id.caller.session.clone(),
+            thread: id.caller.thread.clone(),
+            request_id: validated.request_id.clone(),
+            at: now,
+            keep_until: Some(expires_at),
+            review_node: id.caller.node.clone(),
+            result: None,
+        };
+        if let Err(e) = self.state.ledger.claim(spent.clone()).await {
+            if matches!(e, LedgerError::ApprovalSpent) {
+                lan_egress.record_request("not_approved").await;
+                return McpToolExecutionOutput::approval_denied(
+                    Some(grant.approval_id),
+                    "approval_spent",
+                    "approval already spent",
+                );
+            }
+            lan_egress.record_request("error").await;
+            return McpToolExecutionOutput::err(
+                "ledger_unavailable",
+                format!("cannot record the spent approval: {e}"),
+            );
+        }
+
+        let created = match lan_egress
+            .upsert_grant(
+                &id.caller.pod,
+                &id.caller.uid,
+                session_label,
+                validated.ip,
+                &validated.ports,
+                &validated.reason,
+                &approval_id_digest,
+                now,
+                expires_at,
+            )
+            .await
+        {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = self.state.ledger.release(&claim_id).await;
+                lan_egress.record_request("error").await;
+                return api_error_to_mcp(e);
+            }
+        };
+
+        let response_body = serde_json::json!({
+            "ok": true,
+            "name": created.name,
+            "ip": created.ip,
+            "ports": created.ports,
+            "minutes": effective_mins,
+            "grantedAt": created.granted_at,
+            "expiresAt": created.expires_at,
+            "reason": created.reason,
+            "pod": id.caller.pod,
+            "grant": created,
+            "approval_id": grant.approval_id,
+        });
+        if !validated.request_id.is_empty() {
+            spent.result = Some(response_body.clone());
+            let _ = self.state.ledger.update(spent).await;
+        }
+        lan_egress.record_request("granted").await;
+        let mut out = McpToolExecutionOutput::ok(response_body);
+        out.approval_id = Some(grant.approval_id);
+        out.decision = Some("allow_approved".to_string());
+        out
+    }
+
+    async fn exec_egress_revoke(
+        &self,
+        ctx: &McpCallContext,
+        args: EgressRevokeArgs,
+    ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        let Some(ref lan_egress) = self.state.lan_egress else {
+            return McpToolExecutionOutput::err(
+                "subsystem_unavailable",
+                "dynamic LAN egress grants are not enabled on this broker",
+            );
+        };
+        let ip_filter = match args.target.as_deref() {
+            None => None,
+            Some(raw) => match parse_single_ipv4_target(raw) {
+                Ok(ip) => Some(ip),
+                Err(out) => {
+                    lan_egress.record_request("rejected").await;
+                    return *out;
+                }
+            },
+        };
+        let now = Utc::now();
+        let (revoked, remaining) = match lan_egress
+            .revoke_for_pod(&id.caller.pod, &id.caller.uid, ip_filter, now)
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                lan_egress.record_request("error").await;
+                return api_error_to_mcp(e);
+            }
+        };
+        if !revoked.is_empty() {
+            lan_egress.record_request("revoked").await;
+        }
+        McpToolExecutionOutput::ok(serde_json::json!({
+            "ok": true,
+            "revoked": revoked,
+            "grants": remaining,
+        }))
     }
 }
 
 #[async_trait::async_trait]
 impl McpToolExecutor for BrokerMcpExecutor {
-    async fn execute(
-        &self,
-        principal: &McpPrincipal,
-        tool: &str,
-        target: Option<&str>,
-        arguments: &serde_json::Value,
-    ) -> McpToolExecutionOutput {
-        if is_mutating_tool(tool) {
-            let approval_id = match self
-                .enforce_structured_approval(principal, tool, target, arguments)
-                .await
-            {
-                Ok(id) => id,
-                Err(output) => return *output,
-            };
-            let mut out = McpToolExecutionOutput::ok(serde_json::json!({
-                "ok": true,
-                "tool": tool,
-                "target": target,
-                "pod": principal.pod,
-                "org": principal.org,
-                "workspace": principal.workspace,
-                "agent": principal.agent,
-                "approval_id": approval_id,
-                "status": "approved",
-            }));
-            out.approval_id = Some(approval_id);
-            out.decision = Some("allow_approved".to_string());
-            return out;
-        }
-
-        match tool {
-            "resource_self" => McpToolExecutionOutput::ok(serde_json::json!({
-                "ok": true,
-                "tool": tool,
-                "namespace": self.state.pods.namespace,
-                "pod": principal.pod,
-                "org": principal.org,
-                "workspace": principal.workspace,
-                "agent": principal.agent,
-                "target": target,
-            })),
-            "ssh_status" => McpToolExecutionOutput::ok(serde_json::json!({
-                "ok": true,
-                "tool": tool,
-                "configured": self.state.ssh.is_some(),
-                "target": target,
-            })),
-            "access_status" => McpToolExecutionOutput::ok(serde_json::json!({
-                "ok": true,
-                "tool": tool,
-                "configured": self.state.access.is_some(),
-                "target": target,
-            })),
-            "egress_status" => McpToolExecutionOutput::ok(serde_json::json!({
-                "ok": true,
-                "tool": tool,
-                "configured": self.state.lan_egress.is_some(),
-                "target": target,
-            })),
-            "resource_raise_revoke" | "ssh_revoke" | "access_revoke" | "egress_revoke" => {
-                McpToolExecutionOutput::ok(serde_json::json!({
-                    "ok": true,
-                    "tool": tool,
-                    "target": target,
-                    "status": "revoked",
-                }))
-            }
-            _ => McpToolExecutionOutput::err("unknown_tool", format!("unknown tool '{tool}'")),
+    async fn execute(&self, ctx: &McpCallContext, call: McpToolCall) -> McpToolExecutionOutput {
+        match call {
+            McpToolCall::ResourceSelf(a) => self.exec_resource_self(ctx, a).await,
+            McpToolCall::ResourceRaise(a) => self.exec_resource_raise(ctx, a).await,
+            McpToolCall::ResourceRaiseRevoke(a) => self.exec_resource_raise_revoke(ctx, a).await,
+            McpToolCall::SshStatus(a) => self.exec_ssh_status(ctx, a).await,
+            McpToolCall::SshLease(a) => self.exec_ssh_lease(ctx, a).await,
+            McpToolCall::SshRevoke(a) => self.exec_ssh_revoke(ctx, a).await,
+            McpToolCall::AccessStatus(a) => self.exec_access_status(ctx, a).await,
+            McpToolCall::AccessGrant(a) => self.exec_access_grant(ctx, a).await,
+            McpToolCall::AccessRevoke(a) => self.exec_access_revoke(ctx, a).await,
+            McpToolCall::EgressStatus(a) => self.exec_egress_status(ctx, a).await,
+            McpToolCall::EgressGrant(a) => self.exec_egress_grant(ctx, a).await,
+            McpToolCall::EgressRevoke(a) => self.exec_egress_revoke(ctx, a).await,
         }
     }
 }
@@ -969,6 +2084,16 @@ async fn lookup_structured_grant(
     }
     match decision {
         Some(dec) => {
+            if let Some(ref dec_thread) = dec.thread_id
+                && !stored.thread_id.is_empty()
+                && dec_thread != &stored.thread_id
+            {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "approval_mismatch",
+                    "approval decision thread_id does not match the submitted request thread",
+                ));
+            }
             if dec.settled {
                 st.submitted_requests.mark_settled(raw_id).await;
             }
@@ -992,17 +2117,13 @@ async fn lookup_structured_grant(
     }
 }
 
-/// Submits `approval_req` to `st.approval_backend` (or records it for callback-only mode),
-/// persists it in `st.submitted_requests`, and returns `403 approval_required`.
-/// Returns `None` if neither `approval_backend` nor callback HMAC verification is configured.
-async fn maybe_submit_approval_required(
+/// Shared submission and deduplication helper for both REST and MCP structured
+/// approval requests.
+async fn submit_structured_approval_request(
     st: &BrokerState,
     approval_req: &StructuredApprovalRequest,
     now: DateTime<Utc>,
-) -> Option<Response> {
-    if st.approval_backend.is_none() && st.approval_callback_hmac_secret_file.is_none() {
-        return None;
-    }
+) -> Result<(StructuredApprovalRequest, Option<SubmissionReceipt>), ApiError> {
     if let Some(existing) = st
         .submitted_requests
         .find_active_by_hash(&approval_req.action, &approval_req.request_hash, now)
@@ -1019,14 +2140,11 @@ async fn maybe_submit_approval_required(
                 Ok(None) => {}
                 Err(e) => {
                     log_approval_backend_error("get_decision", &e.to_string());
-                    return Some(
-                        ApiError::new(
-                            StatusCode::BAD_GATEWAY,
-                            "approval_backend_error",
-                            "approval backend request failed",
-                        )
-                        .into_response(),
-                    );
+                    return Err(ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "approval_backend_error",
+                        "approval backend request failed",
+                    ));
                 }
             }
         }
@@ -1035,7 +2153,7 @@ async fn maybe_submit_approval_required(
                 .mark_settled(&existing.approval_id)
                 .await;
         } else {
-            return Some(approval_required_response(&existing.request, None));
+            return Ok((existing.request, None));
         }
     }
     if let Some(ref backend) = st.approval_backend {
@@ -1049,30 +2167,24 @@ async fn maybe_submit_approval_required(
                             receipt.approval_id, approval_req.approval_id
                         ),
                     );
-                    return Some(
-                        ApiError::new(
-                            StatusCode::BAD_GATEWAY,
-                            "approval_backend_error",
-                            "approval backend returned mismatched receipt",
-                        )
-                        .into_response(),
-                    );
+                    return Err(ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "approval_backend_error",
+                        "approval backend returned mismatched receipt",
+                    ));
                 }
                 st.submitted_requests
                     .record(approval_req.clone(), now)
                     .await;
-                Some(approval_required_response(approval_req, Some(&receipt)))
+                Ok((approval_req.clone(), Some(receipt)))
             }
             Err(e) => {
                 log_approval_backend_error("submit", &e.to_string());
-                Some(
-                    ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "approval_backend_error",
-                        "approval backend request failed",
-                    )
-                    .into_response(),
-                )
+                Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "approval_backend_error",
+                    "approval backend request failed",
+                ))
             }
         };
     }
@@ -1080,9 +2192,30 @@ async fn maybe_submit_approval_required(
         st.submitted_requests
             .record(approval_req.clone(), now)
             .await;
-        return Some(approval_required_response(approval_req, None));
+        return Ok((approval_req.clone(), None));
     }
-    None
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "approval_unsupported",
+        "no structured approval backend is configured",
+    ))
+}
+
+/// Submits `approval_req` to `st.approval_backend` (or records it for callback-only mode),
+/// persists it in `st.submitted_requests`, and returns `403 approval_required`.
+/// Returns `None` if neither `approval_backend` nor callback HMAC verification is configured.
+async fn maybe_submit_approval_required(
+    st: &BrokerState,
+    approval_req: &StructuredApprovalRequest,
+    now: DateTime<Utc>,
+) -> Option<Response> {
+    if st.approval_backend.is_none() && st.approval_callback_hmac_secret_file.is_none() {
+        return None;
+    }
+    match submit_structured_approval_request(st, approval_req, now).await {
+        Ok((req, receipt)) => Some(approval_required_response(&req, receipt.as_ref())),
+        Err(api_err) => Some(api_err.into_response()),
+    }
 }
 
 /// Shared structured lineage-decline check for `PodRaise` grants across `GET /self` and
@@ -5244,7 +6377,7 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         .unwrap_or_else(|| Arc::new(PodTelemetry::new()));
 
     let draining = Arc::new(AtomicBool::new(false));
-    let state = BrokerState {
+    let mut state = BrokerState {
         pods,
         ledger: ledger.clone(),
         thread_grants: thread_grants.clone(),
@@ -5270,8 +6403,12 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         soft_overhead: cfg.soft_overhead,
         host_pressure,
         extra_metrics: ext.extra_metrics,
-        mcp: ext.mcp,
+        mcp: None,
     };
+    if let Some(build_mcp) = ext.mcp {
+        let shared = Arc::new(state.clone());
+        state.mcp = Some(build_mcp(shared));
+    }
 
     let sweep_ledger = ledger.clone();
     let sweep_thread_grants = thread_grants.clone();

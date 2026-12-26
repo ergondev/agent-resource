@@ -11,7 +11,7 @@ use agent_resource_broker::mcp_acl::{
     StaticBearerAuthenticator, TrustZone,
 };
 use agent_resource_broker::mcp_server::{
-    MCP_PROTOCOL_VERSION_2025_03_26, MCP_PROTOCOL_VERSION_2025_06_18, McpServerState,
+    MCP_PROTOCOL_VERSION_2025_06_18, McpCallContext, McpServerState, McpToolCall,
     McpToolExecutionOutput, McpToolExecutor, mcp_router,
 };
 
@@ -19,18 +19,12 @@ struct StubExecutor;
 
 #[async_trait]
 impl McpToolExecutor for StubExecutor {
-    async fn execute(
-        &self,
-        principal: &McpPrincipal,
-        tool: &str,
-        target: Option<&str>,
-        _arguments: &Value,
-    ) -> McpToolExecutionOutput {
+    async fn execute(&self, ctx: &McpCallContext, call: McpToolCall) -> McpToolExecutionOutput {
         McpToolExecutionOutput::ok(json!({
             "ok": true,
-            "tool": tool,
-            "target": target,
-            "agent": principal.agent,
+            "tool": call.tool_name(),
+            "targets": call.targets(),
+            "agent": ctx.principal.agent,
         }))
     }
 }
@@ -78,6 +72,7 @@ fn build_state(
         .with_token("secret-ext-token-1", principal_external())
         .unwrap();
     McpServerState::new(Arc::new(auth), Arc::new(acl), Arc::new(StubExecutor))
+        .with_allow_any_host(true)
         .with_rate_limiter(rate_limiter)
         .with_audit_sink(audit)
 }
@@ -124,6 +119,7 @@ async fn security_headers_host_origin_protocol_and_body_cap_enforced() {
         McpRateLimiter::new(10, Duration::from_secs(60)),
         audit,
     )
+    .with_allow_any_host(false)
     .with_allowed_hosts(vec!["mcp.example.com".to_string()])
     .with_allowed_origins(vec!["https://allowed.example.com".to_string()])
     .with_max_body_bytes(256);
@@ -188,20 +184,33 @@ async fn security_headers_host_origin_protocol_and_body_cap_enforced() {
     let no_auth = client
         .post(format!("{base}/mcp"))
         .header("host", "mcp.example.com")
-        .header("mcp-protocol-version", MCP_PROTOCOL_VERSION_2025_03_26)
+        .header("mcp-protocol-version", MCP_PROTOCOL_VERSION_2025_06_18)
         .header("content-type", "application/json")
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": MCP_PROTOCOL_VERSION_2025_03_26 }
+            "params": { "protocolVersion": MCP_PROTOCOL_VERSION_2025_06_18 }
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
 
-    // Valid auth on initialize -> negotiated version
+    // Unsupported 2025-03-26 header -> 400 (only 2025-06-18 supported)
+    let old_ver = client
+        .post(format!("{base}/mcp"))
+        .header("host", "mcp.example.com")
+        .header("authorization", "Bearer secret-pod-token-1")
+        .header("mcp-protocol-version", "2025-03-26")
+        .header("content-type", "application/json")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_ver.status(), StatusCode::BAD_REQUEST);
+
+    // Valid auth on initialize -> negotiated version 2025-06-18
     let ok_init = client
         .post(format!("{base}/mcp"))
         .header("host", "mcp.example.com")
@@ -212,7 +221,7 @@ async fn security_headers_host_origin_protocol_and_body_cap_enforced() {
             "jsonrpc": "2.0",
             "id": 2,
             "method": "initialize",
-            "params": { "protocolVersion": MCP_PROTOCOL_VERSION_2025_03_26 }
+            "params": { "protocolVersion": MCP_PROTOCOL_VERSION_2025_06_18 }
         }))
         .send()
         .await
@@ -221,7 +230,7 @@ async fn security_headers_host_origin_protocol_and_body_cap_enforced() {
     let init_json: Value = ok_init.json().await.unwrap();
     assert_eq!(
         init_json["result"]["protocolVersion"],
-        MCP_PROTOCOL_VERSION_2025_03_26
+        MCP_PROTOCOL_VERSION_2025_06_18
     );
     assert_eq!(init_json["result"]["serverInfo"]["name"], "agent-resource");
     assert_eq!(
@@ -294,7 +303,7 @@ async fn tools_list_and_call_enforce_multi_layer_acl_rate_limit_and_secret_safe_
     ]);
     let state = build_state(
         acl,
-        McpRateLimiter::new(2, Duration::from_secs(60)),
+        McpRateLimiter::new(3, Duration::from_secs(60)),
         audit.clone(),
     );
     let base = spawn_mcp(state).await;
@@ -400,4 +409,235 @@ async fn tools_list_and_call_enforce_multi_layer_acl_rate_limit_and_secret_safe_
     assert_eq!(events[0].decision, "executed");
     assert_eq!(events[1].decision, "deny");
     assert_eq!(events[2].decision, "rate_limited");
+    // L3: client-facing -32003 error must NOT leak internal ACL rule IDs or layers
+    assert_eq!(call_deny["error"]["message"], "forbidden");
+    assert!(call_deny["error"]["data"].is_null());
+}
+
+#[tokio::test]
+async fn default_empty_allowed_hosts_fails_closed() {
+    let auth = StaticBearerAuthenticator::new()
+        .with_token("secret-pod-token-1", principal_pod())
+        .unwrap();
+    let state = McpServerState::new(
+        Arc::new(auth),
+        Arc::new(McpAclPolicy::deny_all()),
+        Arc::new(StubExecutor),
+    );
+    let base = spawn_mcp(state).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/mcp"))
+        .header("host", "evil.example")
+        .header("content-type", "application/json")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn jsonrpc_conformance_and_typed_args_and_generic_errors() {
+    use agent_resource_broker::mcp_acl::{McpAuthError, McpAuthenticator};
+
+    struct FailingAuth;
+    #[async_trait]
+    impl McpAuthenticator for FailingAuth {
+        async fn authenticate(
+            &self,
+            _headers: &axum::http::HeaderMap,
+        ) -> Result<McpPrincipal, McpAuthError> {
+            Err(McpAuthError::Backend(
+                "internal sqlite path /secret/db.sqlite failed".to_string(),
+            ))
+        }
+    }
+
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let acl = McpAclPolicy::new(vec![McpAclRule {
+        id: Some("allow-all".to_string()),
+        effect: McpAclEffect::Allow,
+        trust_zones: vec![TrustZone::InClusterPod],
+        orgs: vec!["*".to_string()],
+        workspaces: vec!["*".to_string()],
+        pods: vec!["*".to_string()],
+        agents: vec!["*".to_string()],
+        tools: vec!["*".to_string()],
+        targets: vec!["*".to_string()],
+    }]);
+    let state = build_state(
+        acl,
+        McpRateLimiter::new(50, Duration::from_secs(60)),
+        audit.clone(),
+    );
+    let base = spawn_mcp(state).await;
+    let client = reqwest::Client::new();
+
+    // 1. Malformed JSON -> -32700 Parse error
+    let parse_err: Value = client
+        .post(format!("{base}/mcp"))
+        .header("content-type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(parse_err["error"]["code"], -32700);
+
+    // 2. Batch JSON array -> -32600 Invalid Request
+    let batch: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer secret-pod-token-1")
+        .json(&json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(batch["error"]["code"], -32600);
+
+    // 3. Missing jsonrpc: "2.0" -> -32600 Invalid Request
+    let invalid_req: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer secret-pod-token-1")
+        .json(&json!({"id": 7, "method": "ping"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(invalid_req["error"]["code"], -32600);
+
+    // 4. Object id -> -32600 Invalid Request
+    let obj_id: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer secret-pod-token-1")
+        .json(&json!({"jsonrpc": "2.0", "id": {"a": [1]}, "method": "ping"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(obj_id["error"]["code"], -32600);
+
+    // 5. Notification tools/call (no id) -> -32600 Invalid Request (must not execute)
+    let notif_call: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer secret-pod-token-1")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": { "name": "resource_self", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(notif_call["error"]["code"], -32600);
+
+    // 6. notifications/cancelled -> 202 Accepted
+    let notif_cancel = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer secret-pod-token-1")
+        .json(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif_cancel.status(), StatusCode::ACCEPTED);
+
+    // 7. Unknown arg and wrong type -> -32602 Invalid params
+    let unknown_arg: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer secret-pod-token-1")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "resource_self",
+                "arguments": { "bogus": 1, "target": 5 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unknown_arg["error"]["code"], -32602);
+
+    // 8. Conflicting target + nodes on ssh_lease -> -32602 Invalid params
+    let conflicting: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer secret-pod-token-1")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "ssh_lease",
+                "arguments": { "target": "node-dev", "nodes": ["node-prod"], "reason": "r" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conflicting["error"]["code"], -32602);
+
+    // 9. Unsupported HTTP methods -> 405 Method Not Allowed with Allow: POST
+    for m in [
+        reqwest::Method::PUT,
+        reqwest::Method::OPTIONS,
+        reqwest::Method::HEAD,
+        reqwest::Method::GET,
+    ] {
+        let r = client
+            .request(m.clone(), format!("{base}/mcp"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED, "method {m}");
+        assert_eq!(r.headers().get("allow").unwrap(), "POST", "method {m}");
+    }
+
+    // 10. L3 + L2: Backend auth error must NOT leak internal details & must be audited
+    let fail_audit = Arc::new(InMemoryAuditSink::new());
+    let fail_state = McpServerState::new(
+        Arc::new(FailingAuth),
+        Arc::new(McpAclPolicy::deny_all()),
+        Arc::new(StubExecutor),
+    )
+    .with_allow_any_host(true)
+    .with_audit_sink(fail_audit.clone());
+    let fail_base = spawn_mcp(fail_state).await;
+    let fail_resp = client
+        .post(format!("{fail_base}/mcp"))
+        .header("authorization", "Bearer super-secret-raw-token")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body_text = fail_resp.text().await.unwrap();
+    assert!(!body_text.contains("sqlite"));
+    assert!(!body_text.contains("/secret/"));
+    assert!(!body_text.contains("super-secret-raw-token"));
+    let evs = fail_audit.events();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].decision, "auth_denied");
+    assert!(
+        !serde_json::to_string(&evs)
+            .unwrap()
+            .contains("super-secret-raw-token")
+    );
 }
