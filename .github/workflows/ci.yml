@@ -30,15 +30,20 @@ jobs:
       - name: Classify changed files
         id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.sha }}")
-          elif [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" || -z "${{ github.event.before }}" ]]; then
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            CHANGED=$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}")
+          elif [[ "$BEFORE_SHA" == "0000000000000000000000000000000000000000" || -z "$BEFORE_SHA" ]]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             exit 0
           else
-            CHANGED=$(git diff --name-only "${{ github.event.before }}..${{ github.sha }}")
+            CHANGED=$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}")
           fi
 
           if grep -Eq '^(Cargo\.toml|Cargo\.lock|crates/|\.github/workflows/ci\.yml)' <<< "$CHANGED"; then
@@ -97,6 +102,8 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -122,17 +129,21 @@ jobs:
     steps:
       - name: Verify required jobs
         shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
         run: |
           set -euo pipefail
-          if [[ "${{ needs.changes.result }}" != "success" ]]; then
-            echo "changes job failed: ${{ needs.changes.result }}"
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            echo "changes job failed: $CHANGES_RESULT"
             exit 1
           fi
-          if [[ "${{ needs.hygiene.result }}" != "success" ]]; then
-            echo "hygiene job failed: ${{ needs.hygiene.result }}"
+          if [[ "$HYGIENE_RESULT" != "success" ]]; then
+            echo "hygiene job failed: $HYGIENE_RESULT"
             exit 1
           fi
-          if [[ "${{ needs.rust.result }}" != "success" && "${{ needs.rust.result }}" != "skipped" ]]; then
-            echo "rust job failed: ${{ needs.rust.result }}"
+          if [[ "$RUST_RESULT" != "success" && "$RUST_RESULT" != "skipped" ]]; then
+            echo "rust job failed: $RUST_RESULT"
             exit 1
           fi
