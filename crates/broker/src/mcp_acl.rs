@@ -45,15 +45,20 @@ pub struct McpPrincipal {
 }
 
 impl McpPrincipal {
-    /// Validates all identity fields strictly: required fields must be non-empty
-    /// and no field may contain ASCII or Unicode control characters.
+    /// Validates all identity fields strictly: required fields must be non-empty,
+    /// `InClusterPod` principals must declare a non-empty `pod`, and no field may
+    /// contain disallowed characters.
     pub fn validate(&self) -> Result<(), String> {
         validate_ident("token_id", &self.token_id)?;
         validate_ident("org", &self.org)?;
         validate_ident("workspace", &self.workspace)?;
         validate_ident("agent", &self.agent)?;
-        if let Some(ref pod) = self.pod {
-            validate_ident("pod", pod)?;
+        match (&self.trust_zone, &self.pod) {
+            (TrustZone::InClusterPod, None) => {
+                return Err("pod must be set for in_cluster_pod trust_zone".to_string());
+            }
+            (_, Some(pod)) => validate_ident("pod", pod)?,
+            (_, None) => {}
         }
         Ok(())
     }
@@ -61,7 +66,7 @@ impl McpPrincipal {
 
 /// Maximum length for principal identifier fields.
 pub const MAX_PRINCIPAL_IDENT_LEN: usize = 256;
-/// Maximum length for audit event string fields (`tool`, `target`, `reason`).
+/// Maximum length for audit event string fields (`tool`, `target`, `reason`, `approval_id`, etc.).
 pub const MAX_AUDIT_FIELD_LEN: usize = 256;
 
 fn validate_ident(field: &str, value: &str) -> Result<(), String> {
@@ -80,10 +85,10 @@ fn validate_ident(field: &str, value: &str) -> Result<(), String> {
     }
     if !value
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(format!(
-            "{field} must contain only ASCII [A-Za-z0-9._:-] characters"
+            "{field} must contain only ASCII [A-Za-z0-9._-] characters"
         ));
     }
     Ok(())
@@ -380,6 +385,21 @@ impl IpCidr {
         }
     }
 
+    /// Returns `true` if `self` contains the given IP address.
+    pub fn contains_ip(&self, ip: IpAddr) -> bool {
+        let host = match ip {
+            IpAddr::V4(v4) => Self::V4 {
+                network: u32::from_be_bytes(v4.octets()),
+                prefix: 32,
+            },
+            IpAddr::V6(v6) => Self::V6 {
+                network: u128::from_be_bytes(v6.octets()),
+                prefix: 128,
+            },
+        };
+        self.contains_cidr(&host)
+    }
+
     /// Returns `true` if `self` and `other` share at least one IP address.
     pub fn overlaps(&self, other: &Self) -> bool {
         self.contains_cidr(other) || other.contains_cidr(self)
@@ -434,8 +454,46 @@ pub struct McpAclRule {
     pub targets: Vec<String>,
 }
 
+fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
+    if item == "*" {
+        return Ok(());
+    }
+    if IpCidr::parse(item).is_some() {
+        return Ok(());
+    }
+    if let Some((left, right)) = item.split_once('/') {
+        if left.is_empty() || right.is_empty() || right.contains('/') {
+            return Err(format!(
+                "rule '{label}': targets entry {item:?} is malformed"
+            ));
+        }
+        // Reject invalid CIDR strings such as "10.0.0.0/33" or "2001:db8::/129".
+        let looks_like_ip = left.parse::<IpAddr>().is_ok()
+            || left.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || left.contains(':');
+        if looks_like_ip {
+            return Err(format!(
+                "rule '{label}': targets entry {item:?} is not a valid IP CIDR"
+            ));
+        }
+        if left.contains('*') || (right.contains('*') && right != "*") {
+            return Err(format!(
+                "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
+            ));
+        }
+        return Ok(());
+    }
+    if item.contains('*') {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
+        ));
+    }
+    Ok(())
+}
+
 impl McpAclRule {
-    /// Validates that no match layer is empty and no string entry is empty or malformed.
+    /// Validates that no match layer is empty and no string entry is empty,
+    /// malformed, an invalid CIDR, or an unsupported partial wildcard.
     pub fn validate(&self) -> Result<(), String> {
         let label = self.id.as_deref().unwrap_or("<unnamed>");
         if self.trust_zones.is_empty() {
@@ -456,6 +514,13 @@ impl McpAclRule {
                 if item.is_empty() || item.trim() != item || item.chars().any(char::is_control) {
                     return Err(format!(
                         "rule '{label}': {field} contains empty, whitespace-padded, or control-char entry"
+                    ));
+                }
+                if field == "targets" {
+                    validate_target_rule_entry(label, item)?;
+                } else if item.contains('*') && item != "*" {
+                    return Err(format!(
+                        "rule '{label}': {field} entry {item:?} uses unsupported partial wildcard"
                     ));
                 }
             }
@@ -498,12 +563,25 @@ impl McpAclRule {
             return false;
         };
         let req_cidr = IpCidr::parse(v);
+        let req_composite = if req_cidr.is_none() {
+            v.split_once('/')
+        } else {
+            None
+        };
         list.iter().any(|entry| {
             if entry == v {
                 return true;
             }
             if let (Some(rule_cidr), Some(rc)) = (IpCidr::parse(entry), req_cidr) {
                 return rule_cidr.contains_cidr(&rc);
+            }
+            // Composite access target "{kind}/{target}" (or "{kind}/*") is matched by "{kind}/*".
+            if let Some((kind, _)) = req_composite
+                && let Some((ek, et)) = entry.split_once('/')
+                && et == "*"
+                && ek == kind
+            {
+                return true;
             }
             false
         })
@@ -523,12 +601,39 @@ impl McpAclRule {
             return true;
         };
         let req_cidr = IpCidr::parse(v);
+        let req_composite = if req_cidr.is_none() {
+            v.split_once('/')
+        } else {
+            None
+        };
         list.iter().any(|entry| {
             if entry == v {
                 return true;
             }
             if let (Some(rule_cidr), Some(rc)) = (IpCidr::parse(entry), req_cidr) {
                 return rule_cidr.overlaps(&rc);
+            }
+            if let Some((req_kind, req_target)) = req_composite {
+                let entry_is_cidr = IpCidr::parse(entry).is_some();
+                if !entry_is_cidr {
+                    if let Some((ek, et)) = entry.split_once('/') {
+                        // Deny "{kind}/*" blocks any "{kind}/{target}" or "{kind}/*".
+                        if ek == req_kind && et == "*" {
+                            return true;
+                        }
+                        // Targetless "{kind}/*" request is blocked by any "{kind}/{specific}" Deny.
+                        if req_target == "*" && ek == req_kind {
+                            return true;
+                        }
+                    } else {
+                        // Bare target-scoped Deny (e.g. "prod-db"):
+                        // - blocks targetless "{kind}/*" fail-closed
+                        // - blocks "{kind}/{target}" if entry matches target or kind.
+                        if req_target == "*" || entry == req_target || entry == req_kind {
+                            return true;
+                        }
+                    }
+                }
             }
             false
         })
@@ -836,20 +941,31 @@ struct SlidingWindowEntry {
     timestamps: VecDeque<Instant>,
 }
 
+#[derive(Debug, Default)]
+struct RateLimiterInner {
+    map: HashMap<String, SlidingWindowEntry>,
+    checks: u64,
+}
+
 /// Per-key sliding-window rate limiter.
 ///
 /// Prevents boundary double-bursts by tracking exact request timestamps within
 /// the trailing `window`. Fails closed if `max_requests == 0` or `window` is zero.
+/// Keys longer than [`Self::MAX_KEY_LEN`] are hashed to a fixed-size digest so
+/// caller-controlled strings cannot exhaust memory, and expired keys are pruned
+/// periodically.
 #[derive(Clone)]
 pub struct McpRateLimiter {
     max_requests: usize,
     window: Duration,
     max_entries: usize,
-    state: Arc<Mutex<HashMap<String, SlidingWindowEntry>>>,
+    state: Arc<Mutex<RateLimiterInner>>,
 }
 
 impl McpRateLimiter {
     pub const DEFAULT_MAX_ENTRIES: usize = 4096;
+    pub const MAX_KEY_LEN: usize = 256;
+    const PRUNE_INTERVAL: u64 = 64;
 
     pub fn new(max_requests: usize, window: Duration) -> Self {
         Self::with_max_entries(max_requests, window, Self::DEFAULT_MAX_ENTRIES)
@@ -860,8 +976,39 @@ impl McpRateLimiter {
             max_requests,
             window,
             max_entries: max_entries.max(1),
-            state: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(RateLimiterInner::default())),
         }
+    }
+
+    fn normalize_key(key: &str) -> String {
+        if key.len() <= Self::MAX_KEY_LEN {
+            return key.to_string();
+        }
+        let digest = sha256_bytes(key.as_bytes());
+        let mut hex = String::with_capacity(2 + 64);
+        hex.push_str("h:");
+        for b in digest {
+            use fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
+    fn prune_expired(
+        map: &mut HashMap<String, SlidingWindowEntry>,
+        window: Duration,
+        now: Instant,
+    ) {
+        map.retain(|_, entry| {
+            while let Some(&front) = entry.timestamps.front() {
+                if now.duration_since(front) >= window {
+                    entry.timestamps.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !entry.timestamps.is_empty()
+        });
     }
 
     fn principal_key(principal: &McpPrincipal) -> String {
@@ -886,6 +1033,48 @@ impl McpRateLimiter {
         self.check_key_at(&key, now)
     }
 
+    /// Checks whether `key` is already rate-limited without consuming a request unit.
+    ///
+    /// Useful for pre-auth lockout checks so exhausted IPs are rejected before
+    /// invoking expensive authenticators, while valid requests do not consume
+    /// failed-auth budget.
+    pub fn is_limited_key(&self, key: &str) -> Result<(), McpRateLimitError> {
+        self.is_limited_key_at(key, Instant::now())
+    }
+
+    /// Deterministic clock entry point for [`Self::is_limited_key`].
+    pub fn is_limited_key_at(&self, key: &str, now: Instant) -> Result<(), McpRateLimitError> {
+        if self.max_requests == 0 || self.window.is_zero() {
+            return Err(McpRateLimitError {
+                retry_after_secs: 1,
+            });
+        }
+        let norm = Self::normalize_key(key);
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = inner.map.get_mut(&norm) else {
+            return Ok(());
+        };
+        while let Some(&front) = entry.timestamps.front() {
+            if now.duration_since(front) >= self.window {
+                entry.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if entry.timestamps.is_empty() {
+            inner.map.remove(&norm);
+            return Ok(());
+        }
+        if entry.timestamps.len() >= self.max_requests {
+            let oldest = entry.timestamps.front().copied().unwrap_or(now);
+            let elapsed = now.duration_since(oldest);
+            let remaining = self.window.saturating_sub(elapsed);
+            let retry_after_secs = remaining.as_secs().max(1);
+            return Err(McpRateLimitError { retry_after_secs });
+        }
+        Ok(())
+    }
+
     /// Checks and consumes one request unit for an arbitrary bucket key (e.g. client IP or unauth bucket).
     pub fn check_key(&self, key: &str) -> Result<(), McpRateLimitError> {
         self.check_key_at(key, Instant::now())
@@ -899,27 +1088,23 @@ impl McpRateLimiter {
             });
         }
 
-        let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let norm = Self::normalize_key(key);
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        inner.checks = inner.checks.wrapping_add(1);
+        if inner.checks.is_multiple_of(Self::PRUNE_INTERVAL) {
+            Self::prune_expired(&mut inner.map, self.window, now);
+        }
 
-        if map.len() >= self.max_entries && !map.contains_key(key) {
-            map.retain(|_, entry| {
-                while let Some(&front) = entry.timestamps.front() {
-                    if now.duration_since(front) >= self.window {
-                        entry.timestamps.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                !entry.timestamps.is_empty()
-            });
-            if map.len() >= self.max_entries {
+        if inner.map.len() >= self.max_entries && !inner.map.contains_key(&norm) {
+            Self::prune_expired(&mut inner.map, self.window, now);
+            if inner.map.len() >= self.max_entries {
                 return Err(McpRateLimitError {
                     retry_after_secs: self.window.as_secs().max(1),
                 });
             }
         }
 
-        let entry = map.entry(key.to_string()).or_default();
+        let entry = inner.map.entry(norm).or_default();
         while let Some(&front) = entry.timestamps.front() {
             if now.duration_since(front) >= self.window {
                 entry.timestamps.pop_front();
@@ -985,17 +1170,20 @@ impl McpAuditEvent {
     ) -> Self {
         Self {
             timestamp: Utc::now(),
-            token_id: principal.token_id.clone(),
+            token_id: truncate_audit_str(principal.token_id.clone(), MAX_AUDIT_FIELD_LEN),
             trust_zone: principal.trust_zone,
-            org: principal.org.clone(),
-            workspace: principal.workspace.clone(),
-            pod: principal.pod.clone(),
-            agent: principal.agent.clone(),
+            org: truncate_audit_str(principal.org.clone(), MAX_AUDIT_FIELD_LEN),
+            workspace: truncate_audit_str(principal.workspace.clone(), MAX_AUDIT_FIELD_LEN),
+            pod: principal
+                .pod
+                .clone()
+                .map(|p| truncate_audit_str(p, MAX_AUDIT_FIELD_LEN)),
+            agent: truncate_audit_str(principal.agent.clone(), MAX_AUDIT_FIELD_LEN),
             tool: truncate_audit_str(tool.into(), MAX_AUDIT_FIELD_LEN),
             target: target.map(|t| truncate_audit_str(t, MAX_AUDIT_FIELD_LEN)),
-            decision: decision.into(),
+            decision: truncate_audit_str(decision.into(), MAX_AUDIT_FIELD_LEN),
             deny_layer,
-            approval_id,
+            approval_id: approval_id.map(|a| truncate_audit_str(a, MAX_AUDIT_FIELD_LEN)),
             reason: reason.map(|r| truncate_audit_str(r, MAX_AUDIT_FIELD_LEN)),
         }
     }
@@ -1468,5 +1656,139 @@ mod tests {
         assert!(ev.tool.len() <= MAX_AUDIT_FIELD_LEN);
         assert!(ev.target.as_deref().unwrap().len() <= MAX_AUDIT_FIELD_LEN);
         assert!(ev.reason.as_deref().unwrap().len() <= MAX_AUDIT_FIELD_LEN);
+    }
+
+    #[test]
+    fn r2_regressions_principal_cidrs_wildcards_composite_targets_and_audit_truncation() {
+        // #5: InClusterPod with pod=None fails validation
+        let mut pod_missing = sample_principal(TrustZone::InClusterPod);
+        pod_missing.pod = None;
+        assert!(pod_missing.validate().is_err());
+
+        // #12: ':' in identifiers rejected
+        let mut colon_p = sample_principal(TrustZone::ExternalAgent);
+        colon_p.token_id = "svc:a".to_string();
+        assert!(colon_p.validate().is_err());
+        let mut colon_agent = sample_principal(TrustZone::ExternalAgent);
+        colon_agent.agent = "a:b".to_string();
+        assert!(colon_agent.validate().is_err());
+
+        // #14: Invalid CIDR and partial wildcards rejected at policy validation time
+        for bad_target in [
+            "10.0.0.0/33",
+            "2001:db8::/129",
+            "256.0.0.1/24",
+            "prod-*",
+            "*-prod",
+            "db-read/prod-*",
+            "*/prod-db",
+        ] {
+            let mut r = base_allow_rule();
+            r.effect = McpAclEffect::Deny;
+            r.targets = vec![bad_target.to_string()];
+            assert!(
+                McpAclPolicy::try_new(vec![base_allow_rule(), r]).is_err(),
+                "expected invalid target {bad_target:?} to be rejected"
+            );
+        }
+
+        // #4 + #3: Composite access kind/target rules cannot be cross-mixed, and
+        // target-scoped Deny blocks targetless "{kind}/*" revoke.
+        let p = sample_principal(TrustZone::InClusterPod);
+        let mut allow_metrics = base_allow_rule();
+        allow_metrics.tools = vec!["access_grant".to_string()];
+        allow_metrics.targets = vec!["metrics-scrape/prom".to_string()];
+        let mut allow_db = base_allow_rule();
+        allow_db.tools = vec!["access_grant".to_string()];
+        allow_db.targets = vec!["db-read/analytics".to_string()];
+        let pol = McpAclPolicy::try_new(vec![allow_metrics, allow_db]).unwrap();
+        assert!(
+            pol.evaluate_targets(&p, "access_grant", &["metrics-scrape/prom".to_string()])
+                .is_allow()
+        );
+        assert!(
+            pol.evaluate_targets(&p, "access_grant", &["db-read/analytics".to_string()])
+                .is_allow()
+        );
+        assert!(
+            !pol.evaluate_targets(
+                &p,
+                "access_grant",
+                &["metrics-scrape/analytics".to_string()]
+            )
+            .is_allow()
+        );
+        assert!(
+            !pol.evaluate_targets(&p, "access_grant", &["db-read/prom".to_string()])
+                .is_allow()
+        );
+
+        let mut allow_revoke = base_allow_rule();
+        allow_revoke.tools = vec!["access_revoke".to_string()];
+        allow_revoke.targets = vec!["*".to_string()];
+        let deny_prod = McpAclRule {
+            id: Some("deny-prod-db".to_string()),
+            effect: McpAclEffect::Deny,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["access_revoke".to_string()],
+            targets: vec!["prod-db".to_string()],
+        };
+        let pol_revoke = McpAclPolicy::try_new(vec![allow_revoke, deny_prod]).unwrap();
+        assert!(
+            !pol_revoke
+                .evaluate_targets(&p, "access_revoke", &["db-read/prod-db".to_string()])
+                .is_allow()
+        );
+        assert!(
+            !pol_revoke
+                .evaluate_targets(&p, "access_revoke", &["db-read/*".to_string()])
+                .is_allow()
+        );
+        assert!(
+            pol_revoke
+                .evaluate_targets(&p, "access_revoke", &["db-read/dev-db".to_string()])
+                .is_allow()
+        );
+
+        // #10: Audit approval_id truncated to MAX_AUDIT_FIELD_LEN
+        let ev = McpAuditEvent::from_principal(
+            &p,
+            "resource_raise",
+            None,
+            "approval_denied",
+            None,
+            Some("Z".repeat(40_000)),
+            None,
+        );
+        assert_eq!(
+            ev.approval_id.as_deref().unwrap().len(),
+            MAX_AUDIT_FIELD_LEN
+        );
+
+        // #1: Rate limiter hashes oversized keys and prunes expired entries
+        let t0 = Instant::now();
+        let rl = McpRateLimiter::with_max_entries(2, Duration::from_secs(10), 4);
+        let huge_key = "k".repeat(100_000);
+        assert!(rl.check_key_at(&huge_key, t0).is_ok());
+        assert!(
+            rl.check_key_at(&huge_key, t0 + Duration::from_secs(1))
+                .is_ok()
+        );
+        assert!(
+            rl.check_key_at(&huge_key, t0 + Duration::from_secs(2))
+                .is_err()
+        );
+        assert!(
+            rl.is_limited_key_at(&huge_key, t0 + Duration::from_secs(2))
+                .is_err()
+        );
+        assert!(
+            rl.is_limited_key_at(&huge_key, t0 + Duration::from_secs(12))
+                .is_ok()
+        );
     }
 }

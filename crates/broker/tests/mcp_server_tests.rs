@@ -641,3 +641,174 @@ async fn jsonrpc_conformance_and_typed_args_and_generic_errors() {
             .contains("super-secret-raw-token")
     );
 }
+
+#[tokio::test]
+async fn r2_null_id_rejected_and_unknown_methods_and_xff_rate_limited() {
+    use agent_resource_broker::mcp_acl::{IpCidr, McpAuthError, McpAuthenticator};
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingAuth(Arc<AtomicUsize>);
+    #[async_trait]
+    impl McpAuthenticator for CountingAuth {
+        async fn authenticate(
+            &self,
+            headers: &axum::http::HeaderMap,
+        ) -> Result<McpPrincipal, McpAuthError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            if headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer good-tok")
+            {
+                Ok(principal_external())
+            } else {
+                Err(McpAuthError::InvalidToken)
+            }
+        }
+    }
+
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let state = McpServerState::new(
+        Arc::new(CountingAuth(auth_calls.clone())),
+        Arc::new(McpAclPolicy::deny_all()),
+        Arc::new(StubExecutor),
+    )
+    .with_allow_any_host(true)
+    .with_unauth_rate_limiter(McpRateLimiter::new(5, Duration::from_secs(60)))
+    .with_rate_limiter(McpRateLimiter::new(3, Duration::from_secs(60)))
+    .with_audit_sink(audit);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mcp_router(state);
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let url = format!("http://{addr}/mcp");
+    let client = reqwest::Client::new();
+
+    // #16: "id": null must be rejected with -32600 Invalid Request
+    let null_id: Value = client
+        .post(&url)
+        .json(&json!({ "jsonrpc": "2.0", "id": null, "method": "ping" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(null_id["error"]["code"], -32600);
+
+    // #9: Authenticated unknown methods consume per-principal rate limit before returning -32601
+    let mut got_not_found = 0;
+    let mut got_rate_limited = 0;
+    for _ in 0..6 {
+        let v: Value = client
+            .post(&url)
+            .bearer_auth("good-tok")
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "nonexistent/method" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        match v["error"]["code"].as_i64() {
+            Some(-32601) => got_not_found += 1,
+            Some(-32029) => got_rate_limited += 1,
+            other => panic!("unexpected code {other:?}: {v}"),
+        }
+    }
+    assert_eq!(got_not_found, 3);
+    assert_eq!(got_rate_limited, 3);
+
+    // #1 + #7 + #8: Spoofed rotating X-Forwarded-For is ignored when trusted_proxies is empty,
+    // and once the failed-auth bucket (5) is exhausted, authenticator is NOT called anymore.
+    let calls_before = auth_calls.load(Ordering::SeqCst);
+    let mut statuses = Vec::new();
+    for i in 0..20 {
+        let resp = client
+            .post(&url)
+            .header("x-forwarded-for", format!("198.51.100.{i}"))
+            .bearer_auth("bad-tok")
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap();
+        statuses.push(resp.status());
+    }
+    let calls_after = auth_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        calls_after - calls_before,
+        5,
+        "authenticator must not be invoked once peer IP is locked out"
+    );
+    assert_eq!(
+        statuses.last().copied(),
+        Some(StatusCode::TOO_MANY_REQUESTS)
+    );
+
+    // Trusted proxy X-Forwarded-For parses rightmost untrusted IP strictly
+    let proxy_state = McpServerState::new(
+        Arc::new(
+            StaticBearerAuthenticator::new()
+                .with_token("good-tok", principal_external())
+                .unwrap(),
+        ),
+        Arc::new(McpAclPolicy::deny_all()),
+        Arc::new(StubExecutor),
+    )
+    .with_allow_any_host(true)
+    .with_trusted_proxies(vec![IpCidr::parse("127.0.0.0/8").unwrap()])
+    .with_unauth_rate_limiter(McpRateLimiter::new(1, Duration::from_secs(60)));
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener2,
+            mcp_router(proxy_state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let url2 = format!("http://{addr2}/mcp");
+    let r1: Value = client
+        .post(&url2)
+        .header("x-forwarded-for", "203.0.113.10, 127.0.0.1")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["result"], json!({}));
+    // Same client IP hits rate limit of 1
+    let r2: Value = client
+        .post(&url2)
+        .header("x-forwarded-for", "203.0.113.10, 127.0.0.1")
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["error"]["code"], -32029);
+    // Different untrusted client IP behind trusted proxy gets its own bucket
+    let r3: Value = client
+        .post(&url2)
+        .header("x-forwarded-for", "203.0.113.11, 127.0.0.1")
+        .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["result"], json!({}));
+}

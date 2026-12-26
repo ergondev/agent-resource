@@ -253,6 +253,23 @@ pub fn broker_router_with_extensions(state: BrokerState, extra_routes: Option<Ro
 }
 
 fn api_error_to_mcp(err: ApiError) -> McpToolExecutionOutput {
+    if err.status.is_server_error()
+        || matches!(
+            err.code.as_str(),
+            "signer_unreachable"
+                | "signer_error"
+                | "signer_decode"
+                | "signer_rejected"
+                | "approval_backend_error"
+                | "ledger_unavailable"
+                | "patch_failed"
+                | "grant_store_error"
+                | "grant_revoke_failed"
+        )
+    {
+        eprintln!("mcp backend error [{}]: {}", err.code, err.message);
+        return McpToolExecutionOutput::err(&err.code, "backend service error");
+    }
     McpToolExecutionOutput::err(&err.code, err.message)
 }
 
@@ -358,9 +375,13 @@ impl BrokerMcpExecutor {
             .identify(token)
             .await
             .map_err(|e| Box::new(api_error_to_mcp(e)))?;
-        if let Some(ref claimed_pod) = ctx.principal.pod
-            && claimed_pod != &identified.caller.pod
-        {
+        let Some(ref claimed_pod) = ctx.principal.pod else {
+            return Err(Box::new(McpToolExecutionOutput::err(
+                "pod_identity_mismatch",
+                "authenticated in_cluster_pod principal is missing required pod identity",
+            )));
+        };
+        if claimed_pod != &identified.caller.pod {
             return Err(Box::new(McpToolExecutionOutput::err(
                 "pod_identity_mismatch",
                 "authenticated principal pod does not match verified Kubernetes pod",
@@ -817,10 +838,10 @@ impl BrokerMcpExecutor {
                 "ok": true,
                 "revoked": revoked,
             })),
-            Err(e) => McpToolExecutionOutput::err(
-                "grant_store_error",
-                format!("cannot revoke thread raise grant: {e}"),
-            ),
+            Err(e) => {
+                eprintln!("mcp resource_raise_revoke grant_store_error: {e}");
+                McpToolExecutionOutput::err("grant_store_error", "cannot revoke thread raise grant")
+            }
         }
     }
 
@@ -1020,7 +1041,7 @@ impl BrokerMcpExecutor {
     async fn exec_ssh_revoke(
         &self,
         ctx: &McpCallContext,
-        _args: SshRevokeArgs,
+        args: SshRevokeArgs,
     ) -> McpToolExecutionOutput {
         let Some(ref ssh) = self.state.ssh else {
             return McpToolExecutionOutput::err(
@@ -1032,8 +1053,16 @@ impl BrokerMcpExecutor {
             Ok(v) => v,
             Err(out) => return *out,
         };
-        let cancelled_pod = ssh.cancel(&caller.uid);
-        let cancelled_thread = ssh.cancel_for_thread(&caller.thread);
+        let (cancelled_pod, cancelled_thread) = match args.target.as_deref() {
+            Some(target_node) => (
+                ssh.cancel_node(&caller.uid, target_node),
+                ssh.cancel_node_for_thread(&caller.thread, target_node),
+            ),
+            None => (
+                ssh.cancel(&caller.uid),
+                ssh.cancel_for_thread(&caller.thread),
+            ),
+        };
         let mut cancelled_durable = false;
         if !caller.thread.trim().is_empty() {
             let key_payload = ThreadGrantPayload::Ssh {
@@ -1045,16 +1074,59 @@ impl BrokerMcpExecutor {
                 caller.thread.trim(),
                 &key_payload,
             );
-            match self.state.thread_grants.revoke(&gid).await {
-                Ok(revoked) => {
-                    cancelled_durable = revoked;
-                }
-                Err(e) => {
-                    return McpToolExecutionOutput::err(
-                        "grant_revoke_failed",
-                        format!("cannot revoke durable ssh grant: {e}"),
-                    );
-                }
+            match args.target.as_deref() {
+                None => match self.state.thread_grants.revoke(&gid).await {
+                    Ok(revoked) => {
+                        cancelled_durable = revoked;
+                    }
+                    Err(e) => {
+                        eprintln!("mcp ssh_revoke durable revoke error: {e}");
+                        return McpToolExecutionOutput::err(
+                            "grant_revoke_failed",
+                            "cannot revoke durable ssh grant",
+                        );
+                    }
+                },
+                Some(target_node) => match self.state.thread_grants.get(&gid).await {
+                    Ok(Some(mut grant)) if !grant.revoked => {
+                        if let ThreadGrantPayload::Ssh { ref mut nodes, .. } = grant.payload
+                            && nodes.iter().any(|n| n == target_node)
+                        {
+                            nodes.retain(|n| n != target_node);
+                            if nodes.is_empty() {
+                                match self.state.thread_grants.revoke(&gid).await {
+                                    Ok(revoked) => cancelled_durable = revoked,
+                                    Err(e) => {
+                                        eprintln!("mcp ssh_revoke durable revoke error: {e}");
+                                        return McpToolExecutionOutput::err(
+                                            "grant_revoke_failed",
+                                            "cannot revoke durable ssh grant",
+                                        );
+                                    }
+                                }
+                            } else {
+                                match self.state.thread_grants.upsert(grant).await {
+                                    Ok(()) => cancelled_durable = true,
+                                    Err(e) => {
+                                        eprintln!("mcp ssh_revoke durable update error: {e}");
+                                        return McpToolExecutionOutput::err(
+                                            "grant_revoke_failed",
+                                            "cannot update durable ssh grant",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("mcp ssh_revoke durable get error: {e}");
+                        return McpToolExecutionOutput::err(
+                            "grant_revoke_failed",
+                            "cannot read durable ssh grant",
+                        );
+                    }
+                },
             }
         }
         let cancelled = cancelled_pod || cancelled_thread || cancelled_durable;
@@ -1088,7 +1160,11 @@ impl BrokerMcpExecutor {
             .await
             .0;
         if let Some(ref target) = args.target {
-            grants.retain(|g| &g.target == target || &g.kind == target);
+            grants.retain(|g| {
+                &g.target == target
+                    || &g.kind == target
+                    || format!("{}/{}", g.kind, g.target) == *target
+            });
         }
         let mut kinds = serde_json::Map::new();
         for name in access.kind_names() {
@@ -1226,9 +1302,10 @@ impl BrokerMcpExecutor {
                     );
                 }
                 access.record_request(&effective_req.kind, "error").await;
+                eprintln!("mcp access_grant ledger claim error: {e}");
                 return McpToolExecutionOutput::err(
                     "ledger_unavailable",
-                    format!("cannot record the spent approval: {e}"),
+                    "cannot record the spent approval",
                 );
             }
             (
@@ -1287,10 +1364,8 @@ impl BrokerMcpExecutor {
                 let _ = self.state.ledger.release(aid).await;
             }
             access.record_request(&effective_req.kind, "error").await;
-            return McpToolExecutionOutput::err(
-                "patch_failed",
-                format!("cannot update pod access labels: {e}"),
-            );
+            eprintln!("mcp access_grant patch_failed: {e}");
+            return McpToolExecutionOutput::err("patch_failed", "cannot update pod access labels");
         }
         access.record_request(&effective_req.kind, "issued").await;
         if !id.caller.thread.trim().is_empty() {
@@ -1338,7 +1413,14 @@ impl BrokerMcpExecutor {
             "approval_id": raw_approval_id,
         }));
         out.approval_id = raw_approval_id;
-        out.decision = Some("allow_approved".to_string());
+        out.decision = Some(
+            if kind.require_owner_approval {
+                "allow_approved"
+            } else {
+                "allow_auto"
+            }
+            .to_string(),
+        );
         out
     }
 
@@ -1399,10 +1481,8 @@ impl BrokerMcpExecutor {
             )
             .await
         {
-            return McpToolExecutionOutput::err(
-                "patch_failed",
-                format!("cannot revoke pod access labels: {e}"),
-            );
+            eprintln!("mcp access_revoke patch_failed: {e}");
+            return McpToolExecutionOutput::err("patch_failed", "cannot revoke pod access labels");
         }
         for e in &revoked {
             access.record_request(&e.kind, "revoked").await;
@@ -1416,9 +1496,10 @@ impl BrokerMcpExecutor {
             {
                 Ok(grants) => grants,
                 Err(e) => {
+                    eprintln!("mcp access_revoke list durable error: {e}");
                     return McpToolExecutionOutput::err(
                         "grant_revoke_failed",
-                        format!("cannot list durable access grants for revocation: {e}"),
+                        "cannot list durable access grants for revocation",
                     );
                 }
             };
@@ -1432,9 +1513,10 @@ impl BrokerMcpExecutor {
                     let target_matches = target_filter.is_empty() || target == target_filter;
                     if kind_matches && target_matches {
                         if let Err(e) = self.state.thread_grants.revoke(&g.id).await {
+                            eprintln!("mcp access_revoke durable revoke error: {e}");
                             return McpToolExecutionOutput::err(
                                 "grant_revoke_failed",
-                                format!("cannot revoke durable access grant: {e}"),
+                                "cannot revoke durable access grant",
                             );
                         }
                         if !revoked
@@ -1643,9 +1725,10 @@ impl BrokerMcpExecutor {
                 );
             }
             lan_egress.record_request("error").await;
+            eprintln!("mcp egress_grant ledger claim error: {e}");
             return McpToolExecutionOutput::err(
                 "ledger_unavailable",
-                format!("cannot record the spent approval: {e}"),
+                "cannot record the spent approval",
             );
         }
 
@@ -2124,6 +2207,10 @@ async fn submit_structured_approval_request(
     approval_req: &StructuredApprovalRequest,
     now: DateTime<Utc>,
 ) -> Result<(StructuredApprovalRequest, Option<SubmissionReceipt>), ApiError> {
+    let lock = st
+        .submitted_requests
+        .submission_lock(&approval_req.action, &approval_req.request_hash);
+    let _guard = lock.lock().await;
     if let Some(existing) = st
         .submitted_requests
         .find_active_by_hash(&approval_req.action, &approval_req.request_hash, now)
@@ -6462,11 +6549,19 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
     if let Some(pod_ln) = pod_listener {
         let mut rx2 = rx1.clone();
         let pod_app = app.clone();
-        let pod_srv = axum::serve(pod_ln, pod_app).with_graceful_shutdown(async move {
+        let pod_srv = axum::serve(
+            pod_ln,
+            pod_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             let _ = rx2.wait_for(|v| *v).await;
         });
         let mut rx_main = rx1;
-        let main_srv = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let main_srv = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             let _ = rx_main.wait_for(|v| *v).await;
         });
         let (r1, r2) = tokio::join!(main_srv, pod_srv);
@@ -6474,12 +6569,15 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         r2.map_err(|e| format!("serve broker pod-raise: {e}"))
     } else {
         let mut rx_main = rx1;
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = rx_main.wait_for(|v| *v).await;
-            })
-            .await
-            .map_err(|e| format!("serve broker: {e}"))
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = rx_main.wait_for(|v| *v).await;
+        })
+        .await
+        .map_err(|e| format!("serve broker: {e}"))
     }
 }
 

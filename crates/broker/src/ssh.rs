@@ -398,10 +398,11 @@ impl SshBroker {
                 Err(e) => {
                     let _ = self.ledger.release(&claim_id).await;
                     self.inc("signer_error");
+                    eprintln!("ssh signer socket error: {e}");
                     return Err(ApiError::new(
                         StatusCode::BAD_GATEWAY,
                         "signer_error",
-                        format!("signer error: {e}"),
+                        "ssh signer request failed",
                     ));
                 }
             }
@@ -417,10 +418,11 @@ impl SshBroker {
             {
                 Ok(r) if r.status().is_success() => r.json().await.map_err(|e| {
                     self.inc("signer_error");
+                    eprintln!("ssh signer decode error: {e}");
                     ApiError::new(
                         StatusCode::BAD_GATEWAY,
                         "signer_decode",
-                        format!("decode signer response: {e}"),
+                        "ssh signer returned an invalid response",
                     )
                 })?,
                 Ok(r) => {
@@ -428,19 +430,21 @@ impl SshBroker {
                     let body = r.text().await.unwrap_or_default();
                     let _ = self.ledger.release(&claim_id).await;
                     self.inc("signer_error");
+                    eprintln!("ssh signer rejected ({st}): {body}");
                     return Err(ApiError::new(
                         StatusCode::BAD_GATEWAY,
                         "signer_rejected",
-                        format!("signer {st}: {body}"),
+                        format!("ssh signer rejected request ({st})"),
                     ));
                 }
                 Err(e) => {
                     let _ = self.ledger.release(&claim_id).await;
                     self.inc("signer_error");
+                    eprintln!("ssh signer unreachable: {e}");
                     return Err(ApiError::new(
                         StatusCode::BAD_GATEWAY,
                         "signer_unreachable",
-                        format!("signer error: {e}"),
+                        "ssh signer is unreachable",
                     ));
                 }
             };
@@ -624,10 +628,11 @@ impl SshBroker {
         let certificate = if let Some(ref sock) = self.unix_signer {
             sock.sign(&sign_req).await.map_err(|e| {
                 self.inc("signer_error");
+                eprintln!("ssh signer socket error: {e}");
                 ApiError::new(
                     StatusCode::BAD_GATEWAY,
                     "signer_error",
-                    format!("signer error: {e}"),
+                    "ssh signer request failed",
                 )
             })?
         } else {
@@ -642,28 +647,31 @@ impl SshBroker {
             {
                 Ok(r) if r.status().is_success() => r.json().await.map_err(|e| {
                     self.inc("signer_error");
+                    eprintln!("ssh signer decode error: {e}");
                     ApiError::new(
                         StatusCode::BAD_GATEWAY,
                         "signer_decode",
-                        format!("decode signer response: {e}"),
+                        "ssh signer returned an invalid response",
                     )
                 })?,
                 Ok(r) => {
                     let st = r.status();
                     let body = r.text().await.unwrap_or_default();
                     self.inc("signer_error");
+                    eprintln!("ssh signer rejected ({st}): {body}");
                     return Err(ApiError::new(
                         StatusCode::BAD_GATEWAY,
                         "signer_rejected",
-                        format!("signer {st}: {body}"),
+                        format!("ssh signer rejected request ({st})"),
                     ));
                 }
                 Err(e) => {
                     self.inc("signer_error");
+                    eprintln!("ssh signer unreachable: {e}");
                     return Err(ApiError::new(
                         StatusCode::BAD_GATEWAY,
                         "signer_unreachable",
-                        format!("signer error: {e}"),
+                        "ssh signer is unreachable",
                     ));
                 }
             };
@@ -709,6 +717,27 @@ impl SshBroker {
         false
     }
 
+    /// Revokes a single `node` from an active SSH grant for `pod_uid`.
+    ///
+    /// If the grant covers other nodes, only `node` is removed; if `node` was the
+    /// last node in the grant, the grant is marked cancelled. Grants that do not
+    /// contain `node` are left untouched.
+    pub fn cancel_node(&self, pod_uid: &str, node: &str) -> bool {
+        if let Ok(mut map) = self.grants.lock()
+            && let Some(g) = map.get_mut(pod_uid)
+            && !g.cancelled
+            && g.nodes.iter().any(|n| n == node)
+        {
+            g.nodes.retain(|n| n != node);
+            if g.nodes.is_empty() {
+                g.cancelled = true;
+            }
+            self.inc("cancelled");
+            return true;
+        }
+        false
+    }
+
     /// Revokes all active in-memory SSH grants belonging to `thread` (including grants held by
     /// deleted/restarted pods of the same thread).
     pub fn cancel_for_thread(&self, thread: &str) -> bool {
@@ -721,6 +750,32 @@ impl SshBroker {
             for g in map.values_mut() {
                 if !g.cancelled && g.thread == trimmed {
                     g.cancelled = true;
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.inc("cancelled");
+        }
+        any
+    }
+
+    /// Revokes a single `node` from active in-memory SSH grants belonging to `thread`.
+    ///
+    /// Leaves grants that do not contain `node` untouched.
+    pub fn cancel_node_for_thread(&self, thread: &str, node: &str) -> bool {
+        let trimmed = thread.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        if let Ok(mut map) = self.grants.lock() {
+            for g in map.values_mut() {
+                if !g.cancelled && g.thread == trimmed && g.nodes.iter().any(|n| n == node) {
+                    g.nodes.retain(|n| n != node);
+                    if g.nodes.is_empty() {
+                        g.cancelled = true;
+                    }
                     any = true;
                 }
             }

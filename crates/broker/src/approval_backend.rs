@@ -896,6 +896,7 @@ pub struct SubmittedRequestStore {
     capacity: usize,
     retention: Duration,
     inner: Arc<Mutex<SubmittedRequestInner>>,
+    submission_locks: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -916,7 +917,31 @@ impl SubmittedRequestStore {
             capacity: capacity.max(1),
             retention: DEFAULT_SUBMITTED_REQUEST_RETENTION,
             inner: Arc::new(Mutex::new(SubmittedRequestInner::default())),
+            submission_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Returns a per-`(action, request_hash)` async mutex to serialize concurrent
+    /// approval submissions for identical requests so only one card is created.
+    pub fn submission_lock(
+        &self,
+        action: &ApprovalActionKind,
+        request_hash: &str,
+    ) -> Arc<Mutex<()>> {
+        let key = format!("{action:?}:{request_hash}");
+        let mut locks = self
+            .submission_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if locks.len() > 256 {
+            locks.retain(|_, w| w.strong_count() > 0);
+        }
+        if let Some(existing) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     fn prune_stale(st: &mut SubmittedRequestInner, now: DateTime<Utc>, retention: Duration) {
