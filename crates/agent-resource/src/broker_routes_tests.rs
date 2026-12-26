@@ -253,6 +253,7 @@ fn minimal_broker_state(kube_base: &str, kube_tok: &std::path::Path) -> BrokerSt
         soft_overhead: SoftOverheadPolicy::default(),
         host_pressure: default_host_pressure_provider("node-a".to_string()),
         extra_metrics: None,
+        mcp: None,
     }
 }
 
@@ -5193,4 +5194,194 @@ async fn persist_pod_raise_grant_fails_closed_when_lineage_unavailable() {
         },
         "missing lineage must fail closed and replace instead of merging older 16Gi ceiling"
     );
+}
+
+#[tokio::test]
+async fn broker_mcp_mutating_tools_enforce_structured_approval_gate() {
+    use super::BrokerMcpExecutor;
+    use agent_resource_broker::mcp_acl::{
+        InMemoryAuditSink, McpAclEffect, McpAclPolicy, McpAclRule, McpPrincipal, McpRateLimiter,
+        StaticBearerAuthenticator, TrustZone,
+    };
+    use agent_resource_broker::mcp_server::McpServerState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let kube_tok = dir.path().join("kube-token");
+    fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+    let backend = Arc::new(InMemoryApprovalBackend::new());
+    let mut state = minimal_broker_state("http://127.0.0.1:1", &kube_tok);
+    state.approval_backend = Some(backend.clone());
+
+    let principal = McpPrincipal {
+        token_id: "tok-broker-mcp".to_string(),
+        trust_zone: TrustZone::InClusterPod,
+        org: "acme".to_string(),
+        workspace: "ws-main".to_string(),
+        pod: Some("agent-1".to_string()),
+        agent: "thread-1".to_string(),
+    };
+    let auth = StaticBearerAuthenticator::new()
+        .with_token("mcp-secret-token", principal)
+        .unwrap();
+    let acl = McpAclPolicy::new(vec![McpAclRule {
+        id: Some("allow-all-test".to_string()),
+        effect: McpAclEffect::Allow,
+        trust_zones: vec![TrustZone::InClusterPod],
+        orgs: vec!["acme".to_string()],
+        workspaces: vec!["ws-main".to_string()],
+        pods: vec!["agent-1".to_string()],
+        agents: vec!["thread-1".to_string()],
+        tools: vec!["resource_raise".to_string(), "ssh_lease".to_string()],
+        targets: vec!["*".to_string()],
+    }]);
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let executor = Arc::new(BrokerMcpExecutor::new(state.clone()));
+    state.mcp = Some(
+        McpServerState::new(Arc::new(auth), Arc::new(acl), executor)
+            .with_rate_limiter(McpRateLimiter::new(20, std::time::Duration::from_secs(60)))
+            .with_audit_sink(audit.clone()),
+    );
+
+    let app = broker_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Missing approval returns structured approval_required with zero native fallback
+    let missing: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer mcp-secret-token")
+        .header("content-type", "application/json")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "resource_raise",
+                "arguments": {
+                    "target": "agent-1",
+                    "memory": "4Gi",
+                    "reason": "compile job"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(missing["result"]["isError"], true);
+    assert_eq!(
+        missing["result"]["structuredContent"]["code"],
+        "approval_required"
+    );
+    assert_eq!(
+        missing["result"]["structuredContent"]["native_prompt_fallback"],
+        false
+    );
+
+    // 2. Explicit owner Deny blocks execution
+    let deny_id = "appr-mcp-deny-1".to_string();
+    backend
+        .record_decision(StructuredApprovalDecision {
+            schema_version: APPROVAL_CONTRACT_VERSION,
+            approval_id: deny_id.clone(),
+            request_hash: String::new(),
+            action: Some(ApprovalActionKind::SshLease),
+            decision: DecisionStatus::Declined,
+            settled: true,
+            actor_kind: DecisionActorKind::Owner,
+            decided_by: "owner-1".to_string(),
+            decided_at: Utc::now(),
+            granted: ApprovedParameters::default(),
+            reason: Some("not allowed".to_string()),
+            thread_id: Some("thread-1".to_string()),
+        })
+        .await;
+
+    let denied: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer mcp-secret-token")
+        .header("content-type", "application/json")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ssh_lease",
+                "arguments": {
+                    "target": "node-1",
+                    "reason": "inspect logs",
+                    "approval_id": deny_id
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+    assert_eq!(
+        denied["result"]["structuredContent"]["code"],
+        "owner_declined"
+    );
+
+    // 3. Valid signed owner approval succeeds
+    let allow_id = "appr-mcp-allow-1".to_string();
+    backend
+        .record_decision(StructuredApprovalDecision {
+            schema_version: APPROVAL_CONTRACT_VERSION,
+            approval_id: allow_id.clone(),
+            request_hash: String::new(),
+            action: Some(ApprovalActionKind::SshLease),
+            decision: DecisionStatus::Approved,
+            settled: true,
+            actor_kind: DecisionActorKind::Owner,
+            decided_by: "owner-1".to_string(),
+            decided_at: Utc::now(),
+            granted: ApprovedParameters::default(),
+            reason: None,
+            thread_id: Some("thread-1".to_string()),
+        })
+        .await;
+
+    let approved: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer mcp-secret-token")
+        .header("content-type", "application/json")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "ssh_lease",
+                "arguments": {
+                    "target": "node-1",
+                    "reason": "inspect logs",
+                    "approval_id": allow_id
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approved["result"]["isError"], false);
+    assert_eq!(
+        approved["result"]["structuredContent"]["approval_id"],
+        allow_id
+    );
+
+    let events_json = serde_json::to_string(&audit.events()).unwrap();
+    assert!(!events_json.contains("mcp-secret-token"));
 }

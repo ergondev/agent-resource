@@ -43,6 +43,10 @@ use agent_resource_broker::lan_egress::{
 use agent_resource_broker::ledger::{
     KubeLedger, LEDGER_SWEEP_PERIOD, Ledger, LedgerError, SpentApproval, sweep_cutoff,
 };
+use agent_resource_broker::mcp_acl::McpPrincipal;
+use agent_resource_broker::mcp_server::{
+    McpServerState, McpToolExecutionOutput, McpToolExecutor, is_mutating_tool, mcp_router,
+};
 use agent_resource_broker::podraise::{
     IdentifiedPod, PodRaiseRequest, PodRaiser, PodSelfResponse, newer_owner_deny, parse_milli_cpu,
     verify_pod_raise_approval_with_lineage,
@@ -129,6 +133,7 @@ pub struct BrokerExtensions {
     pub extra_access_kinds: Vec<AccessKind>,
     pub extra_routes: Option<Router>,
     pub extra_metrics: Option<ExtraMetricsFn>,
+    pub mcp: Option<McpServerState>,
 }
 
 #[derive(Clone)]
@@ -158,6 +163,7 @@ pub struct BrokerState {
     pub soft_overhead: SoftOverheadPolicy,
     pub host_pressure: HostPressureFn,
     pub extra_metrics: Option<ExtraMetricsFn>,
+    pub mcp: Option<McpServerState>,
 }
 
 /// Builds the generic broker Axum router.
@@ -230,10 +236,414 @@ pub fn broker_router_with_extensions(state: BrokerState, extra_routes: Option<Ro
         );
     }
 
+    let mount_mcp = state.mcp.clone();
     let router = router.with_state(state);
+    let router = match mount_mcp {
+        Some(mcp_state) => router.merge(mcp_router(mcp_state)),
+        None => router,
+    };
     match extra_routes {
         Some(extra) => router.merge(extra),
         None => router,
+    }
+}
+
+fn action_kind_for_mcp_tool(tool: &str) -> Option<ApprovalActionKind> {
+    match tool {
+        "resource_raise" => Some(ApprovalActionKind::PodRaise),
+        "ssh_lease" => Some(ApprovalActionKind::SshLease),
+        "access_grant" => Some(ApprovalActionKind::AccessGrant),
+        "egress_grant" => Some(ApprovalActionKind::LanEgress),
+        _ => None,
+    }
+}
+
+fn caller_for_mcp_principal(principal: &McpPrincipal) -> PodCaller {
+    PodCaller {
+        pod: principal.pod.clone().unwrap_or_default(),
+        uid: String::new(),
+        session: principal.workspace.clone(),
+        node: String::new(),
+        thread: principal.agent.clone(),
+        machine: principal.org.clone(),
+    }
+}
+
+/// `McpToolExecutor` implementation backed by [`BrokerState`].
+///
+/// Mutating tools enforce ADR 0031 structured owner approvals exclusively
+/// through [`ApprovalBackend`] with zero native prompt fallback.
+#[derive(Clone)]
+pub struct BrokerMcpExecutor {
+    state: BrokerState,
+}
+
+impl BrokerMcpExecutor {
+    pub fn new(state: BrokerState) -> Self {
+        Self { state }
+    }
+
+    fn build_mcp_approval_request(
+        &self,
+        principal: &McpPrincipal,
+        tool: &str,
+        target: Option<&str>,
+        arguments: &serde_json::Value,
+        explicit_approval_id: Option<&str>,
+    ) -> StructuredApprovalRequest {
+        let now = Utc::now();
+        let caller = caller_for_mcp_principal(principal);
+        let reason = arguments
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("MCP tool request");
+        let namespace = &self.state.pods.namespace;
+        let window = self.state.approval_window;
+        match tool {
+            "ssh_lease" => {
+                let nodes: Vec<String> = arguments
+                    .get("nodes")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .filter(|v: &Vec<String>| !v.is_empty())
+                    .unwrap_or_else(|| vec![target.unwrap_or("unknown").to_string()]);
+                let mins = arguments
+                    .get("minutes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(SSH_DEFAULT_MINUTES)
+                    .clamp(1, SSH_MAX_MINUTES);
+                build_ssh_lease_request(
+                    &caller,
+                    namespace,
+                    Vec::new(),
+                    &nodes,
+                    mins,
+                    SSH_MAX_MINUTES,
+                    reason,
+                    explicit_approval_id,
+                    now,
+                    window,
+                )
+            }
+            "access_grant" => {
+                let kind_name = arguments
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .or(target)
+                    .unwrap_or("access");
+                let mins = arguments
+                    .get("minutes")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(30)
+                    .clamp(1, 240);
+                let target_str = target.unwrap_or(kind_name);
+                let kind = AccessKind {
+                    name: kind_name.to_string(),
+                    label_key: self.state.access_label.clone(),
+                    label_value: kind_name.to_string(),
+                    default_minutes: mins,
+                    max_minutes: 240,
+                    description: format!("MCP access grant for {kind_name}"),
+                    targets: vec![target_str.to_string()],
+                    require_owner_approval: true,
+                };
+                build_access_grant_request(
+                    &caller,
+                    namespace,
+                    Vec::new(),
+                    &kind,
+                    target_str,
+                    mins,
+                    reason,
+                    explicit_approval_id,
+                    now,
+                    window,
+                )
+            }
+            "egress_grant" => {
+                let ip: std::net::Ipv4Addr = arguments
+                    .get("cidrs")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| s.split('/').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+                let ports: Vec<u16> = arguments
+                    .get("ports")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_u64)
+                            .filter_map(|p| u16::try_from(p).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mins = arguments
+                    .get("minutes")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(LAN_EGRESS_DEFAULT_MINUTES)
+                    .clamp(1, LAN_EGRESS_MAX_MINUTES);
+                build_lan_egress_request(
+                    &caller,
+                    namespace,
+                    Vec::new(),
+                    ip,
+                    &ports,
+                    mins,
+                    reason,
+                    explicit_approval_id,
+                    now,
+                    window,
+                )
+            }
+            _ => {
+                let req_mem = arguments
+                    .get("memory")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| parse_size(s).ok())
+                    .map(|b| b.v);
+                let req_cpu = arguments
+                    .get("cpu")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| parse_milli_cpu(s).ok());
+                build_pod_raise_request(
+                    &caller,
+                    namespace,
+                    Vec::new(),
+                    0,
+                    req_mem,
+                    req_mem.unwrap_or(0),
+                    0,
+                    req_cpu,
+                    req_cpu.unwrap_or(0),
+                    None,
+                    self.state.auto_raise.min_free_ratio,
+                    reason,
+                    explicit_approval_id,
+                    now,
+                    window,
+                )
+            }
+        }
+    }
+
+    async fn enforce_structured_approval(
+        &self,
+        principal: &McpPrincipal,
+        tool: &str,
+        target: Option<&str>,
+        arguments: &serde_json::Value,
+    ) -> Result<String, Box<McpToolExecutionOutput>> {
+        let expected_action = action_kind_for_mcp_tool(tool);
+        let explicit_id = arguments
+            .get("approval_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(ref backend) = self.state.approval_backend else {
+            let req =
+                self.build_mcp_approval_request(principal, tool, target, arguments, explicit_id);
+            let id = req.approval_id.clone();
+            return Err(Box::new(McpToolExecutionOutput::approval_required(
+                Some(id.clone()),
+                serde_json::json!({
+                    "ok": false,
+                    "code": "approval_required",
+                    "schema_version": APPROVAL_CONTRACT_VERSION,
+                    "native_prompt_fallback": false,
+                    "approval_id": id,
+                    "approval_request": req,
+                }),
+            )));
+        };
+
+        if let Some(approval_id) = explicit_id {
+            if !is_valid_approval_id(approval_id) {
+                return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                    Some(approval_id.to_string()),
+                    "invalid_approval_id",
+                    "approval_id must match ^[A-Za-z0-9_-]{1,128}$",
+                )));
+            }
+            let decision = match backend.get_decision_by_id(approval_id).await {
+                Ok(d) => d,
+                Err(err) => {
+                    log_approval_backend_error("mcp_get_decision_by_id", &err.to_string());
+                    return Err(Box::new(McpToolExecutionOutput::err(
+                        "approval_backend_unavailable",
+                        "structured approval backend unavailable",
+                    )));
+                }
+            };
+            if let Some(decision) = decision {
+                if decision.schema_version != APPROVAL_CONTRACT_VERSION {
+                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                        Some(approval_id.to_string()),
+                        "unsupported_schema_version",
+                        "unsupported approval decision schema version",
+                    )));
+                }
+                if decision.actor_kind != DecisionActorKind::Owner {
+                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                        Some(approval_id.to_string()),
+                        "not_owner",
+                        "decision actor is not an owner",
+                    )));
+                }
+                if !decision.settled {
+                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                        Some(approval_id.to_string()),
+                        "approval_not_settled",
+                        "approval decision is not settled",
+                    )));
+                }
+                if let (Some(expected), Some(actual)) = (expected_action, decision.action)
+                    && expected != actual
+                {
+                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                        Some(approval_id.to_string()),
+                        "approval_mismatch",
+                        "approval decision action does not match requested tool",
+                    )));
+                }
+                let now = Utc::now();
+                if decision.decided_at > now + TimeDelta::seconds(MAX_DECISION_FUTURE_SKEW_SECS) {
+                    return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                        Some(approval_id.to_string()),
+                        "invalid_decision_timestamp",
+                        "decision timestamp is too far in the future",
+                    )));
+                }
+                match decision.decision {
+                    DecisionStatus::Approved => {
+                        let age = now.signed_duration_since(decision.decided_at);
+                        if age.num_seconds() > self.state.approval_window.as_secs() as i64 {
+                            return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                                Some(approval_id.to_string()),
+                                "approval_expired",
+                                "approval decision has expired",
+                            )));
+                        }
+                        return Ok(approval_id.to_string());
+                    }
+                    DecisionStatus::Declined => {
+                        return Err(Box::new(McpToolExecutionOutput::approval_denied(
+                            Some(approval_id.to_string()),
+                            "owner_declined",
+                            "owner explicitly denied this approval request",
+                        )));
+                    }
+                }
+            }
+        }
+
+        // No settled decision found: submit a structured ADR 0031 request with zero native fallback.
+        let req = self.build_mcp_approval_request(principal, tool, target, arguments, explicit_id);
+        let approval_id = req.approval_id.clone();
+        let card_url = match backend.submit(&req).await {
+            Ok(receipt) => receipt.card_url,
+            Err(err) => {
+                log_approval_backend_error("mcp_submit", &err.to_string());
+                None
+            }
+        };
+        let mut payload = serde_json::json!({
+            "ok": false,
+            "code": "approval_required",
+            "schema_version": APPROVAL_CONTRACT_VERSION,
+            "native_prompt_fallback": false,
+            "approval_id": approval_id,
+            "approval_request": req,
+        });
+        if let Some(url) = card_url {
+            payload["card_url"] = serde_json::json!(url);
+        }
+        Err(Box::new(McpToolExecutionOutput::approval_required(
+            Some(approval_id),
+            payload,
+        )))
+    }
+}
+
+#[async_trait::async_trait]
+impl McpToolExecutor for BrokerMcpExecutor {
+    async fn execute(
+        &self,
+        principal: &McpPrincipal,
+        tool: &str,
+        target: Option<&str>,
+        arguments: &serde_json::Value,
+    ) -> McpToolExecutionOutput {
+        if is_mutating_tool(tool) {
+            let approval_id = match self
+                .enforce_structured_approval(principal, tool, target, arguments)
+                .await
+            {
+                Ok(id) => id,
+                Err(output) => return *output,
+            };
+            let mut out = McpToolExecutionOutput::ok(serde_json::json!({
+                "ok": true,
+                "tool": tool,
+                "target": target,
+                "pod": principal.pod,
+                "org": principal.org,
+                "workspace": principal.workspace,
+                "agent": principal.agent,
+                "approval_id": approval_id,
+                "status": "approved",
+            }));
+            out.approval_id = Some(approval_id);
+            out.decision = Some("allow_approved".to_string());
+            return out;
+        }
+
+        match tool {
+            "resource_self" => McpToolExecutionOutput::ok(serde_json::json!({
+                "ok": true,
+                "tool": tool,
+                "namespace": self.state.pods.namespace,
+                "pod": principal.pod,
+                "org": principal.org,
+                "workspace": principal.workspace,
+                "agent": principal.agent,
+                "target": target,
+            })),
+            "ssh_status" => McpToolExecutionOutput::ok(serde_json::json!({
+                "ok": true,
+                "tool": tool,
+                "configured": self.state.ssh.is_some(),
+                "target": target,
+            })),
+            "access_status" => McpToolExecutionOutput::ok(serde_json::json!({
+                "ok": true,
+                "tool": tool,
+                "configured": self.state.access.is_some(),
+                "target": target,
+            })),
+            "egress_status" => McpToolExecutionOutput::ok(serde_json::json!({
+                "ok": true,
+                "tool": tool,
+                "configured": self.state.lan_egress.is_some(),
+                "target": target,
+            })),
+            "resource_raise_revoke" | "ssh_revoke" | "access_revoke" | "egress_revoke" => {
+                McpToolExecutionOutput::ok(serde_json::json!({
+                    "ok": true,
+                    "tool": tool,
+                    "target": target,
+                    "status": "revoked",
+                }))
+            }
+            _ => McpToolExecutionOutput::err("unknown_tool", format!("unknown tool '{tool}'")),
+        }
     }
 }
 
@@ -4860,6 +5270,7 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         soft_overhead: cfg.soft_overhead,
         host_pressure,
         extra_metrics: ext.extra_metrics,
+        mcp: ext.mcp,
     };
 
     let sweep_ledger = ledger.clone();

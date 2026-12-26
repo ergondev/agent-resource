@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 agent-resource-broker = { path = "../broker", version = "0.3.2" }
 agent-resource-core = { path = "../core", version = "0.3.2", features = ["kube", "t3-state"] }
+async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 hyper = { version = "1", features = ["http1", "server"] }
@@ -33,7 +34,6 @@ url = "2"
 x509-parser = "0.17"
 
 [dev-dependencies]
-async-trait = "0.1"
 base64 = "0.22"
 libc = "0.2"
 rcgen = "0.13"
