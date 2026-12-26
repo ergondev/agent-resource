@@ -4135,6 +4135,17 @@ impl ThreadGrantStore for FailGrantStore {
         self.inner.revoke(id).await
     }
 
+    async fn remove_ssh_node(
+        &self,
+        id: &str,
+        node: &str,
+    ) -> Result<bool, agent_resource_broker::thread_grants::ThreadGrantError> {
+        if self.fail_revoke {
+            return Err(serde_json::from_str::<Value>("{").unwrap_err().into());
+        }
+        self.inner.remove_ssh_node(id, node).await
+    }
+
     async fn list_for_thread(
         &self,
         ns: &str,
@@ -6676,6 +6687,439 @@ mod mcp_security_regressions {
             assert!(
                 ev.approval_id.as_deref().unwrap().len()
                     <= agent_resource_broker::mcp_acl::MAX_AUDIT_FIELD_LEN
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_security_regressions_m1_m2_l1_l2() {
+        use agent_resource_broker::access::AccessKind;
+        use agent_resource_broker::mcp_acl::{
+            InMemoryAuditSink, McpAclEffect, McpAclPolicy, McpAclRule, McpPrincipal,
+            McpRateLimiter, StaticBearerAuthenticator, TrustZone,
+        };
+        use agent_resource_broker::mcp_server::McpServerState;
+        use agent_resource_broker::thread_grants::{
+            GrantScope, ThreadGrant, ThreadGrantError, ThreadGrantPayload, ThreadGrantStore,
+        };
+
+        fn pod_principal() -> McpPrincipal {
+            McpPrincipal {
+                token_id: "tok-pod-1".into(),
+                trust_zone: TrustZone::InClusterPod,
+                org: "acme".into(),
+                workspace: "ws".into(),
+                pod: Some("agent-1".into()),
+                agent: "a".into(),
+            }
+        }
+        fn ext_principal_org(org: &str, workspace: &str) -> McpPrincipal {
+            McpPrincipal {
+                token_id: "svc".into(),
+                trust_zone: TrustZone::ExternalAgent,
+                org: org.into(),
+                workspace: workspace.into(),
+                pod: None,
+                agent: "b".into(),
+            }
+        }
+        fn rule(
+            zone: TrustZone,
+            effect: McpAclEffect,
+            tools: &[&str],
+            targets: &[&str],
+        ) -> McpAclRule {
+            McpAclRule {
+                id: None,
+                effect,
+                trust_zones: vec![zone],
+                orgs: vec!["*".into()],
+                workspaces: vec!["*".into()],
+                pods: vec!["*".into()],
+                agents: vec!["*".into()],
+                tools: tools.iter().map(|s| s.to_string()).collect(),
+                targets: targets.iter().map(|s| s.to_string()).collect(),
+            }
+        }
+        async fn base() -> (tempfile::TempDir, BrokerState, Arc<InMemoryApprovalBackend>) {
+            let dir = tempfile::tempdir().unwrap();
+            let tok = dir.path().join("t");
+            fs::write(&tok, "x").unwrap();
+            let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::new()))).await;
+            let mut st = minimal_broker_state(&kube, &tok);
+            let be = Arc::new(InMemoryApprovalBackend::new());
+            st.approval_backend = Some(be.clone());
+            st.ssh = Some(Arc::new(SshBroker::new(
+                start_mock_ssh_signer().await,
+                reqwest::Client::new(),
+                st.ledger.clone(),
+                None,
+                None,
+            )));
+            (dir, st, be)
+        }
+        async fn serve(
+            mut st: BrokerState,
+            toks: Vec<(&str, McpPrincipal)>,
+            rules: Vec<McpAclRule>,
+        ) -> String {
+            let mut auth = StaticBearerAuthenticator::new();
+            for (t, p) in toks {
+                auth = auth.with_token(t, p).unwrap();
+            }
+            st.mcp = Some(
+                McpServerState::new(
+                    Arc::new(auth),
+                    Arc::new(McpAclPolicy::try_new(rules).unwrap()),
+                    Arc::new(super::super::BrokerMcpExecutor::new(Arc::new(st.clone()))),
+                )
+                .with_allow_any_host(true)
+                .with_mutating_rate_limiter(McpRateLimiter::new(100, Duration::from_secs(60)))
+                .with_audit_sink(Arc::new(InMemoryAuditSink::new())),
+            );
+            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = ln.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(
+                    ln,
+                    broker_router(st).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await
+                .unwrap()
+            });
+            format!("http://{a}/mcp")
+        }
+        async fn call_mcp(url: &str, tok: &str, tool: &str, args: Value) -> Value {
+            reqwest::Client::new()
+                .post(url)
+                .bearer_auth(tok)
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        }
+
+        // M1 e2e: Deny 10.0.0.5 blocks auto access_grant, owner access_grant, and targetless access_revoke.
+        {
+            let (_d, mut st, be) = base().await;
+            st.access = Some(Arc::new(AccessBroker::new(vec![
+                AccessKind::db_read(vec!["10.0.0.5".into(), "dev-db".into()]),
+                AccessKind::metrics_scrape(vec!["10.0.0.5".into()])
+                    .with_require_owner_approval(false),
+            ])));
+            let now = Utc::now();
+            let payload = ThreadGrantPayload::Access {
+                access_kind: "db-read".into(),
+                target: "10.0.0.5".into(),
+            };
+            let g = ThreadGrant {
+                id: ThreadGrant::deterministic_id("agents", "thread-1", &payload),
+                namespace: "agents".into(),
+                owner_thread: "thread-1".into(),
+                root_thread: "thread-1".into(),
+                scope: GrantScope::SameThread,
+                payload,
+                approval_id: "a".into(),
+                approved_by: "owner".into(),
+                granted_at: now,
+                expires_at: now + chrono::TimeDelta::minutes(60),
+                revoked: false,
+                revoked_at: None,
+            };
+            let gid = g.id.clone();
+            st.thread_grants.upsert(g).await.unwrap();
+            let store = st.thread_grants.clone();
+            let url = serve(
+                st,
+                vec![("pod-token", pod_principal())],
+                vec![
+                    rule(TrustZone::InClusterPod, McpAclEffect::Allow, &["*"], &["*"]),
+                    rule(
+                        TrustZone::InClusterPod,
+                        McpAclEffect::Deny,
+                        &["*"],
+                        &["10.0.0.5"],
+                    ),
+                ],
+            )
+            .await;
+
+            let auto_gr = call_mcp(
+                &url,
+                "pod-token",
+                "access_grant",
+                json!({"kind":"metrics-scrape","target":"10.0.0.5","reason":"r"}),
+            )
+            .await;
+            assert_eq!(auto_gr["error"]["code"], -32003);
+
+            let owner_gr = call_mcp(
+                &url,
+                "pod-token",
+                "access_grant",
+                json!({"kind":"db-read","target":"10.0.0.5","reason":"r"}),
+            )
+            .await;
+            assert_eq!(owner_gr["error"]["code"], -32003);
+            assert_eq!(be.submitted_requests().await.len(), 0);
+
+            let targetless_rv = call_mcp(
+                &url,
+                "pod-token",
+                "access_revoke",
+                json!({"kind":"db-read"}),
+            )
+            .await;
+            assert_eq!(targetless_rv["error"]["code"], -32003);
+            assert!(
+                store.get(&gid).await.unwrap().is_some(),
+                "durable grant must remain intact when targetless access_revoke is denied"
+            );
+        }
+
+        // M2 e2e: Concurrent targeted ssh_revoke vs targeted ssh_revoke and vs revoke-all
+        // cannot lose node removals or resurrect a revoked grant.
+        {
+            struct SlowStore(Arc<dyn ThreadGrantStore>);
+            #[async_trait::async_trait]
+            impl ThreadGrantStore for SlowStore {
+                async fn upsert(&self, g: ThreadGrant) -> Result<(), ThreadGrantError> {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    self.0.upsert(g).await
+                }
+                async fn get(&self, i: &str) -> Result<Option<ThreadGrant>, ThreadGrantError> {
+                    let r = self.0.get(i).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    r
+                }
+                async fn revoke(&self, i: &str) -> Result<bool, ThreadGrantError> {
+                    self.0.revoke(i).await
+                }
+                async fn remove_ssh_node(
+                    &self,
+                    i: &str,
+                    node: &str,
+                ) -> Result<bool, ThreadGrantError> {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    self.0.remove_ssh_node(i, node).await
+                }
+                async fn list_for_thread(
+                    &self,
+                    n: &str,
+                    o: &str,
+                ) -> Result<Vec<ThreadGrant>, ThreadGrantError> {
+                    self.0.list_for_thread(n, o).await
+                }
+                async fn sweep(&self, n: chrono::DateTime<Utc>) -> Result<usize, ThreadGrantError> {
+                    self.0.sweep(n).await
+                }
+            }
+
+            // Case A: concurrent targeted revokes (node-a and node-b) leave only node-c.
+            {
+                let (_d, mut st, _) = base().await;
+                let now = Utc::now();
+                let payload = ThreadGrantPayload::Ssh {
+                    nodes: vec!["node-a".into(), "node-b".into(), "node-c".into()],
+                    total_minutes: 60,
+                };
+                let g = ThreadGrant {
+                    id: ThreadGrant::deterministic_id("agents", "thread-1", &payload),
+                    namespace: "agents".into(),
+                    owner_thread: "thread-1".into(),
+                    root_thread: "thread-1".into(),
+                    scope: GrantScope::SameThread,
+                    payload,
+                    approval_id: "a".into(),
+                    approved_by: "owner".into(),
+                    granted_at: now,
+                    expires_at: now + chrono::TimeDelta::minutes(60),
+                    revoked: false,
+                    revoked_at: None,
+                };
+                let gid = g.id.clone();
+                st.thread_grants.upsert(g).await.unwrap();
+                let store = st.thread_grants.clone();
+                st.thread_grants = Arc::new(SlowStore(store.clone()));
+                let url = serve(
+                    st,
+                    vec![("pod-token", pod_principal())],
+                    vec![rule(
+                        TrustZone::InClusterPod,
+                        McpAclEffect::Allow,
+                        &["*"],
+                        &["*"],
+                    )],
+                )
+                .await;
+                let (_a, _b) = tokio::join!(
+                    call_mcp(&url, "pod-token", "ssh_revoke", json!({"target":"node-a"})),
+                    call_mcp(&url, "pod-token", "ssh_revoke", json!({"target":"node-b"})),
+                );
+                let remaining = store.get(&gid).await.unwrap().unwrap();
+                assert_eq!(
+                    remaining.payload,
+                    ThreadGrantPayload::Ssh {
+                        nodes: vec!["node-c".into()],
+                        total_minutes: 60,
+                    }
+                );
+            }
+
+            // Case B: revoke-all racing targeted revoke leaves grant deleted and /ssh/renew denied.
+            {
+                let (_d, mut st, _) = base().await;
+                let now = Utc::now();
+                let payload = ThreadGrantPayload::Ssh {
+                    nodes: vec!["node-a".into(), "node-b".into(), "node-c".into()],
+                    total_minutes: 60,
+                };
+                let g = ThreadGrant {
+                    id: ThreadGrant::deterministic_id("agents", "thread-1", &payload),
+                    namespace: "agents".into(),
+                    owner_thread: "thread-1".into(),
+                    root_thread: "thread-1".into(),
+                    scope: GrantScope::SameThread,
+                    payload,
+                    approval_id: "a".into(),
+                    approved_by: "owner".into(),
+                    granted_at: now,
+                    expires_at: now + chrono::TimeDelta::minutes(60),
+                    revoked: false,
+                    revoked_at: None,
+                };
+                let gid = g.id.clone();
+                st.thread_grants.upsert(g).await.unwrap();
+                let store = st.thread_grants.clone();
+                st.thread_grants = Arc::new(SlowStore(store.clone()));
+                let url = serve(
+                    st,
+                    vec![("pod-token", pod_principal())],
+                    vec![rule(
+                        TrustZone::InClusterPod,
+                        McpAclEffect::Allow,
+                        &["*"],
+                        &["*"],
+                    )],
+                )
+                .await;
+                let u2 = url.clone();
+                let first = tokio::spawn(async move {
+                    call_mcp(&u2, "pod-token", "ssh_revoke", json!({"target":"node-a"})).await
+                });
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _all = call_mcp(&url, "pod-token", "ssh_revoke", json!({})).await;
+                first.await.unwrap();
+
+                assert!(
+                    store.get(&gid).await.unwrap().is_none(),
+                    "revoked durable SSH grant must NEVER be resurrected"
+                );
+                let renew = reqwest::Client::new()
+                    .post(url.replace("/mcp", "/ssh/renew"))
+                    .bearer_auth("pod-token")
+                    .json(&json!({"publicKey":"ssh-ed25519 AAAA new-key","minutes":0,"reason":"r"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_ne!(
+                    renew.status(),
+                    StatusCode::OK,
+                    "revoked SSH grant must not allow /ssh/renew without approval"
+                );
+            }
+        }
+
+        // L1 e2e: Unreachable Kube API must not leak internal URL in error response.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let tok = dir.path().join("t");
+            fs::write(&tok, "x").unwrap();
+            let st = minimal_broker_state("http://127.0.0.1:9/kube-internal", &tok);
+            let url = serve(
+                st,
+                vec![("pod-token", pod_principal())],
+                vec![rule(
+                    TrustZone::InClusterPod,
+                    McpAclEffect::Allow,
+                    &["*"],
+                    &["*"],
+                )],
+            )
+            .await;
+            let res = call_mcp(&url, "pod-token", "resource_self", json!({})).await;
+            let text = res["result"]["structuredContent"].to_string();
+            assert!(
+                !text.contains("kube-internal") && !text.contains("127.0.0.1:9"),
+                "internal kube URL leaked: {text}"
+            );
+        }
+
+        // L2 e2e: Cross-org / cross-workspace principals with same token_id & agent are isolated.
+        {
+            let (_d, st, be) = base().await;
+            let url = serve(
+                st,
+                vec![
+                    ("sa", ext_principal_org("acme", "ws1")),
+                    ("sb", ext_principal_org("other-org", "ws1")),
+                ],
+                vec![rule(
+                    TrustZone::ExternalAgent,
+                    McpAclEffect::Allow,
+                    &["*"],
+                    &["*"],
+                )],
+            )
+            .await;
+            let args = json!({"nodes":["node-a"],"minutes":30,"public_key":"ssh-ed25519 AAAA t","reason":"r"});
+            let first = call_mcp(&url, "sa", "ssh_lease", args.clone()).await;
+            let r = &first["result"]["structuredContent"]["approval_request"];
+            let id = r["approval_id"].as_str().unwrap().to_string();
+            be.record_decision(StructuredApprovalDecision {
+                schema_version: APPROVAL_CONTRACT_VERSION,
+                approval_id: id.clone(),
+                request_hash: r["request_hash"].as_str().unwrap().into(),
+                action: None,
+                decision: DecisionStatus::Approved,
+                settled: true,
+                actor_kind: DecisionActorKind::Owner,
+                decided_by: "owner".into(),
+                decided_at: Utc::now(),
+                granted: ApprovedParameters {
+                    duration_seconds: Some(1800),
+                    ..Default::default()
+                },
+                reason: None,
+                thread_id: r["subject"]["thread"].as_str().map(String::from),
+            })
+            .await;
+            let mut a2 = args.clone();
+            a2["approval_id"] = json!(id);
+            let cross = call_mcp(&url, "sb", "ssh_lease", a2.clone()).await;
+            assert_eq!(cross["result"]["isError"], true);
+            let ok = call_mcp(&url, "sa", "ssh_lease", a2).await;
+            assert_eq!(ok["result"]["isError"], false);
+
+            // Org B cannot see or revoke Org A's SSH lease.
+            let st_b = call_mcp(&url, "sb", "ssh_status", json!({"target":"node-a"})).await;
+            assert_eq!(
+                st_b["result"]["structuredContent"]["grants"]
+                    .as_array()
+                    .map_or(0, Vec::len),
+                0
+            );
+            let rv_b = call_mcp(&url, "sb", "ssh_revoke", json!({"target":"node-a"})).await;
+            assert_eq!(rv_b["result"]["structuredContent"]["cancelled"], false);
+            let st_a = call_mcp(&url, "sa", "ssh_status", json!({"target":"node-a"})).await;
+            assert_eq!(
+                st_a["result"]["structuredContent"]["grants"]
+                    .as_array()
+                    .map_or(0, Vec::len),
+                1
             );
         }
     }

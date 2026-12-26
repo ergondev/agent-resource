@@ -186,6 +186,13 @@ pub trait ThreadGrantStore: Send + Sync {
     async fn upsert(&self, grant: ThreadGrant) -> Result<(), ThreadGrantError>;
     async fn get(&self, id: &str) -> Result<Option<ThreadGrant>, ThreadGrantError>;
     async fn revoke(&self, id: &str) -> Result<bool, ThreadGrantError>;
+    /// Atomically removes a single SSH node from an existing active SSH grant.
+    ///
+    /// Never recreates a deleted or absent grant. If removing `node` leaves the
+    /// grant with zero nodes, the grant is deleted. Returns `Ok(true)` if the
+    /// node was present and removed, or `Ok(false)` if the grant was absent,
+    /// already revoked, not an SSH grant, or did not include `node`.
+    async fn remove_ssh_node(&self, id: &str, node: &str) -> Result<bool, ThreadGrantError>;
     async fn list_for_thread(
         &self,
         namespace: &str,
@@ -585,6 +592,81 @@ impl ThreadGrantStore for KubeThreadGrantStore {
         }
     }
 
+    async fn remove_ssh_node(&self, id: &str, node: &str) -> Result<bool, ThreadGrantError> {
+        const MAX_CONFLICT_RETRIES: usize = 8;
+        let name = grant_lease_name(id);
+        for attempt in 0..MAX_CONFLICT_RETRIES {
+            let existing: LeaseObj = match self
+                .api
+                .do_json::<(), LeaseObj>(
+                    Method::GET,
+                    &self.lease_path(&name),
+                    None,
+                    None,
+                    Some(self.timeout),
+                )
+                .await
+            {
+                Ok(lease) => lease,
+                Err(e) if e.is_status(404) => return Ok(false),
+                Err(e) => return Err(ThreadGrantError::Kube(e)),
+            };
+            let Some(raw) = existing
+                .metadata
+                .annotations
+                .get(&self.labels.data_annotation)
+            else {
+                return Ok(false);
+            };
+            let mut grant: ThreadGrant = serde_json::from_str(raw)?;
+            if grant.revoked {
+                return Ok(false);
+            }
+            let ThreadGrantPayload::Ssh { ref mut nodes, .. } = grant.payload else {
+                return Ok(false);
+            };
+            if !nodes.iter().any(|n| n == node) {
+                return Ok(false);
+            }
+            nodes.retain(|n| n != node);
+            if nodes.is_empty() {
+                return match self
+                    .api
+                    .do_empty::<()>(
+                        Method::DELETE,
+                        &self.lease_path(&name),
+                        None,
+                        None,
+                        Some(self.timeout),
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.is_status(404) => Ok(false),
+                    Err(e) => Err(ThreadGrantError::Kube(e)),
+                };
+            }
+            let updated = self.build_lease(&grant, existing.metadata.resource_version)?;
+            match self
+                .api
+                .do_empty(
+                    Method::PUT,
+                    &self.lease_path(&name),
+                    Some("application/json"),
+                    Some(&updated),
+                    Some(self.timeout),
+                )
+                .await
+            {
+                Ok(()) => return Ok(true),
+                Err(e) if e.is_status(404) => return Ok(false),
+                Err(e) if e.is_status(409) && attempt + 1 < MAX_CONFLICT_RETRIES => continue,
+                Err(e) => return Err(ThreadGrantError::Kube(e)),
+            }
+        }
+        Ok(false)
+    }
+
     async fn list_for_thread(
         &self,
         namespace: &str,
@@ -666,6 +748,27 @@ impl ThreadGrantStore for MemThreadGrantStore {
 
     async fn revoke(&self, id: &str) -> Result<bool, ThreadGrantError> {
         Ok(self.grants.lock().await.remove(id).is_some())
+    }
+
+    async fn remove_ssh_node(&self, id: &str, node: &str) -> Result<bool, ThreadGrantError> {
+        let mut map = self.grants.lock().await;
+        let Some(grant) = map.get_mut(id) else {
+            return Ok(false);
+        };
+        if grant.revoked {
+            return Ok(false);
+        }
+        let ThreadGrantPayload::Ssh { ref mut nodes, .. } = grant.payload else {
+            return Ok(false);
+        };
+        if !nodes.iter().any(|n| n == node) {
+            return Ok(false);
+        }
+        nodes.retain(|n| n != node);
+        if nodes.is_empty() {
+            map.remove(id);
+        }
+        Ok(true)
     }
 
     async fn list_for_thread(
@@ -858,5 +961,57 @@ mod tests {
         let th = thread_hash("thread-1");
         assert_eq!(th.len(), 16);
         assert!(th.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn remove_ssh_node_is_atomic_and_never_recreates_deleted_grant() {
+        let store = MemThreadGrantStore::default();
+        let now = Utc::now();
+        let payload = ThreadGrantPayload::Ssh {
+            nodes: vec!["node-a".into(), "node-b".into(), "node-c".into()],
+            total_minutes: 60,
+        };
+        let grant = ThreadGrant {
+            id: ThreadGrant::deterministic_id("agents", "t1", &payload),
+            namespace: "agents".into(),
+            owner_thread: "t1".into(),
+            root_thread: "t1".into(),
+            scope: GrantScope::SameThread,
+            payload,
+            approval_id: "a1".into(),
+            approved_by: "owner".into(),
+            granted_at: now,
+            expires_at: now + TimeDelta::minutes(60),
+            revoked: false,
+            revoked_at: None,
+        };
+        let gid = grant.id.clone();
+        store.upsert(grant).await.unwrap();
+
+        // Removing missing node is a no-op.
+        assert!(!store.remove_ssh_node(&gid, "node-zzz").await.unwrap());
+        // Concurrent node removals both stick.
+        let (r1, r2) = tokio::join!(
+            store.remove_ssh_node(&gid, "node-a"),
+            store.remove_ssh_node(&gid, "node-b")
+        );
+        assert!(r1.unwrap());
+        assert!(r2.unwrap());
+        let left = store.get(&gid).await.unwrap().unwrap();
+        assert_eq!(
+            left.payload,
+            ThreadGrantPayload::Ssh {
+                nodes: vec!["node-c".into()],
+                total_minutes: 60,
+            }
+        );
+
+        // Removing the last node deletes the grant completely.
+        assert!(store.remove_ssh_node(&gid, "node-c").await.unwrap());
+        assert!(store.get(&gid).await.unwrap().is_none());
+
+        // Calling remove_ssh_node on a deleted grant returns false and never recreates it.
+        assert!(!store.remove_ssh_node(&gid, "node-c").await.unwrap());
+        assert!(store.get(&gid).await.unwrap().is_none());
     }
 }

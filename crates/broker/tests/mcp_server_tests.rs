@@ -812,3 +812,319 @@ async fn r2_null_id_rejected_and_unknown_methods_and_xff_rate_limited() {
         .unwrap();
     assert_eq!(r3["result"], json!({}));
 }
+
+#[tokio::test]
+async fn r3_regression_m3_m4_l4_l5_l6_l7() {
+    use agent_resource_broker::mcp_acl::{IpCidr, McpAuthError, McpAuthenticator, NoopAuditSink};
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let client = reqwest::Client::new();
+    let rpc = |method: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": method });
+
+    // M3: Anonymous pings & notifications/initialized MUST NOT lock out valid bearer tokens.
+    {
+        let auth = Arc::new(
+            StaticBearerAuthenticator::new()
+                .with_token("good-tok", principal_external())
+                .unwrap(),
+        );
+        let state = McpServerState::new(
+            auth,
+            Arc::new(McpAclPolicy::deny_all()),
+            Arc::new(StubExecutor),
+        )
+        .with_allow_any_host(true)
+        .with_unauth_rate_limiter(McpRateLimiter::new(5, Duration::from_secs(60)))
+        .with_audit_sink(Arc::new(NoopAuditSink));
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                ln,
+                mcp_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let url = format!("http://{addr}/mcp");
+
+        // Exhaust anonymous ping bucket completely.
+        for _ in 0..10 {
+            let _ = client.post(&url).json(&rpc("ping")).send().await.unwrap();
+        }
+        // Pings themselves are rate-limited.
+        let limited_ping: Value = client
+            .post(&url)
+            .json(&rpc("ping"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(limited_ping["error"]["code"], -32029);
+
+        // Valid bearer token on the same peer IP MUST still succeed!
+        let valid = client
+            .post(&url)
+            .bearer_auth("good-tok")
+            .json(&rpc("tools/list"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(valid.status(), StatusCode::OK);
+    }
+
+    // M4: Multiple X-Forwarded-For header lines walk from last to first so client-controlled
+    // first line cannot bypass rate limits or lock out another client.
+    {
+        let auth = Arc::new(
+            StaticBearerAuthenticator::new()
+                .with_token("good-tok", principal_external())
+                .unwrap(),
+        );
+        let state = McpServerState::new(
+            auth,
+            Arc::new(McpAclPolicy::deny_all()),
+            Arc::new(StubExecutor),
+        )
+        .with_allow_any_host(true)
+        .with_trusted_proxies(vec![IpCidr::parse("127.0.0.0/8").unwrap()])
+        .with_unauth_rate_limiter(McpRateLimiter::new(5, Duration::from_secs(60)))
+        .with_audit_sink(Arc::new(NoopAuditSink));
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                ln,
+                mcp_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let url = format!("http://{addr}/mcp");
+
+        let mut not_limited = 0;
+        for i in 0..20 {
+            let status = client
+                .post(&url)
+                .header("x-forwarded-for", format!("198.51.100.{i}"))
+                .header("x-forwarded-for", "203.0.113.7")
+                .bearer_auth("bad-tok")
+                .json(&rpc("tools/list"))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            if status == StatusCode::UNAUTHORIZED {
+                not_limited += 1;
+            }
+        }
+        assert_eq!(
+            not_limited, 5,
+            "attacker rotating first XFF line must still be rate-limited on proxy-appended second line"
+        );
+        // Victim 203.0.113.50 with valid token is unaffected.
+        let victim = client
+            .post(&url)
+            .header("x-forwarded-for", "203.0.113.50")
+            .bearer_auth("good-tok")
+            .json(&rpc("tools/list"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(victim.status(), StatusCode::OK);
+    }
+
+    // L4: Concurrent bad-token burst cannot bypass the pre-auth rate limit cap.
+    {
+        struct SlowBadAuth(Arc<AtomicUsize>);
+        #[async_trait]
+        impl McpAuthenticator for SlowBadAuth {
+            async fn authenticate(
+                &self,
+                _headers: &axum::http::HeaderMap,
+            ) -> Result<McpPrincipal, McpAuthError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                Err(McpAuthError::InvalidToken)
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = McpServerState::new(
+            Arc::new(SlowBadAuth(calls.clone())),
+            Arc::new(McpAclPolicy::deny_all()),
+            Arc::new(StubExecutor),
+        )
+        .with_allow_any_host(true)
+        .with_unauth_rate_limiter(McpRateLimiter::new(5, Duration::from_secs(60)))
+        .with_audit_sink(Arc::new(NoopAuditSink));
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                ln,
+                mcp_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let url = format!("http://{addr}/mcp");
+        let joins: Vec<_> = (0..40)
+            .map(|_| {
+                let c = client.clone();
+                let u = url.clone();
+                let body = rpc("tools/list");
+                tokio::spawn(async move {
+                    c.post(&u)
+                        .bearer_auth("bad-tok")
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status()
+                })
+            })
+            .collect();
+        for j in joins {
+            j.await.unwrap();
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            5,
+            "concurrent bad tokens must not exceed pre-auth budget"
+        );
+    }
+
+    // L6: Dual-stack [::]:0 listener canonicalizes IPv4-mapped peers against trusted_proxies.
+    {
+        if let Ok(ln) = TcpListener::bind("[::]:0").await {
+            let port = ln.local_addr().unwrap().port();
+            let auth = Arc::new(
+                StaticBearerAuthenticator::new()
+                    .with_token("good-tok", principal_external())
+                    .unwrap(),
+            );
+            let state = McpServerState::new(
+                auth,
+                Arc::new(McpAclPolicy::deny_all()),
+                Arc::new(StubExecutor),
+            )
+            .with_allow_any_host(true)
+            .with_trusted_proxies(vec![IpCidr::parse("127.0.0.0/8").unwrap()])
+            .with_unauth_rate_limiter(McpRateLimiter::new(2, Duration::from_secs(60)))
+            .with_audit_sink(Arc::new(NoopAuditSink));
+            tokio::spawn(async move {
+                axum::serve(
+                    ln,
+                    mcp_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            let url = format!("http://127.0.0.1:{port}/mcp");
+            for _ in 0..5 {
+                let _ = client
+                    .post(&url)
+                    .header("x-forwarded-for", "203.0.113.1")
+                    .bearer_auth("bad-tok")
+                    .json(&rpc("tools/list"))
+                    .send()
+                    .await
+                    .unwrap();
+            }
+            // Distinct XFF client behind dual-stack proxy is NOT locked out.
+            let ok = client
+                .post(&url)
+                .header("x-forwarded-for", "203.0.113.2")
+                .bearer_auth("good-tok")
+                .json(&rpc("tools/list"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), StatusCode::OK);
+        }
+    }
+
+    // L5: Multi-target audit event records target_count and target_digest when truncated.
+    {
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let auth = Arc::new(
+            StaticBearerAuthenticator::new()
+                .with_token("good-tok", principal_external())
+                .unwrap(),
+        );
+        let allow_all = McpAclRule {
+            id: Some("allow".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::ExternalAgent],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        let state = McpServerState::new(
+            auth,
+            Arc::new(McpAclPolicy::try_new(vec![allow_all]).unwrap()),
+            Arc::new(StubExecutor),
+        )
+        .with_allow_any_host(true)
+        .with_audit_sink(audit.clone());
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                ln,
+                mcp_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let url = format!("http://{addr}/mcp");
+        let mut nodes: Vec<String> = (0..20)
+            .map(|i| format!("decoy-node-number-{i:03}"))
+            .collect();
+        nodes.push("node-prod".into());
+        let _ = client
+            .post(&url)
+            .bearer_auth("good-tok")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "ssh_lease",
+                    "arguments": { "nodes": nodes, "reason": "r" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let ev = audit.events().last().unwrap().clone();
+        assert_eq!(ev.target_count, Some(21));
+        assert!(
+            ev.target_digest
+                .as_deref()
+                .is_some_and(|d| d.starts_with("sha256:")),
+            "truncated multi-target audit event must include target_digest"
+        );
+    }
+
+    // L7: access_status emits composite "{kind}/{target}" or "{kind}/*" when kind is provided.
+    {
+        let c1 = McpToolCall::parse(
+            "access_status",
+            json!({ "kind": "db-read", "target": "prod-db" }),
+        )
+        .unwrap();
+        assert_eq!(c1.targets(), vec!["db-read/prod-db".to_string()]);
+        let c2 = McpToolCall::parse("access_status", json!({ "kind": "db-read" })).unwrap();
+        assert_eq!(c2.targets(), vec!["db-read/*".to_string()]);
+        let c3 = McpToolCall::parse("access_status", json!({ "target": "prod-db" })).unwrap();
+        assert_eq!(c3.targets(), vec!["prod-db".to_string()]);
+    }
+}

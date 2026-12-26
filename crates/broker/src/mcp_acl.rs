@@ -309,6 +309,17 @@ impl fmt::Display for McpAclLayer {
     }
 }
 
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to `IpAddr::V4(a.b.c.d)`.
+pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 /// Parsed IPv4 or IPv6 CIDR prefix for ACL target containment and overlap checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpCidr {
@@ -386,8 +397,11 @@ impl IpCidr {
     }
 
     /// Returns `true` if `self` contains the given IP address.
+    ///
+    /// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 first
+    /// so dual-stack listeners match IPv4 CIDRs consistently.
     pub fn contains_ip(&self, ip: IpAddr) -> bool {
-        let host = match ip {
+        let host = match canonicalize_ip(ip) {
             IpAddr::V4(v4) => Self::V4 {
                 network: u32::from_be_bytes(v4.octets()),
                 prefix: 32,
@@ -454,6 +468,23 @@ pub struct McpAclRule {
     pub targets: Vec<String>,
 }
 
+fn is_malformed_dotted_ipv4(s: &str) -> bool {
+    s.contains('.')
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && s.parse::<Ipv4Addr>().is_err()
+}
+
+fn is_ip_dash_range(s: &str) -> bool {
+    if let Some((start, end)) = s.split_once('-') {
+        !start.is_empty()
+            && !end.is_empty()
+            && (start.parse::<IpAddr>().is_ok() || is_malformed_dotted_ipv4(start))
+            && (end.parse::<IpAddr>().is_ok() || is_malformed_dotted_ipv4(end))
+    } else {
+        false
+    }
+}
+
 fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
     if item == "*" {
         return Ok(());
@@ -481,11 +512,26 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
                 "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
             ));
         }
+        if is_malformed_dotted_ipv4(right) || is_ip_dash_range(right) {
+            return Err(format!(
+                "rule '{label}': targets entry {item:?} contains malformed IP or unsupported IP range"
+            ));
+        }
         return Ok(());
     }
     if item.contains('*') {
         return Err(format!(
             "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
+        ));
+    }
+    if is_malformed_dotted_ipv4(item) {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} is a malformed IPv4 address"
+        ));
+    }
+    if is_ip_dash_range(item) {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} uses unsupported IP range syntax (use CIDR notation)"
         ));
     }
     Ok(())
@@ -614,25 +660,56 @@ impl McpAclRule {
                 return rule_cidr.overlaps(&rc);
             }
             if let Some((req_kind, req_target)) = req_composite {
-                let entry_is_cidr = IpCidr::parse(entry).is_some();
-                if !entry_is_cidr {
-                    if let Some((ek, et)) = entry.split_once('/') {
-                        // Deny "{kind}/*" blocks any "{kind}/{target}" or "{kind}/*".
-                        if ek == req_kind && et == "*" {
-                            return true;
-                        }
-                        // Targetless "{kind}/*" request is blocked by any "{kind}/{specific}" Deny.
-                        if req_target == "*" && ek == req_kind {
-                            return true;
-                        }
-                    } else {
-                        // Bare target-scoped Deny (e.g. "prod-db"):
-                        // - blocks targetless "{kind}/*" fail-closed
-                        // - blocks "{kind}/{target}" if entry matches target or kind.
-                        if req_target == "*" || entry == req_target || entry == req_kind {
-                            return true;
-                        }
+                if let Some(entry_cidr) = IpCidr::parse(entry) {
+                    // Bare IP/CIDR Deny rule:
+                    // - blocks targetless "{kind}/*" fail-closed
+                    // - blocks "{kind}/{target}" when target parses as an overlapping IP/CIDR
+                    //   (or matches literally).
+                    if req_target == "*" || entry == req_target || entry == req_kind {
+                        return true;
                     }
+                    if let Some(target_cidr) = IpCidr::parse(req_target)
+                        && entry_cidr.overlaps(&target_cidr)
+                    {
+                        return true;
+                    }
+                } else if let Some((ek, et)) = entry.split_once('/') {
+                    // Deny "{kind}/*" blocks any "{kind}/{target}" or "{kind}/*".
+                    if ek == req_kind && et == "*" {
+                        return true;
+                    }
+                    // Targetless "{kind}/*" request is blocked by any "{kind}/{specific}" Deny.
+                    if req_target == "*" && ek == req_kind {
+                        return true;
+                    }
+                    // Composite IP/CIDR Deny "{kind}/{ip}" overlaps "{kind}/{target_ip}".
+                    if ek == req_kind
+                        && let (Some(et_cidr), Some(rt_cidr)) =
+                            (IpCidr::parse(et), IpCidr::parse(req_target))
+                        && et_cidr.overlaps(&rt_cidr)
+                    {
+                        return true;
+                    }
+                } else {
+                    // Bare target-scoped Deny (e.g. "prod-db"):
+                    // - blocks targetless "{kind}/*" fail-closed
+                    // - blocks "{kind}/{target}" if entry matches target or kind.
+                    if req_target == "*" || entry == req_target || entry == req_kind {
+                        return true;
+                    }
+                }
+            } else if IpCidr::parse(entry).is_none()
+                && let Some((ek, et)) = entry.split_once('/')
+            {
+                // Bare non-composite request target (e.g. access_status filter "prod-db" or "db-read")
+                // is blocked fail-closed by a composite Deny "{kind}/{target}" whose kind or target matches.
+                if ek == v || et == v {
+                    return true;
+                }
+                if let (Some(et_cidr), Some(rc)) = (IpCidr::parse(et), req_cidr)
+                    && et_cidr.overlaps(&rc)
+                {
+                    return true;
                 }
             }
             false
@@ -980,6 +1057,11 @@ impl McpRateLimiter {
         }
     }
 
+    /// Creates a new independent limiter with the same budget, window, and entry cap.
+    pub fn fresh_with_same_config(&self) -> Self {
+        Self::with_max_entries(self.max_requests, self.window, self.max_entries)
+    }
+
     fn normalize_key(key: &str) -> String {
         if key.len() <= Self::MAX_KEY_LEN {
             return key.to_string();
@@ -1080,6 +1162,32 @@ impl McpRateLimiter {
         self.check_key_at(key, Instant::now())
     }
 
+    /// Reserves one request unit for `key` before an expensive async operation
+    /// (such as authentication) and returns the reservation timestamp so callers
+    /// can refund it via [`Self::refund_key`] on success.
+    ///
+    /// Prevents concurrent bad-token bursts from bypassing the rate limit while
+    /// an authenticator is still in flight.
+    pub fn reserve_key(&self, key: &str) -> Result<Instant, McpRateLimitError> {
+        let now = Instant::now();
+        self.check_key_at(key, now)?;
+        Ok(now)
+    }
+
+    /// Refunds a reservation previously obtained from [`Self::reserve_key`].
+    pub fn refund_key(&self, key: &str, token: Instant) {
+        let norm = Self::normalize_key(key);
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.map.get_mut(&norm) {
+            if let Some(pos) = entry.timestamps.iter().rposition(|&t| t == token) {
+                entry.timestamps.remove(pos);
+            }
+            if entry.timestamps.is_empty() {
+                inner.map.remove(&norm);
+            }
+        }
+    }
+
     /// Deterministic clock entry point for arbitrary keys.
     pub fn check_key_at(&self, key: &str, now: Instant) -> Result<(), McpRateLimitError> {
         if self.max_requests == 0 || self.window.is_zero() {
@@ -1149,6 +1257,10 @@ pub struct McpAuditEvent {
     pub tool: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_digest: Option<String>,
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deny_layer: Option<McpAclLayer>,
@@ -1168,6 +1280,31 @@ impl McpAuditEvent {
         approval_id: Option<String>,
         reason: Option<String>,
     ) -> Self {
+        Self::from_principal_with_targets(
+            principal,
+            tool,
+            target,
+            None,
+            None,
+            decision,
+            deny_layer,
+            approval_id,
+            reason,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_principal_with_targets(
+        principal: &McpPrincipal,
+        tool: impl Into<String>,
+        target: Option<String>,
+        target_count: Option<usize>,
+        target_digest: Option<String>,
+        decision: impl Into<String>,
+        deny_layer: Option<McpAclLayer>,
+        approval_id: Option<String>,
+        reason: Option<String>,
+    ) -> Self {
         Self {
             timestamp: Utc::now(),
             token_id: truncate_audit_str(principal.token_id.clone(), MAX_AUDIT_FIELD_LEN),
@@ -1181,6 +1318,8 @@ impl McpAuditEvent {
             agent: truncate_audit_str(principal.agent.clone(), MAX_AUDIT_FIELD_LEN),
             tool: truncate_audit_str(tool.into(), MAX_AUDIT_FIELD_LEN),
             target: target.map(|t| truncate_audit_str(t, MAX_AUDIT_FIELD_LEN)),
+            target_count,
+            target_digest: target_digest.map(|d| truncate_audit_str(d, MAX_AUDIT_FIELD_LEN)),
             decision: truncate_audit_str(decision.into(), MAX_AUDIT_FIELD_LEN),
             deny_layer,
             approval_id: approval_id.map(|a| truncate_audit_str(a, MAX_AUDIT_FIELD_LEN)),
@@ -1200,6 +1339,8 @@ impl McpAuditEvent {
             agent: String::new(),
             tool: truncate_audit_str(method.into(), MAX_AUDIT_FIELD_LEN),
             target: None,
+            target_count: None,
+            target_digest: None,
             decision: "auth_denied".to_string(),
             deny_layer: Some(McpAclLayer::Principal),
             approval_id: None,
@@ -1790,5 +1931,170 @@ mod tests {
             rl.is_limited_key_at(&huge_key, t0 + Duration::from_secs(12))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn r3_regression_m1_ip_cidr_deny_blocks_composite_access_targets() {
+        let p = sample_principal(TrustZone::InClusterPod);
+        let allow_all = McpAclRule {
+            id: Some("allow-all".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        for deny_entry in ["10.0.0.5", "10.0.0.0/8", "db-read/10.0.0.5"] {
+            let deny_rule = McpAclRule {
+                id: Some(format!("deny-{deny_entry}")),
+                effect: McpAclEffect::Deny,
+                trust_zones: vec![TrustZone::InClusterPod],
+                orgs: vec!["*".to_string()],
+                workspaces: vec!["*".to_string()],
+                pods: vec!["*".to_string()],
+                agents: vec!["*".to_string()],
+                tools: vec!["*".to_string()],
+                targets: vec![deny_entry.to_string()],
+            };
+            let pol = McpAclPolicy::try_new(vec![allow_all.clone(), deny_rule]).unwrap();
+            assert!(
+                !pol.evaluate_targets(&p, "access_grant", &["db-read/10.0.0.5".to_string()])
+                    .is_allow(),
+                "deny={deny_entry} must block db-read/10.0.0.5"
+            );
+            assert!(
+                !pol.evaluate_targets(&p, "access_revoke", &["db-read/*".to_string()])
+                    .is_allow(),
+                "deny={deny_entry} must block targetless db-read/*"
+            );
+            // Non-matching non-IP target remains allowed.
+            assert!(
+                pol.evaluate_targets(&p, "access_grant", &["db-read/dev-db".to_string()])
+                    .is_allow(),
+                "deny={deny_entry} should not block unrelated db-read/dev-db"
+            );
+        }
+        // Unrelated IP target remains allowed when Deny is specific IP.
+        let deny_ip = McpAclRule {
+            id: Some("deny-ip".to_string()),
+            effect: McpAclEffect::Deny,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["10.0.0.5".to_string()],
+        };
+        let pol = McpAclPolicy::try_new(vec![allow_all, deny_ip]).unwrap();
+        assert!(
+            pol.evaluate_targets(&p, "access_grant", &["db-read/10.0.0.6".to_string()])
+                .is_allow()
+        );
+    }
+
+    #[test]
+    fn r3_regression_l3_malformed_ip_and_range_entries_rejected() {
+        let make_rule = |target: &str| McpAclRule {
+            id: Some("test".to_string()),
+            effect: McpAclEffect::Deny,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec![target.to_string()],
+        };
+        for invalid in [
+            "10.0.0.256",
+            "10.0.0",
+            "10.0.0.0-10.0.0.255",
+            "db-read/10.0.0.256",
+            "db-read/10.0.0.0-10.0.0.255",
+            "10.0.0.0/33",
+        ] {
+            assert!(
+                McpAclPolicy::try_new(vec![make_rule(invalid)]).is_err(),
+                "malformed/inert target entry {invalid:?} must be rejected"
+            );
+        }
+        for valid in [
+            "node-1",
+            "prod-db",
+            "db-read/prod-db",
+            "db-read/10.0.0.5",
+            "10.0.0.5",
+            "10.0.0.0/8",
+            "2001:db8::/32",
+        ] {
+            assert!(
+                McpAclPolicy::try_new(vec![make_rule(valid)]).is_ok(),
+                "valid target entry {valid:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_regression_l6_ipv4_mapped_ipv6_canonicalized() {
+        let cidr = IpCidr::parse("127.0.0.0/8").unwrap();
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(canonicalize_ip(mapped), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(cidr.contains_ip(mapped));
+    }
+
+    #[test]
+    fn r3_regression_l7_composite_deny_blocks_access_status_filters() {
+        let p = sample_principal(TrustZone::InClusterPod);
+        let allow = McpAclRule {
+            id: Some("allow".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        let deny = McpAclRule {
+            id: Some("deny-db".to_string()),
+            effect: McpAclEffect::Deny,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["db-read/prod-db".to_string()],
+        };
+        let pol = McpAclPolicy::try_new(vec![allow, deny]).unwrap();
+        for blocked in ["prod-db", "db-read", "db-read/prod-db", "db-read/*"] {
+            assert!(
+                !pol.evaluate_targets(&p, "access_status", &[blocked.to_string()])
+                    .is_allow(),
+                "access_status target={blocked} must be blocked by Deny db-read/prod-db"
+            );
+        }
+        for permitted in ["dev-db", "db-read/dev-db", "metrics-scrape/prom"] {
+            assert!(
+                pol.evaluate_targets(&p, "access_status", &[permitted.to_string()])
+                    .is_allow(),
+                "access_status target={permitted} should be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_regression_l4_reserve_and_refund_key() {
+        let rl = McpRateLimiter::new(2, Duration::from_secs(60));
+        let t1 = rl.reserve_key("auth:ip:1.2.3.4").unwrap();
+        let _t2 = rl.reserve_key("auth:ip:1.2.3.4").unwrap();
+        assert!(rl.reserve_key("auth:ip:1.2.3.4").is_err());
+        rl.refund_key("auth:ip:1.2.3.4", t1);
+        assert!(rl.reserve_key("auth:ip:1.2.3.4").is_ok());
     }
 }

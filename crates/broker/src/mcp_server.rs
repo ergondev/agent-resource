@@ -15,10 +15,12 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::mcp_acl::{
-    IpCidr, JsonStderrAuditSink, McpAclDecision, McpAclPolicy, McpAuditEvent, McpAuditSink,
-    McpAuthError, McpAuthenticator, McpPrincipal, McpRateLimiter, TrustZone, extract_bearer_token,
+    IpCidr, JsonStderrAuditSink, MAX_AUDIT_FIELD_LEN, McpAclDecision, McpAclPolicy, McpAuditEvent,
+    McpAuditSink, McpAuthError, McpAuthenticator, McpPrincipal, McpRateLimiter, TrustZone,
+    canonicalize_ip, extract_bearer_token,
 };
 
 /// Supported MCP Streamable HTTP protocol version (stateless single-request mode;
@@ -160,6 +162,8 @@ pub struct SshRevokeArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessStatusArgs {
+    #[serde(default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub target: Option<String>,
 }
@@ -384,7 +388,16 @@ impl McpToolCall {
             "access_status" => {
                 let mut args: AccessStatusArgs =
                     serde_json::from_value(arguments).map_err(parse_err)?;
-                args.target = normalize_optional_target(args.target)?;
+                args.kind = match normalize_optional_target(args.kind)? {
+                    Some(k) => Some(normalize_access_component("kind", k)?),
+                    None => None,
+                };
+                args.target = match normalize_optional_target(args.target)? {
+                    Some(t) if args.kind.is_some() => {
+                        Some(normalize_access_component("target", t)?)
+                    }
+                    other => other,
+                };
                 Ok(Self::AccessStatus(args))
             }
             "access_grant" => {
@@ -493,7 +506,12 @@ impl McpToolCall {
             Self::SshStatus(a) => a.target.iter().cloned().collect(),
             Self::SshLease(a) => a.nodes.clone(),
             Self::SshRevoke(a) => a.target.iter().cloned().collect(),
-            Self::AccessStatus(a) => a.target.iter().cloned().collect(),
+            Self::AccessStatus(a) => match (&a.kind, &a.target) {
+                (Some(k), Some(t)) => vec![format!("{k}/{t}")],
+                (Some(k), None) => vec![format!("{k}/*")],
+                (None, Some(t)) => vec![t.clone()],
+                (None, None) => Vec::new(),
+            },
             Self::AccessGrant(a) => vec![format!("{}/{}", a.kind, a.target)],
             Self::AccessRevoke(a) => match &a.target {
                 Some(t) => vec![format!("{}/{}", a.kind, t)],
@@ -513,6 +531,28 @@ impl McpToolCall {
         } else {
             Some(t.join(","))
         }
+    }
+
+    /// Returns `(target_summary, target_count, target_digest)` for audit logging.
+    ///
+    /// When the joined target list exceeds `MAX_AUDIT_FIELD_LEN` (truncation),
+    /// emits a short SHA-256 digest of the full target list alongside
+    /// `target_count` so decoy targets cannot silently hide sensitive targets
+    /// beyond the truncation window.
+    pub fn audit_target_meta(&self) -> (Option<String>, Option<usize>, Option<String>) {
+        let t = self.targets();
+        if t.is_empty() {
+            return (None, None, None);
+        }
+        let count = t.len();
+        let joined = t.join(",");
+        let digest = if joined.chars().count() > MAX_AUDIT_FIELD_LEN {
+            let sum = Sha256::digest(joined.as_bytes());
+            Some(format!("sha256:{}", &hex::encode(sum)[..16]))
+        } else {
+            None
+        };
+        (Some(joined), Some(count), digest)
     }
 
     /// Returns `true` if this call mutates state and requires owner approval.
@@ -664,7 +704,8 @@ pub fn standard_tool_definitions() -> Vec<McpToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "Optional access kind or target." }
+                    "kind": { "type": "string", "description": "Optional access kind filter." },
+                    "target": { "type": "string", "description": "Optional access target or kind/target filter." }
                 },
                 "additionalProperties": false
             }),
@@ -863,11 +904,19 @@ pub struct McpServerState {
     pub rate_limiter: McpRateLimiter,
     pub mutating_rate_limiter: McpRateLimiter,
     pub unauth_rate_limiter: McpRateLimiter,
+    /// Separate rate limiter for anonymous `ping` and `notifications/*` traffic
+    /// so unauthenticated pings cannot exhaust the failed-auth lockout bucket.
+    pub anon_rate_limiter: McpRateLimiter,
     pub audit: Arc<dyn McpAuditSink>,
     pub executor: Arc<dyn McpToolExecutor>,
     pub allowed_hosts: Vec<String>,
     pub allow_any_host: bool,
     pub allowed_origins: Vec<String>,
+    /// CIDRs of trusted reverse proxies allowed to supply `X-Forwarded-For`.
+    ///
+    /// **Required when deployed behind a reverse proxy or ingress controller:**
+    /// if left empty, `X-Forwarded-For` is ignored and all clients arriving via
+    /// the proxy share the proxy's peer IP rate-limit bucket.
     pub trusted_proxies: Vec<IpCidr>,
     pub max_body_bytes: usize,
 }
@@ -893,6 +942,10 @@ impl McpServerState {
                 DEFAULT_MCP_UNAUTH_RATE_LIMIT_REQUESTS,
                 DEFAULT_MCP_RATE_LIMIT_WINDOW,
             ),
+            anon_rate_limiter: McpRateLimiter::new(
+                DEFAULT_MCP_UNAUTH_RATE_LIMIT_REQUESTS,
+                DEFAULT_MCP_RATE_LIMIT_WINDOW,
+            ),
             audit: Arc::new(JsonStderrAuditSink),
             executor,
             allowed_hosts: Vec::new(),
@@ -914,7 +967,13 @@ impl McpServerState {
     }
 
     pub fn with_unauth_rate_limiter(mut self, rate_limiter: McpRateLimiter) -> Self {
+        self.anon_rate_limiter = rate_limiter.fresh_with_same_config();
         self.unauth_rate_limiter = rate_limiter;
+        self
+    }
+
+    pub fn with_anon_rate_limiter(mut self, rate_limiter: McpRateLimiter) -> Self {
+        self.anon_rate_limiter = rate_limiter;
         self
     }
 
@@ -942,6 +1001,13 @@ impl McpServerState {
         self
     }
 
+    /// Configures trusted reverse-proxy CIDRs for `X-Forwarded-For` peer IP
+    /// extraction.
+    ///
+    /// **Required when deployed behind a reverse proxy or ingress controller:**
+    /// without configuring `trusted_proxies`, all proxied clients share the
+    /// proxy's peer IP rate-limit bucket and one client's failed auth attempts
+    /// can lock out other clients behind the same proxy.
     pub fn with_trusted_proxies(mut self, trusted_proxies: Vec<IpCidr>) -> Self {
         self.trusted_proxies = trusted_proxies;
         self
@@ -1270,6 +1336,7 @@ fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
 }
 
 const MAX_XFF_HEADER_LEN: usize = 4096;
+const MAX_XFF_ENTRIES: usize = 64;
 
 struct OptionalPeerIp(Option<IpAddr>);
 
@@ -1280,7 +1347,7 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerIp {
         let ip = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip());
+            .map(|ci| canonicalize_ip(ci.0.ip()));
         Ok(Self(ip))
     }
 }
@@ -1288,64 +1355,61 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerIp {
 /// Computes a bounded, spoof-resistant rate-limit bucket key for unauthenticated
 /// or pre-auth requests.
 ///
-/// - Uses the verified peer `IpAddr` from `ConnectInfo<SocketAddr>` when available,
-///   falling back to the bounded constant `"peer:unknown"` in tests without `ConnectInfo`.
-/// - Only parses `X-Forwarded-For` when the peer IP matches `trusted_proxies`, walking
-///   from right to left and selecting the rightmost untrusted strictly parsed `IpAddr`.
+/// - Uses the verified peer `IpAddr` from `ConnectInfo<SocketAddr>` (canonicalizing
+///   IPv4-mapped IPv6 addresses to IPv4) when available, falling back to the
+///   bounded constant `"peer:unknown"` in tests without `ConnectInfo`.
+/// - Only parses `X-Forwarded-For` when the peer IP matches `trusted_proxies`,
+///   walking all `X-Forwarded-For` header lines from last to first and entries
+///   right to left within each line, enforcing bounded total length and entry count,
+///   and selecting the rightmost untrusted strictly parsed `IpAddr`.
 /// - Never stores raw caller-supplied header values or `Host` headers as keys.
 fn unauth_bucket_key(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     trusted_proxies: &[IpCidr],
 ) -> String {
-    let Some(peer) = peer_ip else {
+    let Some(raw_peer) = peer_ip else {
         return "peer:unknown".to_string();
     };
+    let peer = canonicalize_ip(raw_peer);
     let is_trusted_proxy = trusted_proxies.iter().any(|cidr| cidr.contains_ip(peer));
     if !is_trusted_proxy {
         return format!("ip:{peer}");
     }
-    if let Some(raw_xff) = headers.get("x-forwarded-for")
-        && raw_xff.len() <= MAX_XFF_HEADER_LEN
-        && let Ok(xff) = raw_xff.to_str()
-    {
-        for part in xff.rsplit(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(parsed_ip) = trimmed.parse::<IpAddr>() else {
-                break;
+    let xff_headers: Vec<&HeaderValue> = headers.get_all("x-forwarded-for").iter().collect();
+    let total_bytes: usize = xff_headers.iter().map(|h| h.len()).sum();
+    if total_bytes <= MAX_XFF_HEADER_LEN && xff_headers.len() <= MAX_XFF_ENTRIES {
+        let mut inspected = 0usize;
+        for raw_xff in xff_headers.into_iter().rev() {
+            let Ok(xff) = raw_xff.to_str() else {
+                return format!("ip:{peer}");
             };
-            if !trusted_proxies
-                .iter()
-                .any(|cidr| cidr.contains_ip(parsed_ip))
-            {
-                return format!("ip:{parsed_ip}");
+            for part in xff.rsplit(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                inspected += 1;
+                if inspected > MAX_XFF_ENTRIES {
+                    return format!("ip:{peer}");
+                }
+                let Ok(parsed_ip) = trimmed.parse::<IpAddr>() else {
+                    return format!("ip:{peer}");
+                };
+                let canonical = canonicalize_ip(parsed_ip);
+                if !trusted_proxies
+                    .iter()
+                    .any(|cidr| cidr.contains_ip(canonical))
+                {
+                    return format!("ip:{canonical}");
+                }
             }
         }
     }
     format!("ip:{peer}")
 }
 
-fn auth_error_response(
-    st: &McpServerState,
-    bucket: &str,
-    method: &str,
-    err: McpAuthError,
-) -> Response {
-    if let Err(limit_err) = st.unauth_rate_limiter.check_key(bucket) {
-        st.audit
-            .emit(McpAuditEvent::auth_denied(method, "unauth_rate_limited"));
-        return http_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            format!(
-                "rate limit exceeded; retry after {}s",
-                limit_err.retry_after_secs
-            ),
-        );
-    }
+fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> Response {
     let (status, code, client_msg, audit_reason) = match err {
         McpAuthError::MissingToken => (
             StatusCode::UNAUTHORIZED,
@@ -1390,32 +1454,40 @@ async fn authenticate_and_rate_limit(
     req_id: &Option<Value>,
     method: &str,
 ) -> Result<McpCallContext, Response> {
-    // Reject already-exhausted peer IPs BEFORE invoking the authenticator.
-    if let Err(limit_err) = st.unauth_rate_limiter.is_limited_key(peer_bucket) {
-        st.audit
-            .emit(McpAuditEvent::auth_denied(method, "unauth_rate_limited"));
-        return Err(http_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            format!(
-                "rate limit exceeded; retry after {}s",
-                limit_err.retry_after_secs
-            ),
-        ));
-    }
+    // Reserve a pre-auth slot in the dedicated failed-auth bucket BEFORE invoking
+    // the authenticator so concurrent bad-token bursts cannot bypass the cap,
+    // and refund the slot immediately when authentication succeeds.
+    let auth_bucket = format!("auth:{peer_bucket}");
+    let reservation = match st.unauth_rate_limiter.reserve_key(&auth_bucket) {
+        Ok(ts) => ts,
+        Err(limit_err) => {
+            st.audit
+                .emit(McpAuditEvent::auth_denied(method, "unauth_rate_limited"));
+            return Err(http_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                format!(
+                    "rate limit exceeded; retry after {}s",
+                    limit_err.retry_after_secs
+                ),
+            ));
+        }
+    };
     let principal = match st.authenticator.authenticate(headers).await {
         Ok(p) => match p.validate() {
-            Ok(()) => p,
+            Ok(()) => {
+                st.unauth_rate_limiter.refund_key(&auth_bucket, reservation);
+                p
+            }
             Err(detail) => {
                 return Err(auth_error_response(
                     st,
-                    peer_bucket,
                     method,
                     McpAuthError::InvalidPrincipal(detail),
                 ));
             }
         },
-        Err(err) => return Err(auth_error_response(st, peer_bucket, method, err)),
+        Err(err) => return Err(auth_error_response(st, method, err)),
     };
     if let Err(limit_err) = st.rate_limiter.check(&principal) {
         st.audit.emit(McpAuditEvent::from_principal(
@@ -1476,8 +1548,11 @@ async fn handle_mcp_post(
     let peer_bucket = unauth_bucket_key(peer_ip, &headers, &st.trusted_proxies);
 
     // JSON-RPC notifications (no `id`) under `notifications/*` return 202 Accepted.
+    // Use a dedicated anonymous bucket so unauthenticated notifications cannot
+    // exhaust the failed-auth bucket and lock out valid bearer tokens.
     if !req.has_id && req.method.starts_with("notifications/") {
-        if let Err(limit_err) = st.unauth_rate_limiter.check_key(&peer_bucket) {
+        let anon_bucket = format!("anon:{peer_bucket}");
+        if let Err(limit_err) = st.anon_rate_limiter.check_key(&anon_bucket) {
             return http_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
@@ -1527,7 +1602,8 @@ async fn handle_mcp_post(
             )
         }
         "ping" => {
-            if let Err(limit_err) = st.unauth_rate_limiter.check_key(&peer_bucket) {
+            let anon_bucket = format!("anon:{peer_bucket}");
+            if let Err(limit_err) = st.anon_rate_limiter.check_key(&anon_bucket) {
                 return jsonrpc_error(
                     req.id,
                     JSONRPC_RATE_LIMITED,
@@ -1631,16 +1707,18 @@ async fn handle_mcp_post(
             };
 
             let targets = call.targets();
-            let audit_target = call.audit_target();
+            let (audit_target, audit_target_count, audit_target_digest) = call.audit_target_meta();
 
             // Stricter rate limit bucket for mutating tools.
             if call.is_mutating()
                 && let Err(limit_err) = st.mutating_rate_limiter.check(&ctx.principal)
             {
-                st.audit.emit(McpAuditEvent::from_principal(
+                st.audit.emit(McpAuditEvent::from_principal_with_targets(
                     &ctx.principal,
                     call.tool_name(),
                     audit_target,
+                    audit_target_count,
+                    audit_target_digest,
                     "rate_limited",
                     None,
                     None,
@@ -1661,10 +1739,12 @@ async fn handle_mcp_post(
             {
                 McpAclDecision::Allow => {}
                 McpAclDecision::Deny { layer, reason } => {
-                    st.audit.emit(McpAuditEvent::from_principal(
+                    st.audit.emit(McpAuditEvent::from_principal_with_targets(
                         &ctx.principal,
                         call.tool_name(),
                         audit_target,
+                        audit_target_count,
+                        audit_target_digest,
                         "deny",
                         Some(layer),
                         None,
@@ -1682,12 +1762,15 @@ async fn handle_mcp_post(
             let audit = st.audit.clone();
             let principal_for_panic = ctx.principal.clone();
             let audit_target_for_panic = audit_target.clone();
+            let audit_digest_for_panic = audit_target_digest.clone();
             let handle = tokio::spawn(async move {
                 let output = executor.execute(&ctx, call).await;
-                audit.emit(McpAuditEvent::from_principal(
+                audit.emit(McpAuditEvent::from_principal_with_targets(
                     &ctx.principal,
                     tool_name_static,
                     audit_target,
+                    audit_target_count,
+                    audit_target_digest,
                     output.decision.clone().unwrap_or_else(|| {
                         if output.is_error { "error" } else { "executed" }.to_string()
                     }),
@@ -1701,10 +1784,12 @@ async fn handle_mcp_post(
             match handle.await {
                 Ok(output) => jsonrpc_result(req.id, output.to_call_tool_result()),
                 Err(_) => {
-                    st.audit.emit(McpAuditEvent::from_principal(
+                    st.audit.emit(McpAuditEvent::from_principal_with_targets(
                         &principal_for_panic,
                         tool_name_static,
                         audit_target_for_panic,
+                        audit_target_count,
+                        audit_digest_for_panic,
                         "error",
                         None,
                         None,

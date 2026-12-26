@@ -153,10 +153,11 @@ impl PodRaiser {
             .review_pod_token(token, audiences)
             .await
             .map_err(|e| {
+                eprintln!("pod token review failed: {e}");
                 ApiError::new(
                     StatusCode::UNAUTHORIZED,
                     "unauthorized",
-                    format!("token review failed: {e}"),
+                    "token review failed",
                 )
             })?;
         if id.name.is_empty() || id.uid.is_empty() {
@@ -191,10 +192,11 @@ impl PodRaiser {
             )
             .await
             .map_err(|e| {
+                eprintln!("pod identify_for({pod_name}) failed: {e}");
                 ApiError::new(
                     StatusCode::BAD_GATEWAY,
                     "pod_unreadable",
-                    format!("cannot read pod {pod_name}: {e}"),
+                    format!("cannot read pod {pod_name}"),
                 )
             })?;
         if pod.metadata.uid != pod_uid {

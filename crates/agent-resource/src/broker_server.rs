@@ -274,17 +274,27 @@ fn api_error_to_mcp(err: ApiError) -> McpToolExecutionOutput {
 }
 
 fn non_pod_caller_for_principal(principal: &McpPrincipal) -> PodCaller {
+    // Include org and workspace in both uid and thread (all validated to ASCII
+    // [A-Za-z0-9._-], never containing ':') so distinct orgs/workspaces with the
+    // same token_id and agent cannot collide or see/revoke each other's grants.
     PodCaller {
         pod: String::new(),
-        uid: format!("mcp:{}:{}", principal.trust_zone, principal.token_id),
+        uid: format!(
+            "mcp:{}:{}:{}:{}",
+            principal.trust_zone, principal.org, principal.workspace, principal.token_id
+        ),
         session: format!(
             "mcp:{}:{}:{}",
             principal.trust_zone, principal.org, principal.workspace
         ),
         node: String::new(),
         thread: format!(
-            "mcp:{}:{}:{}",
-            principal.trust_zone, principal.token_id, principal.agent
+            "mcp:{}:{}:{}:{}:{}",
+            principal.trust_zone,
+            principal.org,
+            principal.workspace,
+            principal.token_id,
+            principal.agent
         ),
         machine: principal.org.clone(),
     }
@@ -1087,43 +1097,18 @@ impl BrokerMcpExecutor {
                         );
                     }
                 },
-                Some(target_node) => match self.state.thread_grants.get(&gid).await {
-                    Ok(Some(mut grant)) if !grant.revoked => {
-                        if let ThreadGrantPayload::Ssh { ref mut nodes, .. } = grant.payload
-                            && nodes.iter().any(|n| n == target_node)
-                        {
-                            nodes.retain(|n| n != target_node);
-                            if nodes.is_empty() {
-                                match self.state.thread_grants.revoke(&gid).await {
-                                    Ok(revoked) => cancelled_durable = revoked,
-                                    Err(e) => {
-                                        eprintln!("mcp ssh_revoke durable revoke error: {e}");
-                                        return McpToolExecutionOutput::err(
-                                            "grant_revoke_failed",
-                                            "cannot revoke durable ssh grant",
-                                        );
-                                    }
-                                }
-                            } else {
-                                match self.state.thread_grants.upsert(grant).await {
-                                    Ok(()) => cancelled_durable = true,
-                                    Err(e) => {
-                                        eprintln!("mcp ssh_revoke durable update error: {e}");
-                                        return McpToolExecutionOutput::err(
-                                            "grant_revoke_failed",
-                                            "cannot update durable ssh grant",
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(_) => {}
+                Some(target_node) => match self
+                    .state
+                    .thread_grants
+                    .remove_ssh_node(&gid, target_node)
+                    .await
+                {
+                    Ok(removed) => cancelled_durable = removed,
                     Err(e) => {
-                        eprintln!("mcp ssh_revoke durable get error: {e}");
+                        eprintln!("mcp ssh_revoke durable update error: {e}");
                         return McpToolExecutionOutput::err(
                             "grant_revoke_failed",
-                            "cannot read durable ssh grant",
+                            "cannot update durable ssh grant",
                         );
                     }
                 },
@@ -1159,6 +1144,9 @@ impl BrokerMcpExecutor {
         let mut grants = reattach_pod_access_grants(&self.state, &id, &lineage, now)
             .await
             .0;
+        if let Some(ref kind) = args.kind {
+            grants.retain(|g| &g.kind == kind);
+        }
         if let Some(ref target) = args.target {
             grants.retain(|g| {
                 &g.target == target
