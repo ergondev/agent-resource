@@ -10,6 +10,8 @@ pub mod exec;
 pub mod exec_k8s;
 pub mod lan_egress;
 pub mod ledger;
+pub mod mcp_acl;
+pub mod mcp_server;
 pub mod podraise;
 pub mod secret_gate;
 pub mod signer;
