@@ -130,7 +130,7 @@ async fn run_ssh_signer_with_config(
     serve_unix_router(listener, signer.router(), shutdown_watch()).await
 }
 
-/// Dispatches built-in CLI subcommands (`approval-reader-probe`, `ssh-signer-health`).
+/// Dispatches built-in CLI subcommands (`approval-reader-probe`, `ssh-signer-health`, `schema`).
 ///
 /// Returns `None` when `args` does not match a built-in subcommand, allowing callers to fall
 /// through to custom subcommands or tier dispatch.
@@ -172,6 +172,17 @@ pub async fn dispatch_subcommand(args: &[String]) -> Option<Result<(), String>> 
             Ok(None) => Err("ssh-signer-health: SSH_SIGNER_SOCKET not set".to_string()),
             Err(e) => Err(format!("ssh-signer-health: {e}")),
         }),
+        "schema" => {
+            if args.len() != 3 || args[2] != "approval-contract-v1" {
+                Some(Err("usage: schema approval-contract-v1".to_string()))
+            } else {
+                print!(
+                    "{}",
+                    agent_resource_core::approval_contract::approval_contract_v1_schema_json()
+                );
+                Some(Ok(()))
+            }
+        }
         _ => None,
     }
 }
