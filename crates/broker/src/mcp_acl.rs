@@ -478,6 +478,19 @@ pub struct McpAclRule {
     pub targets: Vec<String>,
 }
 
+fn is_integer_or_hex_ip(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
 fn is_malformed_dotted_ipv4(s: &str) -> bool {
     if !s.contains('.') || s.parse::<Ipv4Addr>().is_ok() {
         return false;
@@ -485,13 +498,27 @@ fn is_malformed_dotted_ipv4(s: &str) -> bool {
     if s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return true;
     }
-    // Reject IPv4-like patterns such as "10.0.0.x" where the first 3 dotted labels
-    // are numeric octets.
     let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts[..3]
+    if parts.len() == 4 {
+        // Reject IPv4-like patterns such as "10.0.0.x" where the first 3 dotted labels
+        // are numeric octets.
+        if parts[..3]
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+        // Reject 4-part dotted entries composed only of digits and 'x'/'X'
+        // (e.g. "10.0.x.x", "10.x.x.x").
+        if parts.iter().all(|p| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'x' || b == b'X')
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_ip_dash_range(s: &str) -> bool {
@@ -514,9 +541,19 @@ fn validate_non_cidr_target_part(label: &str, item: &str, part: &str) -> Result<
             "rule '{label}': targets entry {item:?} must not contain whitespace"
         ));
     }
+    if part.contains(',') {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} must not contain ',' (use separate list entries)"
+        ));
+    }
     if part.contains(':') {
         return Err(format!(
             "rule '{label}': targets entry {item:?} contains ':' but is not a valid IPv6 address or CIDR"
+        ));
+    }
+    if is_integer_or_hex_ip(part) {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} uses unsupported integer or hex IP form (use dotted IPv4/CIDR)"
         ));
     }
     if is_malformed_dotted_ipv4(part) {
@@ -541,6 +578,11 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
             "rule '{label}': targets entry {item:?} must not contain whitespace"
         ));
     }
+    if item.contains(',') {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} must not contain ',' (use separate list entries)"
+        ));
+    }
     if IpCidr::parse(item).is_some() {
         return Ok(());
     }
@@ -550,9 +592,12 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
                 "rule '{label}': targets entry {item:?} is malformed"
             ));
         }
-        // Reject invalid CIDR strings such as "10.0.0.0/33" or "2001:db8::/129".
+        // Reject invalid CIDR strings such as "10.0.0.0/33", "2001:db8::/129",
+        // "167772165/32", "0x0a000005/32", or "10.0.x.x/16".
         let looks_like_ip = left.parse::<IpAddr>().is_ok()
             || left.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || is_integer_or_hex_ip(left)
+            || is_malformed_dotted_ipv4(left)
             || left.contains(':');
         if looks_like_ip {
             return Err(format!(
@@ -2369,5 +2414,44 @@ mod tests {
             drop(p);
         }
         assert!(rl.is_limited_key("auth:ip:198.51.100.2").is_ok());
+    }
+
+    #[test]
+    fn r5_low2_rejects_commas_integer_hex_ips_and_multi_x_dotted() {
+        let allow_all = McpAclRule {
+            id: Some("allow".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::ExternalAgent],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        for bad in [
+            "10.0.0.5,10.0.0.6",
+            "db-read/10.0.0.5,10.0.0.6",
+            "167772165",
+            "0x0a000005",
+            "0X0A000005",
+            "db-read/167772165",
+            "db-read/0x0a000005",
+            "10.0.x.x",
+            "10.x.x.x",
+            "10.X.0.X",
+            "db-read/10.0.x.x",
+        ] {
+            let deny = McpAclRule {
+                id: Some("bad-deny".to_string()),
+                effect: McpAclEffect::Deny,
+                targets: vec![bad.to_string()],
+                ..allow_all.clone()
+            };
+            assert!(
+                McpAclPolicy::try_new(vec![allow_all.clone(), deny]).is_err(),
+                "R5-LOW-2 entry {bad:?} must be rejected at policy validation"
+            );
+        }
     }
 }

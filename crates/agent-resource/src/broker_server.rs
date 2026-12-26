@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 use agent_resource_broker::access::{
     ACCESS_GRANTS_ANNOTATION, AccessBroker, AccessEntry, AccessKind, AccessRequest,
     access_allow_answers, active_entries, entries_of_key, parse_access_metrics,
+    parse_access_metrics_strict,
 };
 use agent_resource_broker::approval_backend::{
     ApprovalBackend, CallbackCacheError, CallbackDecisionCache, CallbackReplayCache,
@@ -36,9 +37,9 @@ use agent_resource_broker::delegation::{DelegationAdmitRequest, DelegationBroker
 use agent_resource_broker::delegation_ledger::{DelegationLedgerError, KubeDelegationLedger};
 use agent_resource_broker::exec::{ExecBroker, ExecRunRequest};
 use agent_resource_broker::lan_egress::{
-    LAN_EGRESS_DEFAULT_MINUTES, LAN_EGRESS_MAX_MINUTES, LAN_EGRESS_MAX_PORTS,
-    LAN_EGRESS_SWEEP_PERIOD, LanEgressBroker, LanEgressConfig, LanEgressGrantRequest,
-    LanEgressRevokeRequest, SESSION_LABEL, lan_egress_approved, lan_egress_option, parse_cidr_list,
+    LAN_EGRESS_DEFAULT_MINUTES, LAN_EGRESS_MAX_MINUTES, LAN_EGRESS_MAX_PORTS, LanEgressBroker,
+    LanEgressConfig, LanEgressGrantRequest, LanEgressRevokeRequest, SESSION_LABEL,
+    lan_egress_approved, lan_egress_option, parse_cidr_list,
 };
 use agent_resource_broker::ledger::{
     KubeLedger, LEDGER_SWEEP_PERIOD, Ledger, LedgerError, SpentApproval, sweep_cutoff,
@@ -92,6 +93,10 @@ use agent_resource_core::t3state::parse_approval_readers;
 use agent_resource_core::units::parse_size;
 
 use crate::approval_reader::shutdown_signal;
+use crate::{
+    DEFAULT_EXPIRY_REAP_INTERVAL, DEFAULT_GRACEFUL_DRAIN_TIMEOUT, parse_env_bool,
+    parse_env_duration, serve_with_graceful_drain, validate_http_url, wait_for_shutdown,
+};
 
 pub const DEFAULT_APPROVAL_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const DEFAULT_ACCESS_LABEL: &str = "agents.ergon.dev/access";
@@ -140,6 +145,216 @@ pub struct BrokerExtensions {
     pub mcp: Option<McpServerBuilderFn>,
 }
 
+/// Atomic metrics for the periodic broker expiry-reap loop.
+#[derive(Debug, Default)]
+pub struct ExpiryReaperMetrics {
+    pub runs_total: AtomicU64,
+    pub thread_grants_reaped_total: AtomicU64,
+    pub ssh_reaped_total: AtomicU64,
+    pub lan_egress_reaped_total: AtomicU64,
+    pub errors_total: AtomicU64,
+}
+
+impl ExpiryReaperMetrics {
+    pub fn render_prometheus(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# HELP agent_resource_expiry_reaper_runs_total Total periodic expiry-reap passes executed.\n");
+        out.push_str("# TYPE agent_resource_expiry_reaper_runs_total counter\n");
+        out.push_str(&format!(
+            "agent_resource_expiry_reaper_runs_total {}\n",
+            self.runs_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP agent_resource_expiry_reaper_reaped_total Total expired grants reaped, by store.\n");
+        out.push_str("# TYPE agent_resource_expiry_reaper_reaped_total counter\n");
+        out.push_str(&format!(
+            "agent_resource_expiry_reaper_reaped_total{{store=\"thread_grants\"}} {}\n",
+            self.thread_grants_reaped_total.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "agent_resource_expiry_reaper_reaped_total{{store=\"ssh\"}} {}\n",
+            self.ssh_reaped_total.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "agent_resource_expiry_reaper_reaped_total{{store=\"lan_egress\"}} {}\n",
+            self.lan_egress_reaped_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP agent_resource_expiry_reaper_errors_total Total errors during periodic expiry reaping.\n");
+        out.push_str("# TYPE agent_resource_expiry_reaper_errors_total counter\n");
+        out.push_str(&format!(
+            "agent_resource_expiry_reaper_errors_total {}\n",
+            self.errors_total.load(Ordering::Relaxed)
+        ));
+        out
+    }
+}
+
+/// Summary of a single periodic expiry-reap pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExpiryReapReport {
+    pub thread_grants_reaped: usize,
+    pub ssh_reaped: usize,
+    pub lan_egress_reaped: usize,
+    pub errors: usize,
+}
+
+/// Runs a single expiry-reap pass across durable thread grants (pod-raise, access, etc.),
+/// SSH leases, and LAN egress grants, updating `metrics` and emitting structured JSON logs.
+pub async fn run_expiry_reap_once(
+    thread_grants: &dyn ThreadGrantStore,
+    ssh: Option<&SshBroker>,
+    lan_egress: Option<&LanEgressBroker>,
+    metrics: &ExpiryReaperMetrics,
+    now: DateTime<Utc>,
+) -> ExpiryReapReport {
+    metrics.runs_total.fetch_add(1, Ordering::Relaxed);
+    let mut report = ExpiryReapReport::default();
+
+    match thread_grants.sweep(now).await {
+        Ok(n) => {
+            report.thread_grants_reaped = n;
+            if n > 0 {
+                metrics
+                    .thread_grants_reaped_total
+                    .fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        Err(e) => {
+            report.errors += 1;
+            metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "ts": now.to_rfc3339(),
+                    "event": "expiry_reap_error",
+                    "store": "thread_grants",
+                    "error": e.to_string(),
+                })
+            );
+        }
+    }
+
+    if let Some(ssh_broker) = ssh {
+        let n = ssh_broker.sweep_expired(now);
+        report.ssh_reaped = n;
+        if n > 0 {
+            metrics
+                .ssh_reaped_total
+                .fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    if let Some(egress_broker) = lan_egress {
+        match egress_broker.sweep(now).await {
+            Ok(n) => {
+                report.lan_egress_reaped = n;
+                if n > 0 {
+                    metrics
+                        .lan_egress_reaped_total
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+            Err(e) => {
+                report.errors += 1;
+                metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ts": now.to_rfc3339(),
+                        "event": "expiry_reap_error",
+                        "store": "lan_egress",
+                        "error": e,
+                    })
+                );
+            }
+        }
+    }
+
+    if report.thread_grants_reaped > 0 || report.ssh_reaped > 0 || report.lan_egress_reaped > 0 {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "ts": now.to_rfc3339(),
+                "event": "expiry_reap",
+                "thread_grants_reaped": report.thread_grants_reaped,
+                "ssh_reaped": report.ssh_reaped,
+                "lan_egress_reaped": report.lan_egress_reaped,
+            })
+        );
+    }
+
+    report
+}
+
+/// Spawns the periodic expiry-reap background loop (default 15s) that finishes its current tick
+/// and exits cleanly when `shutdown_rx` becomes `true`.
+pub fn spawn_expiry_reaper(
+    interval: Duration,
+    thread_grants: Arc<dyn ThreadGrantStore>,
+    ssh: Option<Arc<SshBroker>>,
+    lan_egress: Option<Arc<LanEgressBroker>>,
+    metrics: Arc<ExpiryReaperMetrics>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so reaping starts after the first interval.
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
+                _ = tick.tick() => {
+                    run_expiry_reap_once(
+                        thread_grants.as_ref(),
+                        ssh.as_deref(),
+                        lan_egress.as_deref(),
+                        metrics.as_ref(),
+                        Utc::now(),
+                    )
+                    .await;
+                }
+            }
+        }
+    })
+}
+
+/// Runs startup self-tests against all configured approval readers, structured approval backends,
+/// and callback HMAC secret files so misconfigurations fail fast before binding the server.
+pub async fn run_approval_self_test(
+    approvals: Option<&ApprovalFailover>,
+    backend: Option<&dyn ApprovalBackend>,
+    callback_hmac_secret_file: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(failover) = approvals {
+        failover
+            .self_test()
+            .await
+            .map_err(|e| format!("approval reader self-test failed: {e}"))?;
+    }
+    if let Some(b) = backend {
+        b.self_test()
+            .await
+            .map_err(|e| format!("approval backend self-test failed: {e}"))?;
+    }
+    if let Some(secret_path) = callback_hmac_secret_file {
+        let raw = std::fs::read_to_string(secret_path).map_err(|e| {
+            format!(
+                "approval callback HMAC secret self-test failed (read {}): {e}",
+                secret_path.display()
+            )
+        })?;
+        if raw.trim().is_empty() {
+            return Err(format!(
+                "approval callback HMAC secret self-test failed ({} is empty)",
+                secret_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct BrokerState {
     pub pods: Arc<PodRaiser>,
@@ -168,6 +383,7 @@ pub struct BrokerState {
     pub host_pressure: HostPressureFn,
     pub extra_metrics: Option<ExtraMetricsFn>,
     pub mcp: Option<McpServerState>,
+    pub expiry_reaper_metrics: Arc<ExpiryReaperMetrics>,
 }
 
 /// Builds the generic broker Axum router.
@@ -1878,17 +2094,22 @@ impl McpToolExecutor for BrokerMcpExecutor {
             McpToolCall::EgressRevoke(a) => self.exec_egress_revoke(ctx, a).await,
         }
     }
+
+    fn known_access_kinds(&self) -> Vec<String> {
+        self.state
+            .access
+            .as_ref()
+            .map(|a| a.kind_names())
+            .unwrap_or_default()
+    }
 }
 
-async fn handle_healthz(State(st): State<BrokerState>) -> impl IntoResponse {
-    if st.draining.load(Ordering::Relaxed) {
-        return (StatusCode::SERVICE_UNAVAILABLE, "draining\n");
-    }
+async fn handle_healthz() -> impl IntoResponse {
     (StatusCode::OK, "ok\n")
 }
 
 async fn handle_readyz(State(st): State<BrokerState>) -> impl IntoResponse {
-    if st.draining.load(Ordering::Relaxed) {
+    if st.draining.load(Ordering::SeqCst) {
         return (StatusCode::SERVICE_UNAVAILABLE, "draining\n");
     }
     if let Some(ref ssh) = st.ssh
@@ -1901,7 +2122,7 @@ async fn handle_readyz(State(st): State<BrokerState>) -> impl IntoResponse {
 
 async fn handle_metrics(State(st): State<BrokerState>) -> impl IntoResponse {
     let mut out = String::new();
-    let up = i32::from(!st.draining.load(Ordering::Relaxed));
+    let up = i32::from(!st.draining.load(Ordering::SeqCst));
     out.push_str("# HELP agent_resource_broker_up 1 while broker is serving.\n");
     out.push_str("# TYPE agent_resource_broker_up gauge\n");
     out.push_str(&format!("agent_resource_broker_up {up}\n"));
@@ -1910,6 +2131,7 @@ async fn handle_metrics(State(st): State<BrokerState>) -> impl IntoResponse {
     );
     out.push_str("# TYPE agent_resource_broker_ready gauge\n");
     out.push_str(&format!("agent_resource_broker_ready {up}\n"));
+    out.push_str(&st.expiry_reaper_metrics.render_prometheus());
     out.push_str(&st.telemetry.render_prometheus());
     if let Some(ref ssh) = st.ssh {
         ssh.write_metrics(&mut out);
@@ -2357,7 +2579,7 @@ async fn check_structured_pod_raise_declined(
     let mut decisions = Vec::new();
     if let Some(ref backend) = st.approval_backend {
         let remote = backend
-            .list_lineage_decisions(lineage, since)
+            .list_lineage_decisions_filtered(lineage, since, true)
             .await
             .map_err(|e| {
                 log_approval_backend_error("list_lineage_decisions", &e.to_string());
@@ -2371,7 +2593,7 @@ async fn check_structured_pod_raise_declined(
     }
     let cached = st
         .approval_callback_cache
-        .list_lineage_decisions_at(lineage, since, Utc::now())
+        .list_lineage_denies_at(lineage, since, Utc::now())
         .await;
     decisions.extend(cached);
     let mut declined = false;
@@ -6085,25 +6307,6 @@ fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-fn parse_go_duration(raw: &str) -> Result<Duration, String> {
-    let s = raw.trim();
-    if let Some(m) = s.strip_suffix('m') {
-        let v: u64 = m.parse().map_err(|_| format!("invalid duration {raw:?}"))?;
-        return Ok(Duration::from_secs(v * 60));
-    }
-    if let Some(sec) = s.strip_suffix('s') {
-        let v: u64 = sec
-            .parse()
-            .map_err(|_| format!("invalid duration {raw:?}"))?;
-        return Ok(Duration::from_secs(v));
-    }
-    if let Some(h) = s.strip_suffix('h') {
-        let v: u64 = h.parse().map_err(|_| format!("invalid duration {raw:?}"))?;
-        return Ok(Duration::from_secs(v * 3600));
-    }
-    Err(format!("invalid duration {raw:?}"))
-}
-
 fn parse_opt_uid(raw: Option<String>, var_name: &str) -> Result<Option<u32>, String> {
     match raw {
         Some(v) if !v.trim().is_empty() => Ok(Some(
@@ -6149,6 +6352,9 @@ pub struct BrokerConfig {
     pub approval_backend_token_file: Option<PathBuf>,
     pub approval_backend_allow_insecure_http: bool,
     pub approval_callback_hmac_secret_file: Option<PathBuf>,
+    pub approval_self_test_required: bool,
+    pub expiry_reap_interval: Duration,
+    pub drain_timeout: Duration,
 }
 
 impl BrokerConfig {
@@ -6170,10 +6376,18 @@ impl BrokerConfig {
         };
 
         let approval_window = match get("APPROVAL_WINDOW") {
-            Some(raw) if !raw.trim().is_empty() => {
-                parse_go_duration(&raw).map_err(|e| format!("invalid APPROVAL_WINDOW: {e}"))?
-            }
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "APPROVAL_WINDOW")?,
             _ => DEFAULT_APPROVAL_WINDOW,
+        };
+        let expiry_reap_interval = match get("EXPIRY_REAP_INTERVAL") {
+            Some(raw) if !raw.trim().is_empty() => {
+                parse_env_duration(&raw, "EXPIRY_REAP_INTERVAL")?
+            }
+            _ => DEFAULT_EXPIRY_REAP_INTERVAL,
+        };
+        let drain_timeout = match get("DRAIN_TIMEOUT") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_TIMEOUT")?,
+            _ => DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
         };
 
         let ledger_namespace = get("POD_NAMESPACE")
@@ -6219,15 +6433,14 @@ impl BrokerConfig {
         let access_metrics_raw = get("POD_ACCESS_METRICS")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| get("ACCESS_METRICS_TARGETS").filter(|s| !s.trim().is_empty()));
-        let access_enabled = get("POD_ACCESS_ENABLED")
-            .map(|v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "" | "false" | "0" | "no"
-                )
-            })
-            .unwrap_or(false)
-            || access_metrics_raw.is_some();
+        if let Some(ref raw) = access_metrics_raw {
+            parse_access_metrics_strict(raw)
+                .map_err(|e| format!("invalid POD_ACCESS_METRICS: {e}"))?;
+        }
+        let access_enabled = match get("POD_ACCESS_ENABLED") {
+            Some(v) if !v.trim().is_empty() => parse_env_bool(&v, "POD_ACCESS_ENABLED")?,
+            _ => false,
+        } || access_metrics_raw.is_some();
         let access_label = get("POD_ACCESS_LABEL")
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_ACCESS_LABEL.to_string());
@@ -6244,13 +6457,21 @@ impl BrokerConfig {
 
         let ssh_signer_socket = get("POD_SSH_SIGNER_SOCKET").filter(|s| !s.trim().is_empty());
         let ssh_signer_uid = parse_opt_uid(get("POD_SSH_SIGNER_UID"), "POD_SSH_SIGNER_UID")?;
-        let ssh_signer_url = get("SSH_SIGNER_URL").filter(|s| !s.trim().is_empty());
+        let ssh_signer_url = match get("SSH_SIGNER_URL").filter(|s| !s.trim().is_empty()) {
+            Some(raw) => Some(validate_http_url(&raw, "SSH_SIGNER_URL", true)?),
+            None => None,
+        };
         let ssh_external_nodes_json =
             get("SSH_EXTERNAL_NODES_JSON").filter(|s| !s.trim().is_empty());
+        if let Some(ref raw) = ssh_external_nodes_json {
+            StaticExternalNodePolicy::from_json(raw)
+                .map_err(|e| format!("invalid SSH_EXTERNAL_NODES_JSON: {e}"))?;
+        }
 
-        let exec_enabled = get("POD_EXEC_ENABLED")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
-            .unwrap_or(true);
+        let exec_enabled = match get("POD_EXEC_ENABLED") {
+            Some(v) if !v.trim().is_empty() => parse_env_bool(&v, "POD_EXEC_ENABLED")?,
+            _ => true,
+        };
         let exec_ns_raw = get("POD_EXEC_ALLOWED_NAMESPACES")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| get("EXEC_ALLOWED_NAMESPACES"))
@@ -6268,9 +6489,7 @@ impl BrokerConfig {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_default();
         let lan_egress_enabled = match get("POD_LAN_EGRESS_ENABLED") {
-            Some(v) if !v.trim().is_empty() => {
-                !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no")
-            }
+            Some(v) if !v.trim().is_empty() => parse_env_bool(&v, "POD_LAN_EGRESS_ENABLED")?,
             _ => !lan_egress_allowed_raw.is_empty(),
         };
         let lan_egress_config = LanEgressConfig {
@@ -6290,20 +6509,36 @@ impl BrokerConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let approval_backend_url = get("APPROVAL_BACKEND_URL")
+        let approval_backend_allow_insecure_http = match get("APPROVAL_BACKEND_ALLOW_INSECURE_HTTP")
+        {
+            Some(v) if !v.trim().is_empty() => {
+                parse_env_bool(&v, "APPROVAL_BACKEND_ALLOW_INSECURE_HTTP")?
+            }
+            _ => false,
+        };
+        let approval_backend_url = match get("APPROVAL_BACKEND_URL")
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(validate_http_url(
+                &raw,
+                "APPROVAL_BACKEND_URL",
+                approval_backend_allow_insecure_http,
+            )?),
+            None => None,
+        };
         let approval_backend_token_file = get("APPROVAL_BACKEND_TOKEN_FILE")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let approval_backend_allow_insecure_http = get("APPROVAL_BACKEND_ALLOW_INSECURE_HTTP")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
         let approval_callback_hmac_secret_file = get("APPROVAL_CALLBACK_HMAC_SECRET_FILE")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let approval_self_test_required = match get("APPROVAL_SELF_TEST_REQUIRED") {
+            Some(v) if !v.trim().is_empty() => parse_env_bool(&v, "APPROVAL_SELF_TEST_REQUIRED")?,
+            _ => true,
+        };
 
         Ok(Self {
             listen_addr,
@@ -6338,6 +6573,9 @@ impl BrokerConfig {
             approval_backend_token_file,
             approval_backend_allow_insecure_http,
             approval_callback_hmac_secret_file,
+            approval_self_test_required,
+            expiry_reap_interval,
+            drain_timeout,
         })
     }
 }
@@ -6489,6 +6727,15 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         .approval_callback_hmac_secret_file
         .or(cfg.approval_callback_hmac_secret_file);
 
+    if cfg.approval_self_test_required {
+        run_approval_self_test(
+            approvals.as_deref(),
+            approval_backend.as_deref(),
+            approval_callback_hmac_secret_file.as_deref(),
+        )
+        .await?;
+    }
+
     let host_pressure: HostPressureFn = match ext.host_memory_provider {
         Some(provider) => Arc::new(move |node: &str| provider.host_memory_snapshot(node)),
         None => default_host_pressure_provider(cfg.local_node.clone()),
@@ -6499,6 +6746,7 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         .unwrap_or_else(|| Arc::new(PodTelemetry::new()));
 
     let draining = Arc::new(AtomicBool::new(false));
+    let expiry_reaper_metrics = Arc::new(ExpiryReaperMetrics::default());
     let mut state = BrokerState {
         pods,
         ledger: ledger.clone(),
@@ -6526,36 +6774,11 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         host_pressure,
         extra_metrics: ext.extra_metrics,
         mcp: None,
+        expiry_reaper_metrics: expiry_reaper_metrics.clone(),
     };
     if let Some(build_mcp) = ext.mcp {
         let shared = Arc::new(state.clone());
         state.mcp = Some(build_mcp(shared));
-    }
-
-    let sweep_ledger = ledger.clone();
-    let sweep_thread_grants = thread_grants.clone();
-    let sweep_ssh = ssh.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(LEDGER_SWEEP_PERIOD);
-        loop {
-            tick.tick().await;
-            let now = Utc::now();
-            let _ = sweep_ledger.sweep(sweep_cutoff(now)).await;
-            let _ = sweep_thread_grants.sweep(now).await;
-            if let Some(ref s) = sweep_ssh {
-                s.sweep_expired(now);
-            }
-        }
-    });
-
-    if let Some(sweep_egress) = lan_egress {
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(LAN_EGRESS_SWEEP_PERIOD);
-            loop {
-                tick.tick().await;
-                let _ = sweep_egress.sweep(Utc::now()).await;
-            }
-        });
     }
 
     let listener = TcpListener::bind(cfg.listen_addr)
@@ -6570,50 +6793,77 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         _ => None,
     };
 
-    let app = broker_router_with_extensions(state, ext.extra_routes);
-    let (tx, rx1) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let drain_flag = draining.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        drain_flag.store(true, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let _ = tx.send(true);
+    let expiry_reaper_handle = spawn_expiry_reaper(
+        cfg.expiry_reap_interval,
+        thread_grants,
+        ssh,
+        lan_egress,
+        expiry_reaper_metrics,
+        shutdown_rx.clone(),
+    );
+
+    let sweep_ledger = ledger.clone();
+    let mut ledger_shutdown_rx = shutdown_rx.clone();
+    let ledger_sweep_handle = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(LEDGER_SWEEP_PERIOD);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut ledger_shutdown_rx) => {
+                    break;
+                }
+                _ = tick.tick() => {
+                    let _ = sweep_ledger.sweep(sweep_cutoff(Utc::now())).await;
+                }
+            }
+        }
     });
 
-    if let Some(pod_ln) = pod_listener {
-        let mut rx2 = rx1.clone();
+    let app = broker_router_with_extensions(state, ext.extra_routes);
+
+    let drain_flag = draining.clone();
+    let tx_signal = shutdown_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        drain_flag.store(true, Ordering::SeqCst);
+        let _ = tx_signal.send(true);
+    });
+
+    let serve_result = if let Some(pod_ln) = pod_listener {
         let pod_app = app.clone();
-        let pod_srv = axum::serve(
-            pod_ln,
-            pod_app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = rx2.wait_for(|v| *v).await;
-        });
-        let mut rx_main = rx1;
-        let main_srv = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = rx_main.wait_for(|v| *v).await;
-        });
-        let (r1, r2) = tokio::join!(main_srv, pod_srv);
-        r1.map_err(|e| format!("serve broker: {e}"))?;
-        r2.map_err(|e| format!("serve broker pod-raise: {e}"))
+        let (r1, r2) = tokio::join!(
+            serve_with_graceful_drain(
+                listener,
+                app,
+                draining.clone(),
+                shutdown_rx.clone(),
+                cfg.drain_timeout,
+            ),
+            serve_with_graceful_drain(
+                pod_ln,
+                pod_app,
+                draining.clone(),
+                shutdown_rx,
+                cfg.drain_timeout,
+            ),
+        );
+        r1.and(r2)
     } else {
-        let mut rx_main = rx1;
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = rx_main.wait_for(|v| *v).await;
-        })
-        .await
-        .map_err(|e| format!("serve broker: {e}"))
-    }
+        serve_with_graceful_drain(listener, app, draining, shutdown_rx, cfg.drain_timeout).await
+    };
+
+    // Ensure background loops terminate cleanly even if server exited early.
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(cfg.drain_timeout, async {
+        let _ = expiry_reaper_handle.await;
+        let _ = ledger_sweep_handle.await;
+    })
+    .await;
+
+    serve_result
 }
 
 #[cfg(test)]
@@ -6696,5 +6946,297 @@ mod tests {
             cfg.lan_egress_config.denied_cidr_strings(),
             vec!["192.168.1.1/32", "192.168.1.5/32"]
         );
+    }
+
+    #[test]
+    fn broker_config_fail_fast_rejects_malformed_env_values() {
+        // Invalid booleans must fail fast instead of falling back to defaults.
+        for (k, v) in [
+            ("POD_ACCESS_ENABLED", "maybe"),
+            ("POD_EXEC_ENABLED", "nope"),
+            ("POD_LAN_EGRESS_ENABLED", "2"),
+            ("APPROVAL_BACKEND_ALLOW_INSECURE_HTTP", "yep"),
+            ("APPROVAL_SELF_TEST_REQUIRED", "invalid"),
+        ] {
+            let err = BrokerConfig::from_env(env_map(&[(k, v)])).unwrap_err();
+            assert!(err.contains(k), "expected {k} in error, got: {err}");
+        }
+
+        // Invalid or zero durations must fail fast.
+        for (k, v) in [
+            ("APPROVAL_WINDOW", "0s"),
+            ("APPROVAL_WINDOW", "abc"),
+            ("EXPIRY_REAP_INTERVAL", "0s"),
+            ("EXPIRY_REAP_INTERVAL", "bad"),
+            ("DRAIN_TIMEOUT", "0m"),
+            ("DRAIN_TIMEOUT", "-5s"),
+        ] {
+            let err = BrokerConfig::from_env(env_map(&[(k, v)])).unwrap_err();
+            assert!(err.contains(k), "expected {k} in error, got: {err}");
+        }
+
+        // Invalid URLs and insecure HTTP without opt-in must fail fast.
+        assert!(
+            BrokerConfig::from_env(env_map(&[(
+                "APPROVAL_BACKEND_URL",
+                "http://approvals.internal:8080"
+            )]))
+            .is_err()
+        );
+        assert!(
+            BrokerConfig::from_env(env_map(&[
+                ("APPROVAL_BACKEND_URL", "http://approvals.internal:8080"),
+                ("APPROVAL_BACKEND_ALLOW_INSECURE_HTTP", "true"),
+            ]))
+            .is_ok()
+        );
+        assert!(BrokerConfig::from_env(env_map(&[("SSH_SIGNER_URL", "not-a-url")])).is_err());
+
+        // Malformed JSON for external nodes and access metrics must fail fast.
+        assert!(
+            BrokerConfig::from_env(env_map(&[("SSH_EXTERNAL_NODES_JSON", "{bad json")])).is_err()
+        );
+        assert!(BrokerConfig::from_env(env_map(&[("POD_ACCESS_METRICS", "{bad json")])).is_err());
+
+        // Defaults for new knobs.
+        let def = BrokerConfig::from_env(env_map(&[])).expect("default config");
+        assert_eq!(def.expiry_reap_interval, DEFAULT_EXPIRY_REAP_INTERVAL);
+        assert_eq!(def.drain_timeout, DEFAULT_GRACEFUL_DRAIN_TIMEOUT);
+        assert!(def.approval_self_test_required);
+    }
+
+    #[tokio::test]
+    async fn approval_self_test_passes_and_fails_fast() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let h = healthy.clone();
+        let app = Router::new().route(
+            "/healthz",
+            get(move || {
+                let h = h.clone();
+                async move {
+                    if h.load(Ordering::SeqCst) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret_file = dir.path().join("hmac-secret");
+        std::fs::write(&secret_file, "super-secret\n").unwrap();
+
+        let mut readers = HashMap::new();
+        readers.insert("node-a".to_string(), format!("http://{addr}/approvals"));
+        let failover = ApprovalFailover::new(None, readers, reqwest::Client::new());
+        let backend =
+            HttpApprovalBackend::new_with_options(format!("http://{addr}"), None, true).unwrap();
+
+        assert!(
+            run_approval_self_test(Some(&failover), Some(&backend), Some(&secret_file))
+                .await
+                .is_ok()
+        );
+
+        // Unhealthy reader/backend fails fast.
+        healthy.store(false, Ordering::SeqCst);
+        assert!(
+            run_approval_self_test(Some(&failover), None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            run_approval_self_test(None, Some(&backend), None)
+                .await
+                .is_err()
+        );
+
+        // Empty HMAC secret file fails fast.
+        healthy.store(true, Ordering::SeqCst);
+        std::fs::write(&secret_file, "   \n").unwrap();
+        assert!(
+            run_approval_self_test(None, None, Some(&secret_file))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_reaper_sweeps_expired_grants_and_exits_on_shutdown() {
+        use agent_resource_broker::thread_grants::MemThreadGrantStore;
+
+        let store = Arc::new(MemThreadGrantStore::default());
+        let now = Utc::now();
+        let expired = ThreadGrant {
+            id: "tg-expired-1".to_string(),
+            namespace: "agents".to_string(),
+            owner_thread: "thread-1".to_string(),
+            root_thread: "thread-1".to_string(),
+            scope: GrantScope::ThreadTree,
+            payload: ThreadGrantPayload::PodRaise {
+                memory_bytes: Some(8 * 1024 * 1024 * 1024),
+                cpu_milli: None,
+            },
+            approval_id: "appr-1".to_string(),
+            approved_by: "owner-1".to_string(),
+            granted_at: now - TimeDelta::minutes(30),
+            expires_at: now - TimeDelta::seconds(5),
+            revoked: false,
+            revoked_at: None,
+        };
+        let active = ThreadGrant {
+            id: "tg-active-1".to_string(),
+            namespace: "agents".to_string(),
+            owner_thread: "thread-1".to_string(),
+            root_thread: "thread-1".to_string(),
+            scope: GrantScope::ThreadTree,
+            payload: ThreadGrantPayload::PodRaise {
+                memory_bytes: Some(16 * 1024 * 1024 * 1024),
+                cpu_milli: None,
+            },
+            approval_id: "appr-2".to_string(),
+            approved_by: "owner-1".to_string(),
+            granted_at: now,
+            expires_at: now + TimeDelta::minutes(30),
+            revoked: false,
+            revoked_at: None,
+        };
+        store.upsert(expired).await.unwrap();
+        store.upsert(active).await.unwrap();
+
+        let metrics = Arc::new(ExpiryReaperMetrics::default());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = spawn_expiry_reaper(
+            Duration::from_millis(25),
+            store.clone(),
+            None,
+            None,
+            metrics.clone(),
+            rx,
+        );
+
+        // Wait until at least one reap pass runs.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics.runs_total.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reaper should run at least once");
+
+        assert_eq!(
+            metrics.thread_grants_reaped_total.load(Ordering::Relaxed),
+            1
+        );
+        let remaining = store.list_for_thread("agents", "thread-1").await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "tg-active-1");
+
+        // Shutdown watch cleanly terminates the reaper task.
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("reaper must exit promptly on shutdown")
+            .expect("reaper task join");
+    }
+
+    #[tokio::test]
+    async fn graceful_drain_flips_readyz_to_503_while_in_flight_request_completes() {
+        let draining = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+
+        let readyz_draining = draining.clone();
+        let app = Router::new()
+            .route("/healthz", get(|| async { (StatusCode::OK, "ok\n") }))
+            .route(
+                "/readyz",
+                get(move || {
+                    let d = readyz_draining.clone();
+                    async move {
+                        if d.load(Ordering::SeqCst) {
+                            (StatusCode::SERVICE_UNAVAILABLE, "draining\n")
+                        } else {
+                            (StatusCode::OK, "ok\n")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/slow",
+                get(move || {
+                    let started_tx = started_tx.clone();
+                    async move {
+                        if let Some(tx) = started_tx.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        (StatusCode::OK, "drained-cleanly\n")
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let srv_draining = draining.clone();
+        let srv = tokio::spawn(serve_with_graceful_drain(
+            listener,
+            app,
+            srv_draining,
+            shutdown_rx,
+            Duration::from_secs(5),
+        ));
+
+        let client = reqwest::Client::new();
+        // Before shutdown, /readyz and /healthz both return 200.
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/readyz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Start an in-flight /slow request and wait until the server is handling it.
+        let slow_client = client.clone();
+        let slow_req = tokio::spawn(async move {
+            slow_client
+                .get(format!("http://{addr}/slow"))
+                .send()
+                .await
+                .unwrap()
+        });
+        started_rx.await.unwrap();
+
+        // Trigger graceful shutdown: draining flag flips to true immediately while /slow finishes.
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !draining.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("draining flag must flip immediately on shutdown");
+
+        // In-flight request completes with 200 OK.
+        let slow_resp = slow_req.await.unwrap();
+        assert_eq!(slow_resp.status(), StatusCode::OK);
+        assert_eq!(slow_resp.text().await.unwrap(), "drained-cleanly\n");
+
+        // Server exits cleanly after in-flight request drains.
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("server must exit after draining")
+            .expect("join")
+            .expect("serve ok");
     }
 }

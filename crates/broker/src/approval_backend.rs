@@ -22,8 +22,13 @@ pub const DEFAULT_BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_BACKEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum allowed clock skew for inbound callback timestamps (+-5 minutes).
 pub const DEFAULT_CALLBACK_MAX_SKEW: Duration = Duration::from_secs(5 * 60);
-/// Default maximum number of cached callback decisions in `CallbackDecisionCache`.
+/// Default maximum number of cached non-decline callback decisions in `CallbackDecisionCache`.
 pub const DEFAULT_CALLBACK_CACHE_CAPACITY: usize = 2048;
+/// Minimum number of `Declined` decisions guaranteed to be retained by `CallbackDecisionCache`
+/// independently of approval traffic volume.
+pub const MIN_OWNER_DENY_RETENTION: usize = 1000;
+/// Default maximum number of cached `Declined` decisions in `CallbackDecisionCache`.
+pub const DEFAULT_OWNER_DENY_CACHE_CAPACITY: usize = 1024;
 /// Default TTL for cached callback decisions in `CallbackDecisionCache` (30 minutes).
 pub const DEFAULT_CALLBACK_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Default maximum number of tracked callback replay tokens.
@@ -89,6 +94,33 @@ pub trait ApprovalDecisionSource: Send + Sync {
         lineage: &[String],
         since: DateTime<Utc>,
     ) -> Result<Vec<StructuredApprovalDecision>, ApprovalBackendError>;
+
+    /// Lists lineage decisions since `since`, optionally requesting only `Declined` decisions
+    /// (`deny_only = true`) so hot-path checks (e.g. `/self` and grant reattachment) can
+    /// inspect owner declines without scanning unrelated approved cards.
+    async fn list_lineage_decisions_filtered(
+        &self,
+        lineage: &[String],
+        since: DateTime<Utc>,
+        deny_only: bool,
+    ) -> Result<Vec<StructuredApprovalDecision>, ApprovalBackendError> {
+        let decisions = self.list_lineage_decisions(lineage, since).await?;
+        if deny_only {
+            Ok(decisions
+                .into_iter()
+                .filter(|d| d.decision == DecisionStatus::Declined)
+                .collect())
+        } else {
+            Ok(decisions)
+        }
+    }
+
+    /// Startup self-test verifying that this approval backend is configured and reachable.
+    ///
+    /// Default implementation succeeds (suitable for in-memory / no-op backends).
+    async fn self_test(&self) -> Result<(), ApprovalBackendError> {
+        Ok(())
+    }
 }
 
 /// Combined structured approval backend (card sink + decision source).
@@ -136,6 +168,15 @@ impl ApprovalDecisionSource for NoopApprovalBackend {
         &self,
         _lineage: &[String],
         _since: DateTime<Utc>,
+    ) -> Result<Vec<StructuredApprovalDecision>, ApprovalBackendError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_lineage_decisions_filtered(
+        &self,
+        _lineage: &[String],
+        _since: DateTime<Utc>,
+        _deny_only: bool,
     ) -> Result<Vec<StructuredApprovalDecision>, ApprovalBackendError> {
         Ok(Vec::new())
     }
@@ -275,12 +316,24 @@ impl ApprovalDecisionSource for InMemoryApprovalBackend {
         lineage: &[String],
         since: DateTime<Utc>,
     ) -> Result<Vec<StructuredApprovalDecision>, ApprovalBackendError> {
+        self.list_lineage_decisions_filtered(lineage, since, false)
+            .await
+    }
+
+    async fn list_lineage_decisions_filtered(
+        &self,
+        lineage: &[String],
+        since: DateTime<Utc>,
+        deny_only: bool,
+    ) -> Result<Vec<StructuredApprovalDecision>, ApprovalBackendError> {
         let st = self.inner.lock().await;
         let mut out = Vec::new();
         for thread in lineage {
             if let Some(list) = st.lineage_decisions.get(thread) {
                 for dec in list {
-                    if dec.decided_at >= since {
+                    if dec.decided_at >= since
+                        && (!deny_only || dec.decision == DecisionStatus::Declined)
+                    {
                         out.push(dec.clone());
                     }
                 }
@@ -609,15 +662,30 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         lineage: &[String],
         since: DateTime<Utc>,
     ) -> Result<Vec<StructuredApprovalDecision>, ApprovalBackendError> {
+        self.list_lineage_decisions_filtered(lineage, since, false)
+            .await
+    }
+
+    async fn list_lineage_decisions_filtered(
+        &self,
+        lineage: &[String],
+        since: DateTime<Utc>,
+        deny_only: bool,
+    ) -> Result<Vec<StructuredApprovalDecision>, ApprovalBackendError> {
         if lineage.is_empty() {
             return Ok(Vec::new());
         }
         let mut parsed = url::Url::parse(&format!("{}/v1/approvals/lineage", self.base_url))
             .map_err(|e| ApprovalBackendError::Http(format!("invalid base url: {e}")))?;
-        parsed
-            .query_pairs_mut()
-            .append_pair("threads", &lineage.join(","))
-            .append_pair("since", &since.to_rfc3339());
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs
+                .append_pair("threads", &lineage.join(","))
+                .append_pair("since", &since.to_rfc3339());
+            if deny_only {
+                pairs.append_pair("deny_only", "true");
+            }
+        }
         let url = parsed.to_string();
         let builder = self.apply_auth(self.http.get(&url)).await?;
         let resp = builder
@@ -634,7 +702,33 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         }
         let env = serde_json::from_slice::<LineageEnvelope>(&bytes)
             .map_err(|e| ApprovalBackendError::InvalidResponse(format!("decode lineage: {e}")))?;
-        Ok(env.decisions)
+        if deny_only {
+            Ok(env
+                .decisions
+                .into_iter()
+                .filter(|d| d.decision == DecisionStatus::Declined)
+                .collect())
+        } else {
+            Ok(env.decisions)
+        }
+    }
+
+    async fn self_test(&self) -> Result<(), ApprovalBackendError> {
+        let url = format!("{}/healthz", self.base_url);
+        let builder = self.apply_auth(self.http.get(&url)).await?;
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| ApprovalBackendError::Http(format!("GET {url}: {e}")))?;
+        let status = resp.status();
+        let bytes = self.read_bounded_body(resp).await?;
+        if !status.is_success() {
+            return Err(ApprovalBackendError::Rejected {
+                status: status.as_u16(),
+                message: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -657,18 +751,23 @@ struct CachedCallbackEntry {
 
 /// Bounded in-memory cache of decisions received via `POST /v1/approvals/callback`.
 ///
-/// Enforces monotonic `decided_at`, terminal/final declines, and entry expiry.
+/// Enforces monotonic `decided_at`, terminal/final declines, entry expiry, and a dedicated
+/// partition for `Declined` decisions retaining at least [`MIN_OWNER_DENY_RETENTION`] (1,000)
+/// cards so high approval volume can never evict owner declines.
 #[derive(Debug, Clone)]
 pub struct CallbackDecisionCache {
     capacity: usize,
+    deny_capacity: usize,
     ttl: Duration,
     inner: Arc<Mutex<CallbackCacheInner>>,
 }
 
 #[derive(Debug, Default)]
 struct CallbackCacheInner {
-    map: HashMap<String, CachedCallbackEntry>,
-    order: VecDeque<String>,
+    approvals_map: HashMap<String, CachedCallbackEntry>,
+    approvals_order: VecDeque<String>,
+    denies_map: HashMap<String, CachedCallbackEntry>,
+    denies_order: VecDeque<String>,
 }
 
 impl Default for CallbackDecisionCache {
@@ -681,9 +780,17 @@ impl CallbackDecisionCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            deny_capacity: DEFAULT_OWNER_DENY_CACHE_CAPACITY.max(MIN_OWNER_DENY_RETENTION),
             ttl: DEFAULT_CALLBACK_CACHE_TTL,
             inner: Arc::new(Mutex::new(CallbackCacheInner::default())),
         }
+    }
+
+    /// Configures the dedicated `Declined` partition capacity (floored at
+    /// [`MIN_OWNER_DENY_RETENTION`] so at least 1,000 owner declines are retained).
+    pub fn with_deny_capacity(mut self, deny_capacity: usize) -> Self {
+        self.deny_capacity = deny_capacity.max(MIN_OWNER_DENY_RETENTION);
+        self
     }
 
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
@@ -692,8 +799,11 @@ impl CallbackDecisionCache {
     }
 
     fn prune_expired(st: &mut CallbackCacheInner, now: DateTime<Utc>) {
-        st.map.retain(|_, entry| entry.expires_at > now);
-        st.order.retain(|id| st.map.contains_key(id));
+        st.approvals_map.retain(|_, entry| entry.expires_at > now);
+        st.approvals_order
+            .retain(|id| st.approvals_map.contains_key(id));
+        st.denies_map.retain(|_, entry| entry.expires_at > now);
+        st.denies_order.retain(|id| st.denies_map.contains_key(id));
     }
 
     pub async fn insert(
@@ -718,16 +828,16 @@ impl CallbackDecisionCache {
         Self::prune_expired(&mut st, now);
 
         let id = decision.approval_id.clone();
-        if let Some(existing) = st.map.get(&id) {
-            if existing.decision.decision == DecisionStatus::Declined
-                && decision.decision != DecisionStatus::Declined
-            {
+        let is_decline = decision.decision == DecisionStatus::Declined;
+
+        if let Some(existing) = st.denies_map.get(&id) {
+            if !is_decline {
                 return Err(CallbackCacheError::DeclineIsFinal);
             }
             if decision.decided_at < existing.decision.decided_at {
                 return Err(CallbackCacheError::StaleDecision);
             }
-            st.map.insert(
+            st.denies_map.insert(
                 id,
                 CachedCallbackEntry {
                     decision,
@@ -736,19 +846,68 @@ impl CallbackDecisionCache {
             );
             return Ok(());
         }
-        while st.order.len() >= self.capacity {
-            if let Some(oldest) = st.order.pop_front() {
-                st.map.remove(&oldest);
+
+        if let Some(existing) = st.approvals_map.get(&id) {
+            if decision.decided_at < existing.decision.decided_at {
+                return Err(CallbackCacheError::StaleDecision);
             }
+            if is_decline {
+                st.approvals_map.remove(&id);
+                st.approvals_order.retain(|k| k != &id);
+                while st.denies_order.len() >= self.deny_capacity {
+                    if let Some(oldest) = st.denies_order.pop_front() {
+                        st.denies_map.remove(&oldest);
+                    }
+                }
+                st.denies_order.push_back(id.clone());
+                st.denies_map.insert(
+                    id,
+                    CachedCallbackEntry {
+                        decision,
+                        expires_at,
+                    },
+                );
+            } else {
+                st.approvals_map.insert(
+                    id,
+                    CachedCallbackEntry {
+                        decision,
+                        expires_at,
+                    },
+                );
+            }
+            return Ok(());
         }
-        st.order.push_back(id.clone());
-        st.map.insert(
-            id,
-            CachedCallbackEntry {
-                decision,
-                expires_at,
-            },
-        );
+
+        if is_decline {
+            while st.denies_order.len() >= self.deny_capacity {
+                if let Some(oldest) = st.denies_order.pop_front() {
+                    st.denies_map.remove(&oldest);
+                }
+            }
+            st.denies_order.push_back(id.clone());
+            st.denies_map.insert(
+                id,
+                CachedCallbackEntry {
+                    decision,
+                    expires_at,
+                },
+            );
+        } else {
+            while st.approvals_order.len() >= self.capacity {
+                if let Some(oldest) = st.approvals_order.pop_front() {
+                    st.approvals_map.remove(&oldest);
+                }
+            }
+            st.approvals_order.push_back(id.clone());
+            st.approvals_map.insert(
+                id,
+                CachedCallbackEntry {
+                    decision,
+                    expires_at,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -765,16 +924,23 @@ impl CallbackDecisionCache {
             return None;
         }
         let mut st = self.inner.lock().await;
-        let expired = st
-            .map
-            .get(approval_id)
-            .is_some_and(|entry| entry.expires_at <= now);
-        if expired {
-            st.map.remove(approval_id);
-            st.order.retain(|id| id != approval_id);
-            return None;
+        if let Some(entry) = st.denies_map.get(approval_id) {
+            if entry.expires_at <= now {
+                st.denies_map.remove(approval_id);
+                st.denies_order.retain(|id| id != approval_id);
+                return None;
+            }
+            return Some(entry.decision.clone());
         }
-        st.map.get(approval_id).map(|e| e.decision.clone())
+        if let Some(entry) = st.approvals_map.get(approval_id) {
+            if entry.expires_at <= now {
+                st.approvals_map.remove(approval_id);
+                st.approvals_order.retain(|id| id != approval_id);
+                return None;
+            }
+            return Some(entry.decision.clone());
+        }
+        None
     }
 
     pub async fn list_lineage_decisions_at(
@@ -783,31 +949,72 @@ impl CallbackDecisionCache {
         since: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Vec<StructuredApprovalDecision> {
+        self.list_lineage_decisions_filtered_at(lineage, since, now, false)
+            .await
+    }
+
+    /// Hot-path query returning only `Declined` decisions matching `lineage` since `since`.
+    ///
+    /// Scans only the dedicated `Declined` partition without inspecting unrelated approved cards.
+    pub async fn list_lineage_denies_at(
+        &self,
+        lineage: &[String],
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Vec<StructuredApprovalDecision> {
+        self.list_lineage_decisions_filtered_at(lineage, since, now, true)
+            .await
+    }
+
+    pub async fn list_lineage_decisions_filtered_at(
+        &self,
+        lineage: &[String],
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+        deny_only: bool,
+    ) -> Vec<StructuredApprovalDecision> {
         if lineage.is_empty() {
             return Vec::new();
         }
         let mut st = self.inner.lock().await;
         Self::prune_expired(&mut st, now);
-        st.map
+        let matches_lineage = |entry: &&CachedCallbackEntry| {
+            entry.decision.decided_at > since
+                && entry
+                    .decision
+                    .thread_id
+                    .as_ref()
+                    .is_none_or(|tid| lineage.iter().any(|t| t == tid))
+        };
+        let mut out: Vec<StructuredApprovalDecision> = st
+            .denies_map
             .values()
-            .filter(|entry| {
-                entry.decision.decided_at > since
-                    && entry
-                        .decision
-                        .thread_id
-                        .as_ref()
-                        .is_none_or(|tid| lineage.iter().any(|t| t == tid))
-            })
+            .filter(matches_lineage)
             .map(|entry| entry.decision.clone())
-            .collect()
+            .collect();
+        if !deny_only {
+            out.extend(
+                st.approvals_map
+                    .values()
+                    .filter(matches_lineage)
+                    .map(|entry| entry.decision.clone()),
+            );
+        }
+        out
     }
 
     pub async fn len(&self) -> usize {
-        self.inner.lock().await.map.len()
+        let st = self.inner.lock().await;
+        st.approvals_map.len() + st.denies_map.len()
+    }
+
+    pub async fn deny_len(&self) -> usize {
+        self.inner.lock().await.denies_map.len()
     }
 
     pub async fn is_empty(&self) -> bool {
-        self.inner.lock().await.map.is_empty()
+        let st = self.inner.lock().await;
+        st.approvals_map.is_empty() && st.denies_map.is_empty()
     }
 }
 
@@ -1537,11 +1744,50 @@ mod tests {
             backend.get_decision_by_id("appr-http-1").await.unwrap(),
             Some(dec.clone())
         );
+
+        let all_lineage = backend
+            .list_lineage_decisions(&["thread-1".to_string()], now - TimeDelta::minutes(5))
+            .await
+            .unwrap();
+        assert_eq!(all_lineage.len(), 1);
+
+        // deny_only=true filters out approved cards.
+        let denies_only = backend
+            .list_lineage_decisions_filtered(
+                &["thread-1".to_string()],
+                now - TimeDelta::minutes(5),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(denies_only.is_empty());
+
+        // Add a Declined decision and verify deny_only=true returns it.
+        let deny_dec = StructuredApprovalDecision {
+            approval_id: "appr-http-deny-1".to_string(),
+            decision: DecisionStatus::Declined,
+            ..dec.clone()
+        };
+        state
+            .decisions
+            .lock()
+            .await
+            .insert("appr-http-deny-1".to_string(), deny_dec.clone());
+        let denies_after = backend
+            .list_lineage_decisions_filtered(
+                &["thread-1".to_string()],
+                now - TimeDelta::minutes(5),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(denies_after, vec![deny_dec]);
+
         let lin = backend
             .list_lineage_decisions(&["t1".to_string()], now - TimeDelta::minutes(5))
             .await
             .unwrap();
-        assert_eq!(lin.len(), 1);
+        assert_eq!(lin.len(), 2);
 
         // Cancel works.
         backend.cancel("appr-http-1", "superseded").await.unwrap();
@@ -1560,5 +1806,118 @@ mod tests {
             big_err,
             ApprovalBackendError::ResponseTooLarge { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn callback_cache_retains_at_least_1000_owner_declines_under_approval_flood() {
+        let now = Utc::now();
+        // Even if caller passes a small approval capacity, deny retention is floored at 1,000.
+        let cache = CallbackDecisionCache::new(64);
+        assert!(cache.deny_capacity >= MIN_OWNER_DENY_RETENTION);
+
+        for i in 0..1_000usize {
+            let dec = StructuredApprovalDecision {
+                schema_version: APPROVAL_CONTRACT_VERSION,
+                approval_id: format!("appr-deny-{i:04}"),
+                request_hash: format!("sha256:{i:064x}"),
+                decision: DecisionStatus::Declined,
+                decided_by: "owner-1".to_string(),
+                actor_kind: DecisionActorKind::Owner,
+                decided_at: now + TimeDelta::milliseconds(i as i64),
+                settled: true,
+                granted: ApprovedParameters::default(),
+                reason: Some("no".to_string()),
+                action: Some(ApprovalActionKind::PodRaise),
+                thread_id: Some("thread-1".to_string()),
+            };
+            cache.insert_at(dec, now).await.unwrap();
+        }
+        assert_eq!(cache.deny_len().await, 1_000);
+
+        // Flood with 3,000 approved decisions; non-deny entries evict first and never evict declines.
+        for i in 0..3_000usize {
+            let dec = StructuredApprovalDecision {
+                schema_version: APPROVAL_CONTRACT_VERSION,
+                approval_id: format!("appr-ok-{i:04}"),
+                request_hash: format!("sha256:a{i:063x}"),
+                decision: DecisionStatus::Approved,
+                decided_by: "owner-1".to_string(),
+                actor_kind: DecisionActorKind::Owner,
+                decided_at: now + TimeDelta::milliseconds(10_000 + i as i64),
+                settled: true,
+                granted: ApprovedParameters::default(),
+                reason: None,
+                action: Some(ApprovalActionKind::PodRaise),
+                thread_id: Some("thread-1".to_string()),
+            };
+            cache.insert_at(dec, now).await.unwrap();
+        }
+
+        assert_eq!(
+            cache.deny_len().await,
+            1_000,
+            "all 1,000 owner declines must survive approval flood"
+        );
+        assert!(cache.get_at("appr-deny-0000", now).await.is_some());
+        assert!(cache.get_at("appr-deny-0999", now).await.is_some());
+
+        // deny_only query returns only declines and never scans/returns approved cards.
+        let denies = cache
+            .list_lineage_denies_at(&["thread-1".to_string()], now - TimeDelta::seconds(1), now)
+            .await;
+        assert_eq!(denies.len(), 1_000);
+        assert!(
+            denies
+                .iter()
+                .all(|d| d.decision == DecisionStatus::Declined)
+        );
+        let filtered = cache
+            .list_lineage_decisions_filtered_at(
+                &["thread-1".to_string()],
+                now - TimeDelta::seconds(1),
+                now,
+                true,
+            )
+            .await;
+        assert_eq!(filtered.len(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn http_approval_backend_self_test_checks_healthz_and_token() {
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let h = healthy.clone();
+        let app = Router::new().route(
+            "/healthz",
+            get(move || {
+                let h = h.clone();
+                async move {
+                    if h.load(std::sync::atomic::Ordering::SeqCst) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("token");
+        std::fs::write(&tok_path, "secret-token\n").unwrap();
+
+        let backend = HttpApprovalBackend::new(format!("http://{addr}"), Some(tok_path.clone()))
+            .expect("http backend");
+        assert!(backend.self_test().await.is_ok());
+
+        healthy.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(backend.self_test().await.is_err());
+
+        healthy.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::fs::remove_file(&tok_path).unwrap();
+        assert!(backend.self_test().await.is_err());
     }
 }

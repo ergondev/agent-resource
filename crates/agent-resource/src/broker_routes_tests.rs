@@ -254,6 +254,7 @@ fn minimal_broker_state(kube_base: &str, kube_tok: &std::path::Path) -> BrokerSt
         host_pressure: default_host_pressure_provider("node-a".to_string()),
         extra_metrics: None,
         mcp: None,
+        expiry_reaper_metrics: Arc::new(super::ExpiryReaperMetrics::default()),
     }
 }
 

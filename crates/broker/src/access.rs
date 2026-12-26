@@ -100,6 +100,30 @@ pub fn access_allow_answers(kind: &str, target: &str, minutes: i64) -> Vec<Strin
     }
 }
 
+/// Parses `POD_ACCESS_METRICS` strictly — either a valid JSON object
+/// (`{"metrics-target":[9090],...}`) or comma-separated target names (`ACCESS_METRICS_TARGETS`).
+///
+/// Fails fast when a value beginning with `{` is malformed JSON instead of silently
+/// falling back to comma-splitting.
+pub fn parse_access_metrics_strict(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('{') {
+        let map = serde_json::from_str::<HashMap<String, serde_json::Value>>(trimmed)
+            .map_err(|e| format!("invalid JSON in POD_ACCESS_METRICS: {e}"))?;
+        let mut names: Vec<String> = map
+            .into_keys()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        names.sort();
+        return Ok(names);
+    }
+    Ok(parse_access_metrics(raw))
+}
+
 /// Parses `POD_ACCESS_METRICS` — either a JSON map (`{"metrics-target":[9090],...}`)
 /// or comma-separated target names (`ACCESS_METRICS_TARGETS`).
 pub fn parse_access_metrics(raw: &str) -> Vec<String> {

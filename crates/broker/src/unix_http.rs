@@ -12,6 +12,14 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use hyper_util::service::TowerToHyperService;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinSet;
+
+use agent_resource_core::lock::{DEFAULT_LOCK_ACQUIRE_TIMEOUT, StateLock};
+
+/// Default bounded timeout (5 seconds) for Unix socket lock acquisition and connect.
+pub const DEFAULT_SOCKET_LOCK_TIMEOUT: Duration = DEFAULT_LOCK_ACQUIRE_TIMEOUT;
+/// Default graceful drain timeout for in-flight Unix socket HTTP connections (30 seconds).
+pub const DEFAULT_UNIX_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Creates and locks down the unix socket parent folder to mode 0750, rejecting symlinks
 /// or world-accessible modes.
@@ -60,23 +68,58 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// Serves an Axum `Router` over an already-bound `UnixListener` until `shutdown` resolves.
+/// Binds a unix socket at `path` inside a secured 0750 directory with socket mode 0660,
+/// acquiring a sibling `<path>.lock` exclusive `flock` with a bounded `timeout` first so
+/// concurrent daemons fail fast instead of hanging or clobbering a live socket.
+pub fn bind_unix_socket_with_lock(
+    path: &Path,
+    timeout: Duration,
+) -> Result<(UnixListener, StateLock), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("socket path {} has no parent directory", path.display()))?;
+    prepare_signer_dir(dir)?;
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock = StateLock::new(PathBuf::from(lock_os));
+    lock.acquire_with_timeout(timeout)
+        .map_err(|e| format!("acquire unix socket lock for {}: {e}", path.display()))?;
+    let listener = bind_unix_socket(path)?;
+    Ok((listener, lock))
+}
+
+/// Serves an Axum `Router` over an already-bound `UnixListener` until `shutdown` resolves,
+/// draining in-flight connections up to [`DEFAULT_UNIX_DRAIN_TIMEOUT`].
 pub async fn serve_unix_router(
     listener: UnixListener,
     router: Router,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
+    serve_unix_router_with_drain_timeout(listener, router, shutdown, DEFAULT_UNIX_DRAIN_TIMEOUT)
+        .await
+}
+
+/// Serves an Axum `Router` over an already-bound `UnixListener` until `shutdown` resolves,
+/// then drains in-flight connections up to `drain_timeout`.
+pub async fn serve_unix_router_with_drain_timeout(
+    listener: UnixListener,
+    router: Router,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> Result<(), String> {
+    let mut connections: JoinSet<()> = JoinSet::new();
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    return Ok(());
+                    break;
                 }
             }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, _) = accepted.map_err(|e| format!("unix accept: {e}"))?;
                 let svc = TowerToHyperService::new(router.clone().into_service());
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let io = TokioIo::new(stream);
                     let _ = HyperBuilder::new(TokioExecutor::new())
                         .serve_connection(io, svc)
@@ -85,6 +128,14 @@ pub async fn serve_unix_router(
             }
         }
     }
+    if !connections.is_empty() {
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        connections.abort_all();
+    }
+    Ok(())
 }
 
 /// Error returned by `UnixHttpClient`.
@@ -181,8 +232,10 @@ impl UnixHttpClient {
         content_type: Option<&str>,
         extra_headers: &[(&str, &str)],
     ) -> Result<(u16, Vec<u8>), UnixHttpError> {
-        let stream = UnixStream::connect(&self.path)
+        let connect_timeout = self.timeout.min(DEFAULT_SOCKET_LOCK_TIMEOUT);
+        let stream = tokio::time::timeout(connect_timeout, UnixStream::connect(&self.path))
             .await
+            .map_err(|_| UnixHttpError::Timeout)?
             .map_err(UnixHttpError::Connect)?;
         if let Some(want_uid) = self.peer_uid {
             let cred = stream
@@ -285,5 +338,27 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn bind_unix_socket_with_lock_enforces_bounded_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run").join("locked.sock");
+        let (_listener1, lock1) =
+            bind_unix_socket_with_lock(&sock, Duration::from_secs(1)).expect("first bind");
+
+        let start = std::time::Instant::now();
+        let err = bind_unix_socket_with_lock(&sock, Duration::from_millis(80))
+            .err()
+            .expect("second bind must time out while lock is held");
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(start.elapsed() >= Duration::from_millis(70));
+
+        drop(lock1);
+        let (_listener2, _lock2) =
+            bind_unix_socket_with_lock(&sock, Duration::from_secs(1)).expect("bind after release");
     }
 }

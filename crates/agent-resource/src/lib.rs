@@ -7,14 +7,24 @@ pub mod raise;
 pub mod server;
 
 use std::collections::HashSet;
+use std::future::IntoFuture;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use tokio::net::TcpListener;
 
 use agent_resource_broker::signer::{
     ExternalNodePolicy, LocalSigner, SocketSigner, StaticExternalNodePolicy,
 };
-use agent_resource_broker::unix_http::{bind_unix_socket, prepare_signer_dir, serve_unix_router};
+use agent_resource_broker::unix_http::{
+    DEFAULT_SOCKET_LOCK_TIMEOUT, DEFAULT_UNIX_DRAIN_TIMEOUT, bind_unix_socket_with_lock,
+    prepare_signer_dir, serve_unix_router_with_drain_timeout,
+};
 use agent_resource_core::tls::approval_reader_probe;
 
 use crate::approval_reader::{READER_TLS_DIR, run_approval_reader, shutdown_signal};
@@ -22,6 +32,154 @@ use crate::broker_server::run_broker;
 use crate::collector::run_collector;
 use crate::host_field::run_host_field_reader;
 use crate::server::run_host_agent;
+
+/// Default bounded graceful drain timeout for HTTP and Unix-socket servers on `SIGTERM`/`SIGINT`.
+pub const DEFAULT_GRACEFUL_DRAIN_TIMEOUT: Duration = DEFAULT_UNIX_DRAIN_TIMEOUT;
+
+/// Default periodic expiry-reap interval for broker background grant sweeping.
+pub const DEFAULT_EXPIRY_REAP_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Fail-fast boolean parser for environment variables.
+///
+/// Accepts `1`, `true`, `yes`, `on` (true) and `0`, `false`, `no`, `off` (false) case-insensitively.
+/// Any other non-empty value returns an error instead of silently falling back to a default.
+pub fn parse_env_bool(raw: &str, var_name: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "invalid boolean for {var_name}: {other:?} (expected true/false/1/0/yes/no/on/off)"
+        )),
+    }
+}
+
+/// Fail-fast positive duration parser for environment variables.
+///
+/// Supports `<n>ms`, `<n>s`, `<n>m`, `<n>h`, or bare `<n>` (seconds). Rejects zero, negative,
+/// non-numeric, or overflowing values.
+pub fn parse_env_duration(raw: &str, var_name: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("empty duration for {var_name}"));
+    }
+    let dur = if let Some(ms) = s.strip_suffix("ms") {
+        let v: u64 = ms
+            .parse()
+            .map_err(|_| format!("invalid duration for {var_name}: {raw:?}"))?;
+        Duration::from_millis(v)
+    } else if let Some(h) = s.strip_suffix('h') {
+        let v: u64 = h
+            .parse()
+            .map_err(|_| format!("invalid duration for {var_name}: {raw:?}"))?;
+        let secs = v
+            .checked_mul(3600)
+            .ok_or_else(|| format!("duration overflow for {var_name}: {raw:?}"))?;
+        Duration::from_secs(secs)
+    } else if let Some(m) = s.strip_suffix('m') {
+        let v: u64 = m
+            .parse()
+            .map_err(|_| format!("invalid duration for {var_name}: {raw:?}"))?;
+        let secs = v
+            .checked_mul(60)
+            .ok_or_else(|| format!("duration overflow for {var_name}: {raw:?}"))?;
+        Duration::from_secs(secs)
+    } else if let Some(sec) = s.strip_suffix('s') {
+        let v: u64 = sec
+            .parse()
+            .map_err(|_| format!("invalid duration for {var_name}: {raw:?}"))?;
+        Duration::from_secs(v)
+    } else {
+        let v: u64 = s
+            .parse()
+            .map_err(|_| format!("invalid duration for {var_name}: {raw:?}"))?;
+        Duration::from_secs(v)
+    };
+    if dur.is_zero() {
+        return Err(format!(
+            "invalid duration for {var_name}: {raw:?} (must be > 0)"
+        ));
+    }
+    Ok(dur)
+}
+
+/// Fail-fast HTTP(S) URL validator for environment variables.
+pub fn validate_http_url(raw: &str, var_name: &str, allow_http: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| format!("invalid URL for {var_name} {trimmed:?}: {e}"))?;
+    let scheme = parsed.scheme();
+    let scheme_ok = scheme == "https" || (allow_http && scheme == "http");
+    if !scheme_ok {
+        return Err(format!(
+            "invalid URL scheme for {var_name} {trimmed:?}: expected {}",
+            if allow_http { "http or https" } else { "https" }
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!(
+            "invalid URL for {var_name} {trimmed:?}: missing host"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Waits until `rx` observes `true` (or its sender closes), returning `()` so it is `Send`
+/// across `tokio::select!` branches.
+pub async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
+}
+
+/// Serves an Axum `Router` with immediate readiness flip and bounded graceful drain.
+///
+/// When `shutdown_rx` becomes `true`, `draining` is flipped to `true` (`Ordering::SeqCst`)
+/// immediately so `/readyz` returns `503 Service Unavailable`, `axum::serve` stops accepting
+/// new connections, and in-flight requests are given up to `drain_timeout` to complete cleanly.
+pub async fn serve_with_graceful_drain(
+    listener: TcpListener,
+    app: Router,
+    draining: Arc<AtomicBool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> Result<(), String> {
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut srv = Box::pin(
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = graceful_rx.await;
+        })
+        .into_future(),
+    );
+
+    let shutdown_triggered = tokio::select! {
+        res = &mut srv => {
+            return res.map_err(|e| format!("serve error: {e}"));
+        }
+        _ = wait_for_shutdown(&mut shutdown_rx) => {
+            draining.store(true, Ordering::SeqCst);
+            let _ = graceful_tx.send(());
+            true
+        }
+    };
+
+    if shutdown_triggered {
+        match tokio::time::timeout(drain_timeout, srv).await {
+            Ok(res) => res.map_err(|e| format!("serve drain error: {e}"))?,
+            Err(_) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "graceful_drain_timeout",
+                        "timeout_secs": drain_timeout.as_secs(),
+                    })
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Returns a watch receiver that flips to `true` on `SIGINT` or `SIGTERM`.
 pub fn shutdown_watch() -> tokio::sync::watch::Receiver<bool> {
@@ -41,6 +199,8 @@ pub struct SshSignerConfig {
     pub nodes: HashSet<String>,
     pub max_minutes: Option<i64>,
     pub external_nodes_json: Option<String>,
+    pub socket_lock_timeout: Duration,
+    pub drain_timeout: Duration,
 }
 
 impl SshSignerConfig {
@@ -79,18 +239,39 @@ impl SshSignerConfig {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| get("POD_SSH_MAX_MINUTES").filter(|s| !s.trim().is_empty()))
             .map(|v| {
-                v.trim()
+                let parsed = v
+                    .trim()
                     .parse::<i64>()
-                    .map_err(|e| format!("invalid POD_SSH_EXTEND_CAP_MINUTES {v:?}: {e}"))
+                    .map_err(|e| format!("invalid POD_SSH_EXTEND_CAP_MINUTES {v:?}: {e}"))?;
+                if parsed <= 0 {
+                    return Err(format!(
+                        "invalid POD_SSH_EXTEND_CAP_MINUTES {v:?}: must be > 0"
+                    ));
+                }
+                Ok(parsed)
             })
             .transpose()?;
         let external_nodes_json = get("SSH_EXTERNAL_NODES_JSON").filter(|s| !s.trim().is_empty());
+        if let Some(ref raw) = external_nodes_json {
+            StaticExternalNodePolicy::from_json(raw)
+                .map_err(|e| format!("invalid SSH_EXTERNAL_NODES_JSON: {e}"))?;
+        }
+        let socket_lock_timeout = match get("SOCKET_LOCK_TIMEOUT") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "SOCKET_LOCK_TIMEOUT")?,
+            _ => DEFAULT_SOCKET_LOCK_TIMEOUT,
+        };
+        let drain_timeout = match get("DRAIN_TIMEOUT") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_TIMEOUT")?,
+            _ => DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        };
         Ok(Self {
             socket: PathBuf::from(sock),
             ca_key_file: PathBuf::from(ca_path),
             nodes,
             max_minutes,
             external_nodes_json,
+            socket_lock_timeout,
+            drain_timeout,
         })
     }
 }
@@ -126,8 +307,15 @@ async fn run_ssh_signer_with_config(
     if let Some(parent) = cfg.socket.parent() {
         prepare_signer_dir(parent)?;
     }
-    let listener = bind_unix_socket(&cfg.socket)?;
-    serve_unix_router(listener, signer.router(), shutdown_watch()).await
+    let (listener, _socket_lock) =
+        bind_unix_socket_with_lock(&cfg.socket, cfg.socket_lock_timeout)?;
+    serve_unix_router_with_drain_timeout(
+        listener,
+        signer.router(),
+        shutdown_watch(),
+        cfg.drain_timeout,
+    )
+    .await
 }
 
 /// Dispatches built-in CLI subcommands (`approval-reader-probe`, `ssh-signer-health`).

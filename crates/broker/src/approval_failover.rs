@@ -246,6 +246,40 @@ impl ApprovalFailover {
         }
     }
 
+    /// Startup self-test verifying configured reader credentials and probing each
+    /// configured approval reader's `/healthz` endpoint.
+    pub async fn self_test(&self) -> Result<(), String> {
+        let token = self.read_reader_token().await?;
+        let mut nodes: Vec<&String> = self.readers.keys().collect();
+        nodes.sort();
+        for node in nodes {
+            let base = &self.readers[node];
+            let mut parsed = url::Url::parse(base).map_err(|e| {
+                format!("approval reader self-test for node {node:?}: invalid url {base:?}: {e}")
+            })?;
+            parsed.set_path("/healthz");
+            parsed.set_query(None);
+            let mut req = self.http.get(parsed.as_str());
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await.map_err(|e| {
+                format!(
+                    "approval reader self-test for node {node:?} ({}): {e}",
+                    parsed.as_str()
+                )
+            })?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "approval reader self-test for node {node:?} ({}) returned HTTP {}",
+                    parsed.as_str(),
+                    resp.status().as_u16()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Reads answers directly from a node's approval reader (`GET /approvals?thread=...&since=...`).
     pub async fn read_from_reader(
         &self,

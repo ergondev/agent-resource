@@ -499,6 +499,14 @@ impl McpToolCall {
 
     /// Returns the full normalized target set that MUST be authorized by ACL.
     pub fn targets(&self) -> Vec<String> {
+        self.targets_with_known_access_kinds(&[])
+    }
+
+    /// Returns the full normalized target set for ACL authorization, canonicalizing
+    /// a bare `access_status` `target` matching a known access kind name (e.g.
+    /// `{"target": "db-read"}`) to `"db-read/*"` so bare-target `Deny` rules
+    /// block it consistently with `{"kind": "db-read"}` and `{"target": "db-read/*"}`.
+    pub fn targets_with_known_access_kinds(&self, known_kinds: &[String]) -> Vec<String> {
         match self {
             Self::ResourceSelf(a) => a.target.iter().cloned().collect(),
             Self::ResourceRaise(a) => a.target.iter().cloned().collect(),
@@ -509,7 +517,13 @@ impl McpToolCall {
             Self::AccessStatus(a) => match (&a.kind, &a.target) {
                 (Some(k), Some(t)) => vec![format!("{k}/{t}")],
                 (Some(k), None) => vec![format!("{k}/*")],
-                (None, Some(t)) => vec![t.clone()],
+                (None, Some(t)) => {
+                    if !t.contains('/') && known_kinds.iter().any(|k| k == t) {
+                        vec![format!("{t}/*")]
+                    } else {
+                        vec![t.clone()]
+                    }
+                }
                 (None, None) => Vec::new(),
             },
             Self::AccessGrant(a) => vec![format!("{}/{}", a.kind, a.target)],
@@ -540,12 +554,19 @@ impl McpToolCall {
     /// `target_count` so decoy targets cannot silently hide sensitive targets
     /// beyond the truncation window.
     pub fn audit_target_meta(&self) -> (Option<String>, Option<usize>, Option<String>) {
-        let t = self.targets();
-        if t.is_empty() {
+        Self::audit_target_meta_for(&self.targets())
+    }
+
+    /// Computes `(target_summary, target_count, target_digest)` for a pre-normalized
+    /// target list.
+    pub fn audit_target_meta_for(
+        targets: &[String],
+    ) -> (Option<String>, Option<usize>, Option<String>) {
+        if targets.is_empty() {
             return (None, None, None);
         }
-        let count = t.len();
-        let joined = t.join(",");
+        let count = targets.len();
+        let joined = targets.join(",");
         let digest = if joined.chars().count() > MAX_AUDIT_FIELD_LEN {
             let sum = Sha256::digest(joined.as_bytes());
             Some(format!("sha256:{}", &hex::encode(sum)[..16]))
@@ -894,6 +915,13 @@ impl McpToolExecutionOutput {
 #[async_trait]
 pub trait McpToolExecutor: Send + Sync {
     async fn execute(&self, ctx: &McpCallContext, call: McpToolCall) -> McpToolExecutionOutput;
+
+    /// Optional list of known access kind names used to canonicalize bare
+    /// `access_status` targets (e.g. `{"target": "db-read"}` -> `"db-read/*"`)
+    /// prior to ACL evaluation.
+    fn known_access_kinds(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Configuration and runtime dependencies for the stateless Streamable HTTP MCP server.
@@ -918,6 +946,9 @@ pub struct McpServerState {
     /// if left empty, `X-Forwarded-For` is ignored and all clients arriving via
     /// the proxy share the proxy's peer IP rate-limit bucket.
     pub trusted_proxies: Vec<IpCidr>,
+    /// Additional known access kind names used to canonicalize bare
+    /// `access_status` `target` filters into `<kind>/*` before ACL evaluation.
+    pub known_access_kinds: Vec<String>,
     pub max_body_bytes: usize,
 }
 
@@ -952,6 +983,7 @@ impl McpServerState {
             allow_any_host: false,
             allowed_origins: Vec::new(),
             trusted_proxies: Vec::new(),
+            known_access_kinds: Vec::new(),
             max_body_bytes: DEFAULT_MCP_MAX_BODY_BYTES,
         }
     }
@@ -1010,6 +1042,11 @@ impl McpServerState {
     /// can lock out other clients behind the same proxy.
     pub fn with_trusted_proxies(mut self, trusted_proxies: Vec<IpCidr>) -> Self {
         self.trusted_proxies = trusted_proxies;
+        self
+    }
+
+    pub fn with_known_access_kinds(mut self, kinds: Vec<String>) -> Self {
+        self.known_access_kinds = kinds;
         self
     }
 
@@ -1422,19 +1459,17 @@ fn unauth_bucket_key(
     format_peer_bucket(peer)
 }
 
-fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> Response {
-    let (status, code, client_msg, audit_reason) = match err {
+fn auth_error_response_without_audit(err: McpAuthError) -> Response {
+    let (status, code, client_msg) = match err {
         McpAuthError::MissingToken => (
             StatusCode::UNAUTHORIZED,
             "missing_token",
             "authentication required",
-            "missing_token",
         ),
         McpAuthError::InvalidToken | McpAuthError::DuplicateToken => (
             StatusCode::UNAUTHORIZED,
             "invalid_token",
             "invalid credentials",
-            "invalid_token",
         ),
         McpAuthError::InvalidPrincipal(detail) => {
             eprintln!("mcp auth invalid principal: {detail}");
@@ -1442,7 +1477,6 @@ fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> 
                 StatusCode::UNAUTHORIZED,
                 "invalid_principal",
                 "invalid credentials",
-                "invalid_principal",
             )
         }
         McpAuthError::Backend(detail) => {
@@ -1451,13 +1485,22 @@ fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> 
                 StatusCode::SERVICE_UNAVAILABLE,
                 "auth_backend_error",
                 "authentication service unavailable",
-                "auth_backend_error",
             )
         }
     };
+    http_error(status, code, client_msg)
+}
+
+fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> Response {
+    let audit_reason = match &err {
+        McpAuthError::MissingToken => "missing_token",
+        McpAuthError::InvalidToken | McpAuthError::DuplicateToken => "invalid_token",
+        McpAuthError::InvalidPrincipal(_) => "invalid_principal",
+        McpAuthError::Backend(_) => "auth_backend_error",
+    };
     st.audit
         .emit(McpAuditEvent::auth_denied(method, audit_reason));
-    http_error(status, code, client_msg)
+    auth_error_response_without_audit(err)
 }
 
 async fn authenticate_and_rate_limit(
@@ -1488,24 +1531,44 @@ async fn authenticate_and_rate_limit(
             ));
         }
     };
-    let principal = match st.authenticator.authenticate(headers).await {
-        Ok(p) => match p.validate() {
-            Ok(()) => {
-                drop(permit);
-                p
-            }
-            Err(detail) => {
-                permit.record_failure();
-                return Err(auth_error_response(
-                    st,
-                    method,
-                    McpAuthError::InvalidPrincipal(detail),
-                ));
-            }
-        },
-        Err(err) => {
-            permit.record_failure();
-            return Err(auth_error_response(st, method, err));
+    // Run authentication and permit settlement inside a spawned task so an
+    // HTTP client disconnect mid-authentication cannot drop the failure record
+    // from the rate-limit window or skip the auth_denied audit event.
+    let authenticator = st.authenticator.clone();
+    let audit = st.audit.clone();
+    let headers_owned = headers.clone();
+    let method_owned = method.to_string();
+    let auth_handle = tokio::spawn(async move {
+        let outcome = match authenticator.authenticate(&headers_owned).await {
+            Ok(p) => match p.validate() {
+                Ok(()) => {
+                    drop(permit);
+                    return Ok(p);
+                }
+                Err(detail) => McpAuthError::InvalidPrincipal(detail),
+            },
+            Err(err) => err,
+        };
+        permit.record_failure();
+        let audit_reason = match &outcome {
+            McpAuthError::MissingToken => "missing_token",
+            McpAuthError::InvalidToken | McpAuthError::DuplicateToken => "invalid_token",
+            McpAuthError::InvalidPrincipal(_) => "invalid_principal",
+            McpAuthError::Backend(_) => "auth_backend_error",
+        };
+        audit.emit(McpAuditEvent::auth_denied(&method_owned, audit_reason));
+        Err(outcome)
+    });
+
+    let principal = match auth_handle.await {
+        Ok(Ok(p)) => p,
+        Ok(Err(err)) => return Err(auth_error_response_without_audit(err)),
+        Err(_) => {
+            return Err(auth_error_response(
+                st,
+                method,
+                McpAuthError::Backend("authentication task panicked".to_string()),
+            ));
         }
     };
     if let Err(limit_err) = st.rate_limiter.check(&principal) {
@@ -1725,8 +1788,11 @@ async fn handle_mcp_post(
                 }
             };
 
-            let targets = call.targets();
-            let (audit_target, audit_target_count, audit_target_digest) = call.audit_target_meta();
+            let mut known_kinds = st.known_access_kinds.clone();
+            known_kinds.extend(st.executor.known_access_kinds());
+            let targets = call.targets_with_known_access_kinds(&known_kinds);
+            let (audit_target, audit_target_count, audit_target_digest) =
+                McpToolCall::audit_target_meta_for(&targets);
 
             // Stricter rate limit bucket for mutating tools.
             if call.is_mutating()

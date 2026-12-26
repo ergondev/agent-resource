@@ -26,6 +26,10 @@ use agent_resource_core::procgroups::ProcAccounting;
 use agent_resource_core::proctree::ProcTree;
 
 use crate::approval_reader::shutdown_signal;
+use crate::{
+    DEFAULT_GRACEFUL_DRAIN_TIMEOUT, parse_env_bool, parse_env_duration, serve_with_graceful_drain,
+    wait_for_shutdown,
+};
 
 const PROC_TICK_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -60,13 +64,18 @@ struct CollectorApiState<'a> {
 pub fn collector_router(state: CollectorState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
+        .route("/readyz", get(handle_readyz))
         .route("/metrics", get(handle_metrics))
         .route("/api/state", get(handle_api_state))
         .with_state(state)
 }
 
-async fn handle_healthz(State(state): State<CollectorState>) -> Response {
-    if state.draining.load(Ordering::Relaxed) {
+async fn handle_healthz() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn handle_readyz(State(state): State<CollectorState>) -> Response {
+    if state.draining.load(Ordering::SeqCst) {
         return (StatusCode::SERVICE_UNAVAILABLE, "draining\n").into_response();
     }
     StatusCode::NO_CONTENT.into_response()
@@ -219,124 +228,196 @@ impl CollectorSampler {
     }
 }
 
-fn parse_duration_secs(raw: &str, default_secs: u64) -> Duration {
-    let s = raw.trim();
-    if let Some(v) = s.strip_suffix('s')
-        && let Ok(n) = v.parse::<u64>()
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectorConfig {
+    pub cgroup_root: PathBuf,
+    pub proc_root: PathBuf,
+    pub meminfo: PathBuf,
+    pub node: String,
+    pub pods_slice: String,
+    pub interval: Duration,
+    pub listen_addr: SocketAddr,
+    pub drain_timeout: Duration,
+    pub enforce_pod_memory_high: bool,
+    pub soft_overhead: SoftOverheadPolicy,
+    pub node_host_ip: Option<String>,
+    pub token_file: PathBuf,
+    pub ca_file: PathBuf,
+    pub kubelet_stats_port: u16,
+    pub kubelet_stats_max_age: Duration,
+    pub kubelet_stats_timeout: Duration,
+}
+
+impl CollectorConfig {
+    pub fn from_env<F>(get: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
     {
-        return Duration::from_secs(n.max(1));
+        let cgroup_root = PathBuf::from(
+            get("CGROUP_ROOT")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/sys/fs/cgroup".to_string()),
+        );
+        let proc_root = PathBuf::from(
+            get("PROC_ROOT")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/proc".to_string()),
+        );
+        let meminfo = get("MEMINFO")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| proc_root.join("meminfo"));
+        let node = get("NODE_NAME")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let pods_slice = get("PODS_CGROUP").unwrap_or_default();
+        let interval = match get("SAMPLE_INTERVAL") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "SAMPLE_INTERVAL")?,
+            _ => Duration::from_secs(10),
+        };
+        let listen_raw = get("LISTEN")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| ":8080".into());
+        let listen_addr: SocketAddr =
+            parse_listen_addr(&listen_raw).map_err(|e| format!("invalid LISTEN address: {e}"))?;
+        let drain_timeout = match get("DRAIN_TIMEOUT") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_TIMEOUT")?,
+            _ => DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        };
+        let enforce_pod_memory_high = match get("ENFORCE_POD_MEMORY_HIGH") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_bool(&raw, "ENFORCE_POD_MEMORY_HIGH")?,
+            _ => false,
+        };
+        let soft_overhead = SoftOverheadPolicy::from_env(&get)?;
+        let node_host_ip = get("NODE_HOST_IP")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let token_file = PathBuf::from(
+            get("KUBERNETES_SERVICE_ACCOUNT_TOKEN")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/var/run/secrets/kubernetes.io/serviceaccount/token".into()),
+        );
+        let ca_file = get("KUBERNETES_SERVICE_ACCOUNT_CA")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| service_account_ca(&token_file));
+        let kubelet_stats_port = match get("KUBELET_STATS_PORT") {
+            Some(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<u16>()
+                .map_err(|e| format!("invalid KUBELET_STATS_PORT {raw:?}: {e}"))?,
+            _ => 10250,
+        };
+        if kubelet_stats_port == 0 {
+            return Err("invalid KUBELET_STATS_PORT: must be > 0".to_string());
+        }
+        let kubelet_stats_max_age = match get("KUBELET_STATS_MAX_AGE") {
+            Some(raw) if !raw.trim().is_empty() => {
+                parse_env_duration(&raw, "KUBELET_STATS_MAX_AGE")?
+            }
+            _ => Duration::from_secs(120),
+        };
+        let kubelet_stats_timeout = match get("KUBELET_STATS_TIMEOUT") {
+            Some(raw) if !raw.trim().is_empty() => {
+                parse_env_duration(&raw, "KUBELET_STATS_TIMEOUT")?
+            }
+            _ => Duration::from_secs(8),
+        };
+        Ok(Self {
+            cgroup_root,
+            proc_root,
+            meminfo,
+            node,
+            pods_slice,
+            interval,
+            listen_addr,
+            drain_timeout,
+            enforce_pod_memory_high,
+            soft_overhead,
+            node_host_ip,
+            token_file,
+            ca_file,
+            kubelet_stats_port,
+            kubelet_stats_max_age,
+            kubelet_stats_timeout,
+        })
     }
-    if let Some(v) = s.strip_suffix('m')
-        && let Ok(n) = v.parse::<u64>()
-    {
-        return Duration::from_secs((n * 60).max(1));
-    }
-    if let Ok(n) = s.parse::<u64>() {
-        return Duration::from_secs(n.max(1));
-    }
-    Duration::from_secs(default_secs)
 }
 
 /// Entrypoint for `AGENT_TIER=collector`.
 pub async fn run_collector() -> Result<(), String> {
-    let cgroup_root = PathBuf::from(
-        std::env::var("CGROUP_ROOT").unwrap_or_else(|_| "/sys/fs/cgroup".to_string()),
-    );
-    let proc_root =
-        PathBuf::from(std::env::var("PROC_ROOT").unwrap_or_else(|_| "/proc".to_string()));
-    let meminfo = std::env::var("MEMINFO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| proc_root.join("meminfo"));
-    let node = std::env::var("NODE_NAME").unwrap_or_else(|_| "unknown".to_string());
-    let pods_slice = std::env::var("PODS_CGROUP").unwrap_or_default();
-    let interval = parse_duration_secs(
-        &std::env::var("SAMPLE_INTERVAL").unwrap_or_else(|_| "10s".to_string()),
-        10,
-    );
-
-    let pod_storage = match std::env::var("NODE_HOST_IP") {
-        Ok(host_ip) if !host_ip.is_empty() => {
-            let token_file = PathBuf::from(
-                std::env::var("KUBERNETES_SERVICE_ACCOUNT_TOKEN").unwrap_or_else(|_| {
-                    "/var/run/secrets/kubernetes.io/serviceaccount/token".into()
-                }),
-            );
-            let ca_file = std::env::var("KUBERNETES_SERVICE_ACCOUNT_CA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| service_account_ca(&token_file));
-            let port = std::env::var("KUBELET_STATS_PORT").unwrap_or_else(|_| "10250".into());
-            let max_age = parse_duration_secs(
-                &std::env::var("KUBELET_STATS_MAX_AGE").unwrap_or_else(|_| "2m".into()),
-                120,
-            );
-            let timeout = parse_duration_secs(
-                &std::env::var("KUBELET_STATS_TIMEOUT").unwrap_or_else(|_| "8s".into()),
-                8,
-            );
+    let cfg = CollectorConfig::from_env(|k| std::env::var(k).ok())?;
+    let port_str = cfg.kubelet_stats_port.to_string();
+    let pod_storage = match cfg.node_host_ip.as_deref() {
+        Some(host_ip) => Some(Arc::new(
             PodStorageCollector::new(
-                &node, &host_ip, &port, token_file, &ca_file, max_age, timeout,
+                &cfg.node,
+                host_ip,
+                &port_str,
+                cfg.token_file,
+                &cfg.ca_file,
+                cfg.kubelet_stats_max_age,
+                cfg.kubelet_stats_timeout,
             )
-            .ok()
-            .map(Arc::new)
-        }
-        _ => None,
+            .map_err(|e| format!("pod storage collector: {e}"))?,
+        )),
+        None => None,
     };
 
-    let enforce_pod_memory_high = std::env::var("ENFORCE_POD_MEMORY_HIGH")
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false);
-    let soft_overhead = SoftOverheadPolicy::from_env(|k| std::env::var(k).ok())?;
-
     let mut sampler = CollectorSampler::new(
-        node,
-        cgroup_root,
-        proc_root,
-        meminfo,
-        pods_slice,
+        cfg.node,
+        cfg.cgroup_root,
+        cfg.proc_root,
+        cfg.meminfo,
+        cfg.pods_slice,
         Vec::new(),
         pod_storage,
     );
-    sampler.enforce_pod_memory_high = enforce_pod_memory_high;
-    sampler.soft_overhead = soft_overhead;
+    sampler.enforce_pod_memory_high = cfg.enforce_pod_memory_high;
+    sampler.soft_overhead = cfg.soft_overhead;
 
     let initial = sampler.sample(SystemTime::now()).await;
     let snapshot = Arc::new(RwLock::new(initial));
     let draining = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let snap_bg = snapshot.clone();
-    let drain_bg = draining.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
+    let mut bg_shutdown_rx = shutdown_rx.clone();
+    let sampler_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(cfg.interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
-        while !drain_bg.load(Ordering::Relaxed) {
-            ticker.tick().await;
-            let next = sampler.sample(SystemTime::now()).await;
-            *snap_bg.write().await = next;
+        loop {
+            tokio::select! {
+                _ = wait_for_shutdown(&mut bg_shutdown_rx) => break,
+                _ = ticker.tick() => {
+                    let next = sampler.sample(SystemTime::now()).await;
+                    *snap_bg.write().await = next;
+                }
+            }
         }
     });
 
-    let listen_raw = std::env::var("LISTEN").unwrap_or_else(|_| ":8080".into());
-    let listen_addr: SocketAddr =
-        parse_listen_addr(&listen_raw).map_err(|e| format!("invalid LISTEN address: {e}"))?;
-    let listener = TcpListener::bind(listen_addr)
+    let listener = TcpListener::bind(cfg.listen_addr)
         .await
         .map_err(|e| e.to_string())?;
     let app = collector_router(CollectorState {
         snapshot,
         draining: draining.clone(),
     });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            draining.store(true, Ordering::Relaxed);
-        })
+    let drain_flag = draining.clone();
+    let tx_signal = shutdown_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        drain_flag.store(true, Ordering::SeqCst);
+        let _ = tx_signal.send(true);
+    });
+    let res = serve_with_graceful_drain(listener, app, draining, shutdown_rx, cfg.drain_timeout)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("serve collector: {e}"));
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(cfg.drain_timeout, sampler_handle).await;
+    res
 }
 
 #[cfg(test)]
@@ -470,5 +551,68 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(written_high, 8 * gib);
+    }
+
+    #[test]
+    fn collector_config_fails_fast_on_malformed_env() {
+        let env_of = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+
+        assert!(CollectorConfig::from_env(env_of(&[])).is_ok());
+        assert!(CollectorConfig::from_env(env_of(&[("SAMPLE_INTERVAL", "bad")])).is_err());
+        assert!(CollectorConfig::from_env(env_of(&[("SAMPLE_INTERVAL", "0s")])).is_err());
+        assert!(
+            CollectorConfig::from_env(env_of(&[("ENFORCE_POD_MEMORY_HIGH", "maybe")])).is_err()
+        );
+        assert!(CollectorConfig::from_env(env_of(&[("KUBELET_STATS_PORT", "0")])).is_err());
+        assert!(CollectorConfig::from_env(env_of(&[("DRAIN_TIMEOUT", "0s")])).is_err());
+    }
+
+    #[tokio::test]
+    async fn collector_readyz_flips_503_on_drain_while_healthz_stays_204() {
+        let draining = Arc::new(AtomicBool::new(false));
+        let state = CollectorState {
+            snapshot: Arc::new(RwLock::new(Snapshot::default())),
+            draining: draining.clone(),
+        };
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, collector_router(state)).await;
+        });
+        let client = reqwest::Client::new();
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/readyz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        draining.store(true, Ordering::SeqCst);
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/readyz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
     }
 }

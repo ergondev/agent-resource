@@ -5,6 +5,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Default bounded timeout for acquiring a daemon state/socket `flock` (5 seconds).
+pub const DEFAULT_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Exclusive non-blocking `flock` on a file in the state folder.
 ///
@@ -63,6 +68,36 @@ impl StateLock {
         Ok(true)
     }
 
+    /// Acquires the exclusive `flock`, retrying with a short backoff up to `timeout`.
+    ///
+    /// Returns `Err(io::ErrorKind::TimedOut)` if another holder keeps the lock beyond
+    /// `timeout` rather than hanging indefinitely.
+    pub fn acquire_with_timeout(&self, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.try_acquire()? {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out after {:?} waiting for lock {}",
+                        timeout,
+                        self.path.display()
+                    ),
+                ));
+            }
+            std::thread::sleep(LOCK_POLL_INTERVAL.min(deadline - now));
+        }
+    }
+
+    /// Acquires the exclusive `flock` using [`DEFAULT_LOCK_ACQUIRE_TIMEOUT`] (5 seconds).
+    pub fn acquire_default_timeout(&self) -> io::Result<()> {
+        self.acquire_with_timeout(DEFAULT_LOCK_ACQUIRE_TIMEOUT)
+    }
+
     /// Releases the lock so another pod can take it on its next tick.
     pub fn release(&self) {
         if self.held.swap(false, Ordering::AcqRel) {
@@ -108,5 +143,34 @@ mod tests {
         assert!(!a.held());
         assert!(b.try_acquire().unwrap());
         assert!(b.held());
+    }
+
+    #[test]
+    fn flock_acquire_with_timeout_fails_bounded_and_succeeds_after_release() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(".lock");
+        let a = StateLock::new(&path);
+        let b = StateLock::new(&path);
+
+        assert!(a.try_acquire().unwrap());
+        let start = Instant::now();
+        let err = b
+            .acquire_with_timeout(Duration::from_millis(80))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= Duration::from_millis(70));
+        assert!(!b.held());
+
+        // Releasing from another thread lets `acquire_with_timeout` succeed promptly.
+        let path_for_thread = path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(a);
+            let _ = path_for_thread;
+        });
+        b.acquire_with_timeout(Duration::from_secs(2))
+            .expect("lock should acquire once holder drops");
+        assert!(b.held());
+        handle.join().unwrap();
     }
 }
