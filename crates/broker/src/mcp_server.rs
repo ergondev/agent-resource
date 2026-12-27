@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use agent_resource_core::project_access::{
+    PROJECT_ACCESS_SCHEMA_VERSION, ProjectAccessOperation, ProjectAccessRequestV1,
+    ProjectResourceKind,
+};
 use agent_resource_core::resource_seal::{
     MAX_SCOPE_REASON_LEN, ResourceBudget, ResourceScope, validate_scope_text,
 };
@@ -79,6 +83,7 @@ pub const MCP_TOOL_CATALOG: &[&str] = &[
     "scope_status",
     "scope_seal",
     "scope_extend",
+    "resource_project_access_evaluate",
 ];
 
 /// Strict typed arguments for `resource_self`.
@@ -278,6 +283,22 @@ pub struct ScopeExtendArgs {
     pub request_id: Option<String>,
 }
 
+/// Strict typed arguments for `resource_project_access_evaluate`.
+///
+/// Intentionally omits `project_id`: the broker derives caller project identity
+/// strictly from verified pod/caller credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceProjectAccessEvaluateArgs {
+    #[serde(default)]
+    pub schema_version: Option<u32>,
+    pub kind: ProjectResourceKind,
+    pub resource_id: String,
+    pub operation: ProjectAccessOperation,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// Typed, normalized MCP tool invocation passed to [`McpToolExecutor`].
 ///
 /// Raw unvalidated JSON never reaches executor implementations.
@@ -298,6 +319,7 @@ pub enum McpToolCall {
     ScopeStatus(ScopeStatusArgs),
     ScopeSeal(ScopeSealArgs),
     ScopeExtend(ScopeExtendArgs),
+    ResourceProjectAccessEvaluate(ResourceProjectAccessEvaluateArgs),
 }
 
 /// Error returned when parsing and normalizing a tool call's arguments.
@@ -593,6 +615,25 @@ impl McpToolCall {
                 args.request_id = normalize_optional_str(args.request_id);
                 Ok(Self::ScopeExtend(args))
             }
+            "resource_project_access_evaluate" => {
+                let mut args: ResourceProjectAccessEvaluateArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                // I1: Do not trim resource_id or reason; reject untrimmed values consistently with REST.
+                let req = ProjectAccessRequestV1 {
+                    schema_version: args.schema_version.unwrap_or(PROJECT_ACCESS_SCHEMA_VERSION),
+                    kind: args.kind,
+                    resource_id: args.resource_id.clone(),
+                    operation: args.operation,
+                    reason: args.reason.clone(),
+                };
+                req.validate().map_err(|e| {
+                    McpToolParseError::InvalidParams(format!(
+                        "invalid arguments for resource_project_access_evaluate: {e}"
+                    ))
+                })?;
+                args.schema_version = Some(req.schema_version);
+                Ok(Self::ResourceProjectAccessEvaluate(args))
+            }
             other => Err(McpToolParseError::UnknownTool(other.to_string())),
         }
     }
@@ -615,6 +656,7 @@ impl McpToolCall {
             Self::ScopeStatus(_) => "scope_status",
             Self::ScopeSeal(_) => "scope_seal",
             Self::ScopeExtend(_) => "scope_extend",
+            Self::ResourceProjectAccessEvaluate(_) => "resource_project_access_evaluate",
         }
     }
 
@@ -674,6 +716,7 @@ impl McpToolCall {
             Self::ScopeStatus(a) => a.scope.iter().cloned().collect(),
             Self::ScopeSeal(a) => vec![a.scope.clone()],
             Self::ScopeExtend(a) => vec![a.scope.clone()],
+            Self::ResourceProjectAccessEvaluate(a) => vec![a.resource_id.clone()],
         }
     }
 
@@ -1007,6 +1050,23 @@ pub fn standard_tool_definitions() -> Vec<McpToolDefinition> {
                     "request_id": { "type": "string", "description": "Optional idempotency request identifier." }
                 },
                 "required": ["scope", "requested", "reason"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDefinition {
+            name: "resource_project_access_evaluate".to_string(),
+            description: "Evaluate project-access-v1 autonomous read/edit eligibility for a project-owned secret or bucket using verified caller identity."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "schema_version": { "type": "integer", "const": 1, "description": "Contract schema version (defaults to 1)." },
+                    "kind": { "type": "string", "enum": ["secret", "bucket"], "description": "Resource kind." },
+                    "resource_id": { "type": "string", "description": "Secret key or bucket/namespace identifier." },
+                    "operation": { "type": "string", "enum": ["read", "edit", "delete_resource", "admin"], "description": "Requested access operation." },
+                    "reason": { "type": "string", "description": "Optional reason for the access evaluation." }
+                },
+                "required": ["kind", "resource_id", "operation"],
                 "additionalProperties": false
             }),
         },

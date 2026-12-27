@@ -259,6 +259,9 @@ fn minimal_broker_state(kube_base: &str, kube_tok: &std::path::Path) -> BrokerSt
         resource_seals: Arc::new(
             agent_resource_broker::resource_seal::ResourceSealBroker::in_memory(),
         ),
+        project_access: Arc::new(
+            agent_resource_broker::project_access::ProjectAccessEngine::fail_closed_default(),
+        ),
         extra_metrics: None,
         mcp: None,
         expiry_reaper_metrics: Arc::new(super::ExpiryReaperMetrics::default()),
@@ -8649,5 +8652,482 @@ mod secpoc_regressions {
         .await;
         assert_eq!(r.0, StatusCode::OK);
         assert_eq!(r.1["record"]["budget"], json!({"cpu_milli": 1001}));
+    }
+}
+
+#[cfg(test)]
+mod project_access_route_tests {
+    use super::*;
+    use crate::broker_server::BrokerMcpExecutor;
+    use agent_resource_broker::mcp_acl::{
+        McpAclEffect, McpAclPolicy, McpAclRule, McpAuditEvent, McpAuditSink, McpPrincipal,
+        StaticBearerAuthenticator, TrustZone,
+    };
+    use agent_resource_broker::mcp_server::McpServerState;
+    use agent_resource_broker::project_access::{
+        InMemoryProjectResourceRegistry, ProjectAccessAuditEvent, ProjectAccessAuditSink,
+        ProjectAccessEngine,
+    };
+    use agent_resource_core::project_access::{
+        ProjectAccessPolicy, ProjectResourceDescriptor, ProjectResourceKind,
+        ResourceOwnershipScope, ResourceSensitivity,
+    };
+    use std::net::SocketAddr;
+
+    #[derive(Default)]
+    struct RecordingAccessAudit {
+        events: Arc<std::sync::Mutex<Vec<ProjectAccessAuditEvent>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectAccessAuditSink for RecordingAccessAudit {
+        async fn record(&self, event: &ProjectAccessAuditEvent) {
+            self.events.lock().unwrap().push(event.clone());
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingMcpAudit {
+        events: Arc<std::sync::Mutex<Vec<McpAuditEvent>>>,
+    }
+
+    impl McpAuditSink for RecordingMcpAudit {
+        fn emit(&self, event: McpAuditEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    fn test_engine_with_audit() -> (Arc<ProjectAccessEngine>, Arc<RecordingAccessAudit>) {
+        let registry = Arc::new(InMemoryProjectResourceRegistry::new());
+        registry
+            .insert(ProjectResourceDescriptor {
+                kind: ProjectResourceKind::Secret,
+                resource_id: "alpha_api_key".to_string(),
+                owner_project_id: Some("alpha".to_string()),
+                scope: ResourceOwnershipScope::ProjectOwned,
+                sensitivity: ResourceSensitivity::Standard,
+                high_risk_tags: Vec::new(),
+                require_approval: false,
+                namespace_path: Some("projects/alpha".to_string()),
+            })
+            .unwrap();
+        registry
+            .insert(ProjectResourceDescriptor {
+                kind: ProjectResourceKind::Secret,
+                resource_id: "beta_api_key".to_string(),
+                owner_project_id: Some("beta".to_string()),
+                scope: ResourceOwnershipScope::ProjectOwned,
+                sensitivity: ResourceSensitivity::Standard,
+                high_risk_tags: Vec::new(),
+                require_approval: false,
+                namespace_path: Some("projects/beta".to_string()),
+            })
+            .unwrap();
+        let audit = Arc::new(RecordingAccessAudit::default());
+        let engine = Arc::new(ProjectAccessEngine::new(
+            registry,
+            audit.clone(),
+            ProjectAccessPolicy::default(),
+        ));
+        (engine, audit)
+    }
+
+    async fn serve_with_annotations_and_audit(
+        annotations: HashMap<String, String>,
+        engine: Arc<ProjectAccessEngine>,
+        principal: McpPrincipal,
+        mcp_audit: Arc<RecordingMcpAudit>,
+    ) -> (SocketAddr, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let kube_tok = dir.path().join("kube-tok");
+        std::fs::write(&kube_tok, "kube-token").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(annotations))).await;
+        let mut state = minimal_broker_state(&kube, &kube_tok);
+        state.project_access = engine;
+
+        let auth = StaticBearerAuthenticator::new()
+            .with_token("pod-token", principal.clone())
+            .unwrap();
+        let acl = McpAclPolicy::try_new(vec![McpAclRule {
+            id: Some("allow-project-access-eval".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![principal.trust_zone],
+            orgs: vec![principal.org.clone()],
+            workspaces: vec![principal.workspace.clone()],
+            pods: principal.pod.clone().into_iter().collect(),
+            agents: vec![principal.agent.clone()],
+            tools: vec!["resource_project_access_evaluate".to_string()],
+            targets: vec!["*".to_string()],
+        }])
+        .unwrap();
+        let shared = Arc::new(state.clone());
+        let mcp = McpServerState::new(
+            Arc::new(auth),
+            Arc::new(acl),
+            Arc::new(BrokerMcpExecutor::new(shared)),
+        )
+        .with_allow_any_host(true)
+        .with_audit_sink(mcp_audit);
+        state.mcp = Some(mcp);
+
+        let app = broker_router(state);
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+        (addr, kube, dir)
+    }
+
+    #[tokio::test]
+    async fn rest_evaluate_grants_own_project_and_fails_closed_otherwise() {
+        let principal = McpPrincipal {
+            token_id: "tok-pa-1".to_string(),
+            trust_zone: TrustZone::InClusterPod,
+            org: "org-a".to_string(),
+            workspace: "ws-a".to_string(),
+            pod: Some("agent-1".to_string()),
+            agent: "worker".to_string(),
+        };
+        let (engine, audit) = test_engine_with_audit();
+        let (addr, _kube, _dir) = serve_with_annotations_and_audit(
+            HashMap::from([("agent-resource/project".to_string(), "alpha".to_string())]),
+            engine,
+            principal,
+            Arc::new(RecordingMcpAudit::default()),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        // Own project secret edit -> auto_granted.
+        let resp = client
+            .post(format!("http://{addr}/project-access/evaluate"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "schema_version": 1,
+                "kind": "secret",
+                "resource_id": "alpha_api_key",
+                "operation": "edit"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["outcome"], "auto_granted");
+        assert_eq!(body["reason_code"], "project_owned_autonomous");
+        assert_eq!(body["caller_project_id"], "alpha");
+        assert_eq!(body["owner_project_id"], "alpha");
+
+        // Cross-project secret -> requires_approval, owner_project_id redacted in client response.
+        let resp = client
+            .post(format!("http://{addr}/project-access/evaluate"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "schema_version": 1,
+                "kind": "secret",
+                "resource_id": "beta_api_key",
+                "operation": "read"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["outcome"], "requires_approval");
+        assert_eq!(body["reason_code"], "cross_project_access");
+        assert!(body.get("owner_project_id").is_none());
+
+        // Invalid request (leading slash) -> 400 and audited.
+        let resp = client
+            .post(format!("http://{addr}/project-access/evaluate"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "schema_version": 1,
+                "kind": "secret",
+                "resource_id": "/billing_x",
+                "operation": "read"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        {
+            let events = audit.events.lock().unwrap();
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[1].owner_project_id.as_deref(), Some("beta"));
+            assert_eq!(events[2].decision.reason_code, "invalid_request");
+            assert!(!events[2].principal.is_empty());
+        }
+
+        // Injecting project_id in JSON body is rejected by deny_unknown_fields (422).
+        let resp = client
+            .post(format!("http://{addr}/project-access/evaluate"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "schema_version": 1,
+                "kind": "secret",
+                "resource_id": "beta_api_key",
+                "operation": "read",
+                "project_id": "beta"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn rest_evaluate_rejects_unlabelled_and_conflicting_pod_with_403_and_audits() {
+        let principal = McpPrincipal {
+            token_id: "tok-pa-2".to_string(),
+            trust_zone: TrustZone::InClusterPod,
+            org: "org-a".to_string(),
+            workspace: "ws-a".to_string(),
+            pod: Some("agent-1".to_string()),
+            agent: "worker".to_string(),
+        };
+        let (engine, audit) = test_engine_with_audit();
+        let (addr, _kube, _dir) = serve_with_annotations_and_audit(
+            HashMap::new(),
+            engine,
+            principal.clone(),
+            Arc::new(RecordingMcpAudit::default()),
+        )
+        .await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/project-access/evaluate"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "schema_version": 1,
+                "kind": "secret",
+                "resource_id": "alpha_api_key",
+                "operation": "read"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "unbound_caller_project");
+        {
+            let events = audit.events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].decision.reason_code, "unbound_caller_project");
+            assert!(!events[0].principal.is_empty());
+        }
+
+        // L1: Conflicting binding keys fail closed with 403 and are audited.
+        let (engine2, audit2) = test_engine_with_audit();
+        let (addr2, _kube2, _dir2) = serve_with_annotations_and_audit(
+            HashMap::from([
+                ("agent-resource/project".to_string(), "alpha".to_string()),
+                ("agent-resource.io/project".to_string(), "beta".to_string()),
+            ]),
+            engine2,
+            principal,
+            Arc::new(RecordingMcpAudit::default()),
+        )
+        .await;
+        let resp2 = reqwest::Client::new()
+            .post(format!("http://{addr2}/project-access/evaluate"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "schema_version": 1,
+                "kind": "secret",
+                "resource_id": "alpha_api_key",
+                "operation": "read"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+        assert_eq!(audit2.events.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_evaluate_audits_outcome_rejects_untrimmed_and_injected_project_id() {
+        let principal = McpPrincipal {
+            token_id: "tok-pa-3".to_string(),
+            trust_zone: TrustZone::InClusterPod,
+            org: "org-a".to_string(),
+            workspace: "ws-a".to_string(),
+            pod: Some("agent-1".to_string()),
+            agent: "worker".to_string(),
+        };
+        let (engine, audit) = test_engine_with_audit();
+        let mcp_audit = Arc::new(RecordingMcpAudit::default());
+        let (addr, _kube, _dir) = serve_with_annotations_and_audit(
+            HashMap::from([("agent-resource/project".to_string(), "alpha".to_string())]),
+            engine,
+            principal.clone(),
+            mcp_audit.clone(),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        // Allowed call -> auto_granted in both response and MCP audit.
+        let resp = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_project_access_evaluate",
+                    "arguments": {
+                        "kind": "secret",
+                        "resource_id": "alpha_api_key",
+                        "operation": "edit"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["result"]["isError"], false);
+        assert_eq!(
+            body["result"]["structuredContent"]["outcome"],
+            "auto_granted"
+        );
+
+        // Cross-project call -> requires_approval in MCP audit (NOT "executed").
+        let resp = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_project_access_evaluate",
+                    "arguments": {
+                        "kind": "secret",
+                        "resource_id": "beta_api_key",
+                        "operation": "read"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["result"]["structuredContent"]["outcome"],
+            "requires_approval"
+        );
+
+        // I1: Untrimmed resource_id must be rejected with -32602.
+        let resp = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_project_access_evaluate",
+                    "arguments": {
+                        "kind": "secret",
+                        "resource_id": " alpha_api_key ",
+                        "operation": "read"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], -32602);
+
+        // Injected project_id arg is rejected with JSON-RPC invalid params (-32602).
+        let resp = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_project_access_evaluate",
+                    "arguments": {
+                        "kind": "secret",
+                        "resource_id": "beta_api_key",
+                        "operation": "read",
+                        "project_id": "beta"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], -32602);
+
+        {
+            let mcp_events = mcp_audit.events.lock().unwrap();
+            let tool_decisions: Vec<(&str, Option<&str>)> = mcp_events
+                .iter()
+                .filter(|e| e.decision != "allowed" && e.decision != "denied_invalid_params")
+                .map(|e| (e.decision.as_str(), e.reason.as_deref()))
+                .collect();
+            assert!(
+                tool_decisions.contains(&("auto_granted", Some("project_owned_autonomous"))),
+                "missing auto_granted MCP audit event: {mcp_events:?}"
+            );
+            assert!(
+                tool_decisions.contains(&("requires_approval", Some("cross_project_access"))),
+                "missing requires_approval MCP audit event: {mcp_events:?}"
+            );
+        }
+        assert_eq!(audit.events.lock().unwrap().len(), 2);
+
+        // Unbound MCP pod is audited by ProjectAccessEngine.
+        let (engine_u, audit_u) = test_engine_with_audit();
+        let (addr_u, _kube_u, _dir_u) = serve_with_annotations_and_audit(
+            HashMap::new(),
+            engine_u,
+            principal,
+            Arc::new(RecordingMcpAudit::default()),
+        )
+        .await;
+        let resp = client
+            .post(format!("http://{addr_u}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_project_access_evaluate",
+                    "arguments": {
+                        "kind": "secret",
+                        "resource_id": "alpha_api_key",
+                        "operation": "read"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["result"]["isError"], true);
+        let u_events = audit_u.events.lock().unwrap();
+        assert_eq!(u_events.len(), 1);
+        assert_eq!(u_events[0].decision.reason_code, "unbound_caller_project");
+        assert!(!u_events[0].principal.is_empty());
     }
 }
