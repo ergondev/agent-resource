@@ -104,6 +104,8 @@ pub enum XfsRepairError {
         remaining_holders: usize,
         detail: String,
     },
+    #[error("failed to spawn xfs_repair for {device_path:?}: {detail}")]
+    RepairSpawnFailed { device_path: String, detail: String },
     #[error("xfs_repair failed for {device_path:?} (exit={exit_code:?}): {detail}")]
     RepairCommandFailed {
         device_path: String,
@@ -379,13 +381,10 @@ fn run_repair_command_with_timeout(
             });
         }
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| XfsRepairError::RepairCommandFailed {
-            device_path: device_path.to_string(),
-            exit_code: None,
-            detail: e.to_string(),
-        })?;
+    let mut child = cmd.spawn().map_err(|e| XfsRepairError::RepairSpawnFailed {
+        device_path: device_path.to_string(),
+        detail: e.to_string(),
+    })?;
     let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -454,10 +453,9 @@ fn run_repair_command_with_timeout(
                 let drain_timeout = Duration::from_millis(250);
                 let _ = out_rx.recv_timeout(drain_timeout);
                 let _ = err_rx.recv_timeout(drain_timeout);
-                return Err(XfsRepairError::RepairCommandFailed {
+                return Err(XfsRepairError::RepairInterrupted {
                     device_path: device_path.to_string(),
-                    exit_code: None,
-                    detail: e.to_string(),
+                    detail: format!("failed waiting for xfs_repair: {e}"),
                 });
             }
         }
@@ -507,9 +505,8 @@ impl XfsRepairExecutor for LinuxXfsRepairExecutor {
     ) -> Result<XfsRepairCommandResult, XfsRepairError> {
         let binary =
             resolve_repair_binary(self.repair_binary.as_deref(), DEFAULT_XFS_REPAIR_BINARIES)
-                .map_err(|detail| XfsRepairError::RepairCommandFailed {
+                .map_err(|detail| XfsRepairError::RepairSpawnFailed {
                     device_path: device_path.to_string(),
-                    exit_code: None,
                     detail,
                 })?;
         let args = xfs_repair_args(device_path, mode);
@@ -769,6 +766,17 @@ fn kernel_device_matches(
         || canon_basename == Some(kernel_device)
         || spec_device_path == dev_prefixed
         || canonical_device_path == Path::new(&dev_prefixed)
+}
+
+/// Outcome of an XFS journal replay attempt (`mount` -> clean `unmount` -> zero-mounts check).
+enum LogReplayOutcome {
+    /// Mount, clean unmount, and zero-mounts verification all succeeded.
+    ReplayedCleanly,
+    /// `mount` executed and the kernel rejected the filesystem; `-L` may be attempted.
+    KernelRejectedMount,
+    /// Replay aborted for a non-kernel-rejection reason (spawn, timeout, I/O, device, verification,
+    /// or unmount failure); must stop unmounted and drained without `-L`.
+    Aborted(XfsRepairError),
 }
 
 /// Fail-closed end-to-end self-healing orchestrator for XFS corruption events.
@@ -1445,15 +1453,20 @@ where
                 repair_policy.repair_timeout,
             ) {
                 Ok(res) => res,
-                Err(err @ XfsRepairError::RepairTimedOut { .. }) => {
-                    return self.fail_unmounted_and_drained(
+                Err(err @ XfsRepairError::RepairSpawnFailed { .. }) => {
+                    return self.fail_with_recovery(
                         &ctx,
-                        "xfs_repair timed out mid-repair (volume kept unmounted and drained)",
+                        expected_mm,
+                        "xfs_repair failed to spawn before writing",
                         err,
                     );
                 }
                 Err(err) => {
-                    return self.fail_with_recovery(&ctx, expected_mm, "xfs_repair failed", err);
+                    return self.fail_unmounted_and_drained(
+                        &ctx,
+                        "xfs_repair failed mid-repair (volume kept unmounted and drained)",
+                        err,
+                    );
                 }
             };
 
@@ -1486,69 +1499,104 @@ where
                     },
                 );
             } else if first.is_dirty_log() && repair_policy.allow_zero_log {
-                // M2: First try clean log replay via mount -> clean unmount -> normal xfs_repair
-                // before resorting to destructive `-L` (ZeroLog).
-                let replay_succeeded = self.try_log_replay(spec, policy, expected_mm);
+                // M2 / R2-M2: First try clean log replay via mount -> clean unmount -> normal
+                // xfs_repair. Allow destructive `-L` ONLY when `mount` ran and the kernel rejected
+                // the filesystem (or replay succeeded cleanly yet xfs_repair still reports exit 2).
+                match self.try_log_replay(spec, policy, expected_mm, canonical_device_str) {
+                    LogReplayOutcome::ReplayedCleanly => {
+                        let res = match self.executor.run_repair(
+                            canonical_device_str,
+                            XfsRepairMode::Repair,
+                            repair_policy.repair_timeout,
+                        ) {
+                            Ok(res) => res,
+                            Err(err @ XfsRepairError::RepairSpawnFailed { .. }) => {
+                                return self.fail_with_recovery(
+                                    &ctx,
+                                    expected_mm,
+                                    "xfs_repair after log replay failed to spawn before writing",
+                                    err,
+                                );
+                            }
+                            Err(err) => {
+                                return self.fail_unmounted_and_drained(
+                                    &ctx,
+                                    "xfs_repair failed mid-repair after log replay (volume kept unmounted and drained)",
+                                    err,
+                                );
+                            }
+                        };
 
-                let post_replay_result = if replay_succeeded {
-                    match self.executor.run_repair(
-                        canonical_device_str,
-                        XfsRepairMode::Repair,
-                        repair_policy.repair_timeout,
-                    ) {
-                        Ok(res) => Some(res),
-                        Err(err @ XfsRepairError::RepairTimedOut { .. }) => {
+                        if res.was_signaled() {
+                            let detail = format_command_detail(&res);
                             return self.fail_unmounted_and_drained(
                                 &ctx,
-                                "xfs_repair timed out after log replay (volume kept unmounted and drained)",
-                                err,
+                                "xfs_repair terminated by signal after log replay (volume kept unmounted and drained)",
+                                XfsRepairError::RepairInterrupted {
+                                    device_path: canonical_device_str.to_string(),
+                                    detail,
+                                },
                             );
                         }
-                        Err(err) => {
-                            return self.fail_with_recovery(
+                        if res.is_success() {
+                            (
+                                XfsRepairOutcome::Repaired,
+                                "xfs_repair completed cleanly after log replay without -L (exit=0)"
+                                    .to_string(),
+                            )
+                        } else if !res.is_dirty_log() {
+                            let detail = format_command_detail(&res);
+                            return self.fail_unmounted_and_drained(
                                 &ctx,
-                                expected_mm,
-                                "xfs_repair after log replay failed",
-                                err,
+                                "xfs_repair after log replay exited non-zero (volume kept unmounted and drained)",
+                                XfsRepairError::RepairCommandFailed {
+                                    device_path: canonical_device_str.to_string(),
+                                    exit_code: res.exit_code,
+                                    detail,
+                                },
                             );
+                        } else {
+                            // Still dirty after replay -> fall through to ZeroLog.
+                            self.run_zero_log_repair(
+                                &ctx,
+                                canonical_device_str,
+                                expected_mm,
+                                repair_policy.repair_timeout,
+                            )?
                         }
                     }
-                } else {
-                    None
-                };
-
-                if let Some(ref res) = post_replay_result {
-                    if res.was_signaled() {
-                        let detail = format_command_detail(res);
-                        return self.fail_unmounted_and_drained(
-                            &ctx,
-                            "xfs_repair terminated by signal after log replay (volume kept unmounted and drained)",
-                            XfsRepairError::RepairInterrupted {
-                                device_path: canonical_device_str.to_string(),
-                                detail,
-                            },
-                        );
-                    }
-                    if res.is_success() {
-                        (
-                            XfsRepairOutcome::Repaired,
-                            "xfs_repair completed cleanly after log replay without -L (exit=0)"
-                                .to_string(),
-                        )
-                    } else if !res.is_dirty_log() {
-                        let detail = format_command_detail(res);
-                        return self.fail_with_recovery(
-                            &ctx,
-                            expected_mm,
-                            "xfs_repair after log replay exited non-zero",
-                            XfsRepairError::RepairCommandFailed {
-                                device_path: canonical_device_str.to_string(),
-                                exit_code: res.exit_code,
-                                detail,
-                            },
-                        );
-                    } else {
-                        // Still dirty after replay -> fall through to ZeroLog.
+                    LogReplayOutcome::KernelRejectedMount => {
+                        // Kernel rejected replay mount -> verify zero mounts remain before `-L`.
+                        let remaining_after_replay = match self
+                            .mount_inspector
+                            .read_mounts_for_device(expected_mm)
+                        {
+                            Ok(mounts) => mounts,
+                            Err(err) => {
+                                return self.fail_unmounted_and_drained(
+                                    &ctx,
+                                    "mount table inspection failed after log replay mount rejection (volume kept unmounted and drained)",
+                                    XfsRepairError::Mount(err),
+                                );
+                            }
+                        };
+                        if !remaining_after_replay.is_empty() {
+                            let paths: Vec<&str> = remaining_after_replay
+                                .iter()
+                                .map(|m| m.mount_point.as_str())
+                                .collect();
+                            return self.fail_unmounted_and_drained(
+                                &ctx,
+                                "device still mounted after log replay mount rejection (volume kept drained)",
+                                XfsRepairError::DeviceStillMounted {
+                                    device_path: canonical_device_str.to_string(),
+                                    major: expected_mm.0,
+                                    minor: expected_mm.1,
+                                    remaining_mounts: remaining_after_replay.len(),
+                                    detail: format!("still mounted at {}", paths.join(", ")),
+                                },
+                            );
+                        }
                         self.run_zero_log_repair(
                             &ctx,
                             canonical_device_str,
@@ -1556,51 +1604,19 @@ where
                             repair_policy.repair_timeout,
                         )?
                     }
-                } else {
-                    // Replay mount/unmount failed -> verify still zero mounts before `-L`.
-                    let remaining_after_replay = match self
-                        .mount_inspector
-                        .read_mounts_for_device(expected_mm)
-                    {
-                        Ok(mounts) => mounts,
-                        Err(err) => {
-                            return self.fail_unmounted_and_drained(
-                                    &ctx,
-                                    "mount table inspection failed after log replay failure (volume kept unmounted and drained)",
-                                    XfsRepairError::Mount(err),
-                                );
-                        }
-                    };
-                    if !remaining_after_replay.is_empty() {
-                        let paths: Vec<&str> = remaining_after_replay
-                            .iter()
-                            .map(|m| m.mount_point.as_str())
-                            .collect();
+                    LogReplayOutcome::Aborted(err) => {
                         return self.fail_unmounted_and_drained(
                             &ctx,
-                            "device still mounted after failed log replay (volume kept drained)",
-                            XfsRepairError::DeviceStillMounted {
-                                device_path: canonical_device_str.to_string(),
-                                major: expected_mm.0,
-                                minor: expected_mm.1,
-                                remaining_mounts: remaining_after_replay.len(),
-                                detail: format!("still mounted at {}", paths.join(", ")),
-                            },
+                            "log replay aborted without kernel mount rejection; skipping -L (volume kept unmounted and drained)",
+                            err,
                         );
                     }
-                    self.run_zero_log_repair(
-                        &ctx,
-                        canonical_device_str,
-                        expected_mm,
-                        repair_policy.repair_timeout,
-                    )?
                 }
             } else {
                 let detail = format_command_detail(&first);
-                return self.fail_with_recovery(
+                return self.fail_unmounted_and_drained(
                     &ctx,
-                    expected_mm,
-                    "xfs_repair exited non-zero",
+                    "xfs_repair exited non-zero mid-repair (volume kept unmounted and drained)",
                     XfsRepairError::RepairCommandFailed {
                         device_path: canonical_device_str.to_string(),
                         exit_code: first.exit_code,
@@ -1661,37 +1677,52 @@ where
     }
 
     /// Attempts a clean XFS journal replay via `mount_xfs` -> `unmount_xfs(lazy: false, force: false)`.
-    /// Returns `true` iff mount, clean unmount, and zero-remaining-mounts verification all succeed.
+    /// Distinguishes a genuine kernel mount rejection (`MountCommandFailed`) from spawn, timeout,
+    /// device, verification, I/O, or unmount errors so destructive `-L` is never triggered by
+    /// non-filesystem failures.
     fn try_log_replay(
         &self,
         spec: &HostXfsMountSpec,
         policy: &HostMountPolicy,
         expected_mm: (u32, u32),
-    ) -> bool {
-        if self.mount_driver.mount_xfs(spec, policy).is_err() {
-            return false;
+        canonical_device_str: &str,
+    ) -> LogReplayOutcome {
+        match self.mount_driver.mount_xfs(spec, policy) {
+            Ok(_) => {}
+            Err(XfsMountError::MountCommandFailed { .. }) => {
+                return LogReplayOutcome::KernelRejectedMount;
+            }
+            Err(err) => {
+                return LogReplayOutcome::Aborted(XfsRepairError::Mount(err));
+            }
         }
-        if self
-            .mount_driver
-            .unmount_xfs(
-                &spec.host_mount_path,
-                policy,
-                UnmountOptions {
-                    lazy: false,
-                    force: false,
-                },
-            )
-            .is_err()
-        {
-            return false;
+        if let Err(err) = self.mount_driver.unmount_xfs(
+            &spec.host_mount_path,
+            policy,
+            UnmountOptions {
+                lazy: false,
+                force: false,
+            },
+        ) {
+            return LogReplayOutcome::Aborted(XfsRepairError::Mount(err));
         }
-        matches!(
-            self.mount_inspector.read_mounts_for_device(expected_mm),
-            Ok(mounts) if mounts.is_empty()
-        )
+        match self.mount_inspector.read_mounts_for_device(expected_mm) {
+            Ok(mounts) if mounts.is_empty() => LogReplayOutcome::ReplayedCleanly,
+            Ok(mounts) => {
+                let paths: Vec<&str> = mounts.iter().map(|m| m.mount_point.as_str()).collect();
+                LogReplayOutcome::Aborted(XfsRepairError::DeviceStillMounted {
+                    device_path: canonical_device_str.to_string(),
+                    major: expected_mm.0,
+                    minor: expected_mm.1,
+                    remaining_mounts: mounts.len(),
+                    detail: format!("still mounted at {}", paths.join(", ")),
+                })
+            }
+            Err(err) => LogReplayOutcome::Aborted(XfsRepairError::Mount(err)),
+        }
     }
 
-    /// Runs `xfs_repair -L` (`ZeroLog`) and handles timeout/signal/non-zero outcomes.
+    /// Runs `xfs_repair -L` (`ZeroLog`) and handles spawn/timeout/signal/non-zero outcomes.
     fn run_zero_log_repair(
         &self,
         ctx: &RepairEventContext<'_>,
@@ -1705,16 +1736,21 @@ where
                 .run_repair(canonical_device_str, XfsRepairMode::ZeroLog, timeout)
             {
                 Ok(res) => res,
-                Err(err @ XfsRepairError::RepairTimedOut { .. }) => {
-                    self.fail_unmounted_and_drained(
+                Err(err @ XfsRepairError::RepairSpawnFailed { .. }) => {
+                    self.fail_with_recovery(
                         ctx,
-                        "xfs_repair -L timed out mid-repair (volume kept unmounted and drained)",
+                        expected_mm,
+                        "xfs_repair -L failed to spawn before writing",
                         err,
                     )?;
                     unreachable!()
                 }
                 Err(err) => {
-                    self.fail_with_recovery(ctx, expected_mm, "xfs_repair -L failed", err)?;
+                    self.fail_unmounted_and_drained(
+                        ctx,
+                        "xfs_repair -L failed mid-repair (volume kept unmounted and drained)",
+                        err,
+                    )?;
                     unreachable!()
                 }
             };
@@ -1739,10 +1775,9 @@ where
             ))
         } else {
             let detail = format_command_detail(&retry);
-            self.fail_with_recovery(
+            self.fail_unmounted_and_drained(
                 ctx,
-                expected_mm,
-                "xfs_repair -L exited non-zero",
+                "xfs_repair -L exited non-zero mid-repair (volume kept unmounted and drained)",
                 XfsRepairError::RepairCommandFailed {
                     device_path: canonical_device_str.to_string(),
                     exit_code: retry.exit_code,
@@ -3109,6 +3144,8 @@ mod tests {
         let spec = sample_spec(true);
         let policy = sample_policy();
         let mt = MockMountTable::healthy(&spec);
+        let drainer = MockDrainer::ok(1, 0);
+        let mounter = MockMountDriver::healthy(&spec, mt.clone());
         let exec = MockExecutor::with_responses(vec![Ok(XfsRepairCommandResult {
             exit_code: Some(1),
             stdout: "dirty log: use the -L option".to_string(),
@@ -3117,8 +3154,8 @@ mod tests {
         })]);
         let orch = XfsSelfHealOrchestrator::new(
             healthy_quorum(),
-            MockDrainer::ok(1, 0),
-            MockMountDriver::healthy(&spec, mt.clone()),
+            drainer.clone(),
+            mounter.clone(),
             mt,
             MockDeviceInspector::for_spec(&spec),
             exec.clone(),
@@ -3146,6 +3183,228 @@ mod tests {
             *exec.modes_seen.lock().unwrap(),
             vec![XfsRepairMode::Repair]
         );
+        // R2-M1: Exit code 1 mid-repair must NOT remount RW or resume workloads.
+        assert_eq!(*mounter.mount_calls.lock().unwrap(), 0);
+        assert_eq!(drainer.resumed_calls.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn r2_m1_exit_code_1_after_replay_and_after_zero_log_never_remounts_or_resumes() {
+        let spec = sample_spec(true);
+        let policy = sample_policy();
+        let dirty_result = XfsRepairCommandResult {
+            exit_code: Some(2),
+            stdout: "ERROR: The filesystem has valuable metadata changes in a log".to_string(),
+            stderr: String::new(),
+            dirty_log_detected: true,
+        };
+        let exit1_result = XfsRepairCommandResult {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "fatal I/O error in phase 5".to_string(),
+            dirty_log_detected: false,
+        };
+
+        // Case A: Exit code 1 on post-replay repair -> 1 replay mount only, 0 final remount, 0 resume.
+        let mt_a = MockMountTable::healthy(&spec);
+        let drainer_a = MockDrainer::ok(1, 0);
+        let mounter_a = MockMountDriver::healthy(&spec, mt_a.clone());
+        let exec_a =
+            MockExecutor::with_responses(vec![Ok(dirty_result.clone()), Ok(exit1_result.clone())]);
+        let orch_a = XfsSelfHealOrchestrator::new(
+            healthy_quorum(),
+            drainer_a.clone(),
+            mounter_a.clone(),
+            mt_a,
+            MockDeviceInspector::for_spec(&spec),
+            exec_a.clone(),
+            RecordingObserver::default(),
+        );
+        let err_a = orch_a
+            .handle_corruption(
+                &spec,
+                &policy,
+                &XfsRepairPolicy {
+                    allow_zero_log: true,
+                    ..XfsRepairPolicy::default()
+                },
+                "dirty log",
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_a,
+            XfsRepairError::RepairCommandFailed {
+                exit_code: Some(1),
+                ..
+            }
+        ));
+        assert_eq!(
+            *exec_a.modes_seen.lock().unwrap(),
+            vec![XfsRepairMode::Repair, XfsRepairMode::Repair]
+        );
+        // Only the 1 replay mount occurred; no post-failure remount and no workload resume.
+        assert_eq!(*mounter_a.mount_calls.lock().unwrap(), 1);
+        assert_eq!(drainer_a.resumed_calls.lock().unwrap().len(), 0);
+
+        // Case B: Exit code 1 on ZeroLog (-L) -> 0 final remount, 0 resume.
+        let mt_b = MockMountTable::healthy(&spec);
+        let drainer_b = MockDrainer::ok(1, 0);
+        let mounter_b =
+            MockMountDriver::healthy(&spec, mt_b.clone()).with_mount_results(vec![Err(
+                XfsMountError::MountCommandFailed {
+                    target: spec.host_mount_path.clone(),
+                    detail: "kernel rejected corrupt log".to_string(),
+                },
+            )]);
+        let exec_b = MockExecutor::with_responses(vec![Ok(dirty_result), Ok(exit1_result)]);
+        let orch_b = XfsSelfHealOrchestrator::new(
+            healthy_quorum(),
+            drainer_b.clone(),
+            mounter_b.clone(),
+            mt_b,
+            MockDeviceInspector::for_spec(&spec),
+            exec_b.clone(),
+            RecordingObserver::default(),
+        );
+        let err_b = orch_b
+            .handle_corruption(
+                &spec,
+                &policy,
+                &XfsRepairPolicy {
+                    allow_zero_log: true,
+                    ..XfsRepairPolicy::default()
+                },
+                "dirty log",
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_b,
+            XfsRepairError::RepairCommandFailed {
+                exit_code: Some(1),
+                ..
+            }
+        ));
+        assert_eq!(
+            *exec_b.modes_seen.lock().unwrap(),
+            vec![XfsRepairMode::Repair, XfsRepairMode::ZeroLog]
+        );
+        // Only the 1 failed replay mount attempt; no post-ZeroLog remount and no workload resume.
+        assert_eq!(*mounter_b.mount_calls.lock().unwrap(), 1);
+        assert_eq!(drainer_b.resumed_calls.lock().unwrap().len(), 0);
+
+        // Case C: RepairInterrupted (e.g. try_wait error) -> 0 remount, 0 resume.
+        let mt_c = MockMountTable::healthy(&spec);
+        let drainer_c = MockDrainer::ok(1, 0);
+        let mounter_c = MockMountDriver::healthy(&spec, mt_c.clone());
+        let exec_c = MockExecutor::with_responses(vec![Err(XfsRepairError::RepairInterrupted {
+            device_path: spec.device_path.clone(),
+            detail: "failed waiting for xfs_repair: EINVAL".to_string(),
+        })]);
+        let orch_c = XfsSelfHealOrchestrator::new(
+            healthy_quorum(),
+            drainer_c.clone(),
+            mounter_c.clone(),
+            mt_c,
+            MockDeviceInspector::for_spec(&spec),
+            exec_c,
+            RecordingObserver::default(),
+        );
+        let err_c = orch_c
+            .handle_corruption(&spec, &policy, &XfsRepairPolicy::default(), "metadata")
+            .unwrap_err();
+        assert!(matches!(err_c, XfsRepairError::RepairInterrupted { .. }));
+        assert_eq!(*mounter_c.mount_calls.lock().unwrap(), 0);
+        assert_eq!(drainer_c.resumed_calls.lock().unwrap().len(), 0);
+
+        // Case D: RepairSpawnFailed (never started writing) -> safely remounts & resumes.
+        let mt_d = MockMountTable::healthy(&spec);
+        let drainer_d = MockDrainer::ok(1, 0);
+        let mounter_d = MockMountDriver::healthy(&spec, mt_d.clone());
+        let exec_d = MockExecutor::with_responses(vec![Err(XfsRepairError::RepairSpawnFailed {
+            device_path: spec.device_path.clone(),
+            detail: "xfs_repair binary not found".to_string(),
+        })]);
+        let orch_d = XfsSelfHealOrchestrator::new(
+            healthy_quorum(),
+            drainer_d.clone(),
+            mounter_d.clone(),
+            mt_d,
+            MockDeviceInspector::for_spec(&spec),
+            exec_d,
+            RecordingObserver::default(),
+        );
+        let err_d = orch_d
+            .handle_corruption(&spec, &policy, &XfsRepairPolicy::default(), "metadata")
+            .unwrap_err();
+        assert!(matches!(err_d, XfsRepairError::RepairSpawnFailed { .. }));
+        assert_eq!(*mounter_d.mount_calls.lock().unwrap(), 1);
+        assert_eq!(drainer_d.resumed_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn r2_m2_non_kernel_replay_failures_never_run_zero_log() {
+        let spec = sample_spec(true);
+        let policy = sample_policy();
+        let dirty_result = XfsRepairCommandResult {
+            exit_code: Some(2),
+            stdout: "ERROR: The filesystem has valuable metadata changes in a log".to_string(),
+            stderr: String::new(),
+            dirty_log_detected: true,
+        };
+
+        let non_kernel_errors = vec![
+            XfsMountError::InvalidDevice {
+                path: PathBuf::from(&spec.device_path),
+                detail: "device vanished".to_string(),
+            },
+            XfsMountError::Io {
+                path: PathBuf::from(&spec.host_mount_path),
+                detail: "EIO reading mountinfo".to_string(),
+            },
+            XfsMountError::VerificationFailed {
+                target: spec.host_mount_path.clone(),
+                detail: "post-mount verification failed; rollback unmount succeeded".to_string(),
+            },
+            XfsMountError::MountSpawnFailed {
+                target: spec.host_mount_path.clone(),
+                detail: "EAGAIN spawning mount".to_string(),
+            },
+        ];
+
+        for mount_err in non_kernel_errors {
+            let mt = MockMountTable::healthy(&spec);
+            let drainer = MockDrainer::ok(1, 0);
+            let mounter = MockMountDriver::healthy(&spec, mt.clone())
+                .with_mount_results(vec![Err(mount_err)]);
+            let exec = MockExecutor::with_responses(vec![Ok(dirty_result.clone())]);
+            let orch = XfsSelfHealOrchestrator::new(
+                healthy_quorum(),
+                drainer.clone(),
+                mounter.clone(),
+                mt,
+                MockDeviceInspector::for_spec(&spec),
+                exec.clone(),
+                RecordingObserver::default(),
+            );
+            let err = orch
+                .handle_corruption(
+                    &spec,
+                    &policy,
+                    &XfsRepairPolicy {
+                        allow_zero_log: true,
+                        ..XfsRepairPolicy::default()
+                    },
+                    "dirty log",
+                )
+                .unwrap_err();
+            assert!(matches!(err, XfsRepairError::Mount(_)));
+            // Must NEVER fall back to ZeroLog (-L) on non-kernel mount errors.
+            assert_eq!(
+                *exec.modes_seen.lock().unwrap(),
+                vec![XfsRepairMode::Repair]
+            );
+            assert_eq!(drainer.resumed_calls.lock().unwrap().len(), 0);
+        }
     }
 
     #[test]

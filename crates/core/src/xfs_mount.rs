@@ -88,6 +88,8 @@ pub enum XfsMountError {
     },
     #[error("mount command failed for {target:?}: {detail}")]
     MountCommandFailed { target: String, detail: String },
+    #[error("failed to invoke mount command for {target:?}: {detail}")]
+    MountSpawnFailed { target: String, detail: String },
     #[error("umount command failed for {target:?}: {detail}")]
     UnmountCommandFailed { target: String, detail: String },
     #[error("post-mount verification failed for {target:?}: {detail}")]
@@ -1068,7 +1070,7 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
 
         let mount_bin =
             resolve_command_binary(self.mount_binary.as_deref(), DEFAULT_MOUNT_BINARIES).map_err(
-                |detail| XfsMountError::MountCommandFailed {
+                |detail| XfsMountError::MountSpawnFailed {
                     target: target.clone(),
                     detail,
                 },
@@ -1102,7 +1104,7 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
 
         let (status, stderr) =
             run_command_with_timeout(cmd, self.command_timeout).map_err(|e| {
-                XfsMountError::MountCommandFailed {
+                XfsMountError::MountSpawnFailed {
                     target: target.clone(),
                     detail: e,
                 }
