@@ -827,11 +827,13 @@ impl LinuxLvmSnapshotExecutor {
     }
 }
 
-/// Returns `true` iff `stderr` is LVM2's canonical confirmation that the target LV does not exist.
-pub(crate) fn is_lvm_not_found_stderr(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("failed to find logical volume")
-        || (lower.contains("logical volume") && lower.contains("not found"))
+/// Returns `true` iff a single stderr line is LVM2's exact confirmation that the requested
+/// `<vg_name>/<lv_name>` logical volume does not exist.
+pub(crate) fn is_lvm_not_found_stderr(stderr: &str, vg_name: &str, lv_name: &str) -> bool {
+    let expected = format!("Failed to find logical volume \"{vg_name}/{lv_name}\"");
+    stderr
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(&expected))
 }
 
 fn map_command_run_error(command: &str, err: CommandRunError) -> XfsSnapshotError {
@@ -946,7 +948,7 @@ impl LvmSnapshotExecutor for LinuxLvmSnapshotExecutor {
         let out = run_command_with_timeout_captured(cmd, timeout)
             .map_err(|err| map_command_run_error("lvremove", err))?;
         if !out.status.success() {
-            if is_lvm_not_found_stderr(&out.stderr) {
+            if is_lvm_not_found_stderr(&out.stderr, vg_name, snapshot_lv) {
                 return Ok(LvmRemoveOutcome::AlreadyMissing);
             }
             return Err(XfsSnapshotError::CommandFailed {
@@ -1037,7 +1039,7 @@ impl LvmSnapshotExecutor for LinuxLvmSnapshotExecutor {
         let out = run_command_with_timeout_captured(cmd, timeout)
             .map_err(|err| map_command_run_error("lvs", err))?;
         if !out.status.success() {
-            if is_lvm_not_found_stderr(&out.stderr) {
+            if is_lvm_not_found_stderr(&out.stderr, vg_name, lv_name) {
                 return Ok(None);
             }
             return Err(XfsSnapshotError::CommandFailed {
@@ -3986,17 +3988,39 @@ mod tests {
     #[test]
     fn m_r2_1_prune_proceeds_when_lv_already_missing_and_fails_closed_on_other_errors() {
         assert!(is_lvm_not_found_stderr(
-            "  Failed to find logical volume \"vg_data/snap-001\"\n"
-        ));
-        assert!(is_lvm_not_found_stderr(
-            "Logical volume vg_data/snap-001 not found."
+            "  Failed to find logical volume \"vg_data/snap-001\"\n",
+            "vg_data",
+            "snap-001",
         ));
         assert!(!is_lvm_not_found_stderr(
-            "Logical volume vg_data/snap-001 in use."
+            "  Failed to find logical volume \"vg_data/other-snap\"\n",
+            "vg_data",
+            "snap-001",
         ));
-        assert!(!is_lvm_not_found_stderr("Permission denied"));
         assert!(!is_lvm_not_found_stderr(
-            "Volume group \"vg_data\" not found"
+            "Logical volume vg_data/snap-001 not found.",
+            "vg_data",
+            "snap-001",
+        ));
+        assert!(!is_lvm_not_found_stderr(
+            "  WARNING: Device for PV abc123 not found or rejected by a filter.\n  Logical volume vg_data/snap-001 in use.\n",
+            "vg_data",
+            "snap-001",
+        ));
+        assert!(!is_lvm_not_found_stderr(
+            "Logical volume vg_data/snap-001 in use.",
+            "vg_data",
+            "snap-001",
+        ));
+        assert!(!is_lvm_not_found_stderr(
+            "Permission denied",
+            "vg_data",
+            "snap-001",
+        ));
+        assert!(!is_lvm_not_found_stderr(
+            "Volume group \"vg_data\" not found",
+            "vg_data",
+            "snap-001",
         ));
 
         let tmp = tempfile::tempdir().unwrap();
