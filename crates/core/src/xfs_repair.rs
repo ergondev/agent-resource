@@ -1605,11 +1605,12 @@ where
                         )?
                     }
                     LogReplayOutcome::Aborted(err) => {
-                        return self.fail_unmounted_and_drained(
-                            &ctx,
-                            "log replay aborted without kernel mount rejection; skipping -L (volume kept unmounted and drained)",
-                            err,
-                        );
+                        let reason = if matches!(err, XfsRepairError::DeviceStillMounted { .. }) {
+                            "log replay aborted with device still mounted; skipping -L (workloads kept drained)"
+                        } else {
+                            "log replay aborted without confirmed kernel corruption rejection; skipping -L (volume kept unmounted and drained)"
+                        };
+                        return self.fail_unmounted_and_drained(&ctx, reason, err);
                     }
                 }
             } else {
@@ -1689,7 +1690,7 @@ where
     ) -> LogReplayOutcome {
         match self.mount_driver.mount_xfs(spec, policy) {
             Ok(_) => {}
-            Err(XfsMountError::MountCommandFailed { .. }) => {
+            Err(XfsMountError::MountRejectedCorrupt { .. }) => {
                 return LogReplayOutcome::KernelRejectedMount;
             }
             Err(err) => {
@@ -1789,7 +1790,8 @@ where
     }
 
     /// Records a fatal repair failure WITHOUT remounting or resuming workloads (used when
-    /// `xfs_repair` timed out or was killed by a signal mid-repair).
+    /// `xfs_repair` timed out, was interrupted, exited non-zero mid-repair, or when log replay
+    /// aborted without a confirmed kernel corruption rejection).
     fn fail_unmounted_and_drained(
         &self,
         ctx: &RepairEventContext<'_>,
@@ -3093,12 +3095,13 @@ mod tests {
         assert_eq!(*mounter2.mount_calls.lock().unwrap(), 2);
         assert_eq!(mounter2.unmount_calls.lock().unwrap().len(), 2);
 
-        // Case 3: allow_zero_log == true & replay mount fails -> falls back to -L.
+        // Case 3: allow_zero_log == true & kernel rejects corrupt filesystem on replay mount -> falls back to -L.
         let mt3 = MockMountTable::healthy(&spec);
         let mounter3 = MockMountDriver::healthy(&spec, mt3.clone()).with_mount_results(vec![
-            Err(XfsMountError::MountCommandFailed {
+            Err(XfsMountError::MountRejectedCorrupt {
                 target: spec.host_mount_path.clone(),
-                detail: "log replay mount failed".to_string(),
+                exit_code: 32,
+                detail: "mount: /var/lib/agent-resource/mounts/ws-1: can't read superblock: Structure needs cleaning.".to_string(),
             }),
             Ok(MountResult::Mounted(rw_entry(&spec))),
         ]);
@@ -3251,9 +3254,10 @@ mod tests {
         let drainer_b = MockDrainer::ok(1, 0);
         let mounter_b =
             MockMountDriver::healthy(&spec, mt_b.clone()).with_mount_results(vec![Err(
-                XfsMountError::MountCommandFailed {
+                XfsMountError::MountRejectedCorrupt {
                     target: spec.host_mount_path.clone(),
-                    detail: "kernel rejected corrupt log".to_string(),
+                    exit_code: 32,
+                    detail: "Structure needs cleaning".to_string(),
                 },
             )]);
         let exec_b = MockExecutor::with_responses(vec![Ok(dirty_result), Ok(exit1_result)]);
@@ -3368,6 +3372,14 @@ mod tests {
             XfsMountError::MountSpawnFailed {
                 target: spec.host_mount_path.clone(),
                 detail: "EAGAIN spawning mount".to_string(),
+            },
+            XfsMountError::MountCommandFailed {
+                target: spec.host_mount_path.clone(),
+                detail: "mount: Cannot allocate memory (ENOMEM)".to_string(),
+            },
+            XfsMountError::MountCommandFailed {
+                target: spec.host_mount_path.clone(),
+                detail: "exit status signal: 9 (SIGKILL)".to_string(),
             },
         ];
 

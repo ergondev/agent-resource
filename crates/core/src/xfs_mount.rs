@@ -88,6 +88,14 @@ pub enum XfsMountError {
     },
     #[error("mount command failed for {target:?}: {detail}")]
     MountCommandFailed { target: String, detail: String },
+    #[error(
+        "kernel rejected corrupt filesystem on mount for {target:?} (exit={exit_code}): {detail}"
+    )]
+    MountRejectedCorrupt {
+        target: String,
+        exit_code: i32,
+        detail: String,
+    },
     #[error("failed to invoke mount command for {target:?}: {detail}")]
     MountSpawnFailed { target: String, detail: String },
     #[error("umount command failed for {target:?}: {detail}")]
@@ -806,6 +814,20 @@ fn resolve_command_binary(
     ))
 }
 
+/// Returns `true` iff `mount` stderr indicates a kernel filesystem corruption rejection
+/// (`EUCLEAN` / "Structure needs cleaning", `EBADMSG` / "Bad message", or bad superblock).
+///
+/// Used alongside exit code `32` (`MOUNT_EX_FAIL`) to distinguish confirmed filesystem corruption
+/// from transient/userspace failures such as `ENOMEM`, `EBUSY`, permission errors, or signals.
+pub(crate) fn is_kernel_corruption_mount_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("structure needs cleaning")
+        || lower.contains("euclean")
+        || lower.contains("bad message")
+        || lower.contains("ebadmsg")
+        || lower.contains("bad superblock")
+}
+
 fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
@@ -1113,14 +1135,19 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
         drop(parent_file);
 
         if !status.success() {
-            return Err(XfsMountError::MountCommandFailed {
-                target,
-                detail: if stderr.is_empty() {
-                    format!("exit status {status}")
-                } else {
-                    stderr
-                },
-            });
+            let detail = if stderr.is_empty() {
+                format!("exit status {status}")
+            } else {
+                stderr
+            };
+            if status.code() == Some(32) && is_kernel_corruption_mount_stderr(&detail) {
+                return Err(XfsMountError::MountRejectedCorrupt {
+                    target,
+                    exit_code: 32,
+                    detail,
+                });
+            }
+            return Err(XfsMountError::MountCommandFailed { target, detail });
         }
 
         // M-R2-1: Post-mount verification with best-effort rollback unmount on any failure.
@@ -2165,5 +2192,99 @@ mod tests {
             "timeout hung for {:?}",
             start.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_m1_stub_mount_binary_distinguishes_kernel_corruption_from_other_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mount_point = dir.path().join("mnt-xfs");
+        fs::create_dir_all(&mount_point).unwrap();
+        let policy = HostMountPolicy::with_allowed_host_roots([dir.path().to_str().unwrap()]);
+        let spec = base_spec(
+            mount_point.to_str().unwrap().to_string(),
+            MountAccessMode::ReadWrite,
+        );
+
+        let write_stub = |name: &str, script: &str| -> PathBuf {
+            let p = dir.path().join(name);
+            fs::write(&p, script).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        // 1. Exit 32 + EUCLEAN ("Structure needs cleaning") -> MountRejectedCorrupt
+        let stub_euclean = write_stub(
+            "mount-euclean.sh",
+            "#!/bin/sh\necho 'mount: Structure needs cleaning' >&2\nexit 32\n",
+        );
+        let drv_euclean = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector { entries: vec![] },
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        )
+        .with_mount_binary(&stub_euclean);
+        assert!(matches!(
+            drv_euclean.mount_xfs(&spec, &policy),
+            Err(XfsMountError::MountRejectedCorrupt { exit_code: 32, .. })
+        ));
+
+        // 2. Exit 32 + EBADMSG ("Bad message") -> MountRejectedCorrupt
+        let stub_ebadmsg = write_stub(
+            "mount-ebadmsg.sh",
+            "#!/bin/sh\necho 'mount: Bad message (EBADMSG)' >&2\nexit 32\n",
+        );
+        let drv_ebadmsg = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector { entries: vec![] },
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        )
+        .with_mount_binary(&stub_ebadmsg);
+        assert!(matches!(
+            drv_ebadmsg.mount_xfs(&spec, &policy),
+            Err(XfsMountError::MountRejectedCorrupt { exit_code: 32, .. })
+        ));
+
+        // 3. Exit 32 + ENOMEM ("Cannot allocate memory") -> MountCommandFailed (NOT Corrupt)
+        let stub_enomem = write_stub(
+            "mount-enomem.sh",
+            "#!/bin/sh\necho 'mount: Cannot allocate memory' >&2\nexit 32\n",
+        );
+        let drv_enomem = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector { entries: vec![] },
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        )
+        .with_mount_binary(&stub_enomem);
+        assert!(matches!(
+            drv_enomem.mount_xfs(&spec, &policy),
+            Err(XfsMountError::MountCommandFailed { .. })
+        ));
+
+        // 4. Exit 1 (userspace refusal even with corruption text) -> MountCommandFailed
+        let stub_exit1 = write_stub(
+            "mount-exit1.sh",
+            "#!/bin/sh\necho 'Structure needs cleaning' >&2\nexit 1\n",
+        );
+        let drv_exit1 = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector { entries: vec![] },
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        )
+        .with_mount_binary(&stub_exit1);
+        assert!(matches!(
+            drv_exit1.mount_xfs(&spec, &policy),
+            Err(XfsMountError::MountCommandFailed { .. })
+        ));
     }
 }
