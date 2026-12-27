@@ -29,6 +29,7 @@ pub mod podstorage;
 pub mod procgroups;
 pub mod proctree;
 pub mod resource_seal;
+pub mod storage_mount;
 #[cfg(feature = "t3-state")]
 pub mod t3state;
 pub mod text;
@@ -37,6 +38,7 @@ pub mod tls;
 pub mod units;
 pub mod warner;
 pub mod window;
+pub mod xfs_mount;
 
 use std::net::SocketAddr;
 
