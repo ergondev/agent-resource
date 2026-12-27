@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Current wire schema version for project-scoped autonomous access evaluation.
 pub const PROJECT_ACCESS_SCHEMA_VERSION: u32 = 1;
@@ -78,6 +79,14 @@ pub enum ProjectAccessOutcome {
     Denied,
 }
 
+/// Deserializes a field that may be omitted (`#[serde(default)]`) but rejects explicit JSON `null`.
+fn reject_explicit_null<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 /// Verified caller identity bound by the broker or runtime from authenticated credentials.
 ///
 /// `project_id` MUST come from verified caller/pod identity and MUST NEVER be accepted
@@ -85,9 +94,17 @@ pub enum ProjectAccessOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifiedCallerIdentity {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "reject_explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "reject_explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub thread_id: Option<String>,
     pub principal: String,
 }
@@ -95,11 +112,7 @@ pub struct VerifiedCallerIdentity {
 impl VerifiedCallerIdentity {
     /// Validates all identity fields strictly.
     pub fn validate(&self) -> Result<(), String> {
-        if self.principal.is_empty()
-            || self.principal.len() > MAX_PRINCIPAL_LEN
-            || self.principal.trim() != self.principal
-            || self.principal.chars().any(char::is_control)
-        {
+        if !is_valid_trimmed_text(&self.principal, MAX_PRINCIPAL_LEN) {
             return Err(format!(
                 "principal must be non-empty, <= {MAX_PRINCIPAL_LEN} chars, trimmed, and contain no control characters"
             ));
@@ -112,10 +125,7 @@ impl VerifiedCallerIdentity {
             ));
         }
         if let Some(ref tid) = self.thread_id
-            && (tid.is_empty()
-                || tid.len() > MAX_THREAD_ID_LEN
-                || tid.trim() != tid
-                || tid.chars().any(char::is_control))
+            && !is_valid_trimmed_text(tid, MAX_THREAD_ID_LEN)
         {
             return Err(format!(
                 "thread_id must be non-empty, <= {MAX_THREAD_ID_LEN} chars, trimmed, and contain no control characters"
@@ -131,7 +141,11 @@ impl VerifiedCallerIdentity {
 pub struct ProjectResourceDescriptor {
     pub kind: ProjectResourceKind,
     pub resource_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "reject_explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub owner_project_id: Option<String>,
     pub scope: ResourceOwnershipScope,
     pub sensitivity: ResourceSensitivity,
@@ -139,7 +153,11 @@ pub struct ProjectResourceDescriptor {
     pub high_risk_tags: Vec<String>,
     #[serde(default)]
     pub require_approval: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "reject_explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub namespace_path: Option<String>,
 }
 
@@ -148,7 +166,7 @@ impl ProjectResourceDescriptor {
     pub fn validate(&self) -> Result<(), String> {
         if !is_valid_resource_id(&self.resource_id) {
             return Err(format!(
-                "invalid resource_id {:?}: must be non-empty, <= {MAX_RESOURCE_ID_LEN} chars, and contain no control chars or '..'",
+                "invalid resource_id {:?}: expected ^[A-Za-z0-9][A-Za-z0-9._:/-]{{0,255}}$ without '..'",
                 self.resource_id
             ));
         }
@@ -188,7 +206,11 @@ pub struct ProjectAccessRequestV1 {
     pub kind: ProjectResourceKind,
     pub resource_id: String,
     pub operation: ProjectAccessOperation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "reject_explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub reason: Option<String>,
 }
 
@@ -203,15 +225,15 @@ impl ProjectAccessRequestV1 {
         }
         if !is_valid_resource_id(&self.resource_id) {
             return Err(format!(
-                "invalid resource_id {:?}: must be non-empty, <= {MAX_RESOURCE_ID_LEN} chars, and contain no control chars or '..'",
+                "invalid resource_id {:?}: expected ^[A-Za-z0-9][A-Za-z0-9._:/-]{{0,255}}$ without '..'",
                 self.resource_id
             ));
         }
         if let Some(ref reason) = self.reason
-            && (reason.len() > MAX_ACCESS_REASON_LEN || reason.chars().any(char::is_control))
+            && !is_valid_trimmed_text(reason, MAX_ACCESS_REASON_LEN)
         {
             return Err(format!(
-                "reason must be <= {MAX_ACCESS_REASON_LEN} chars and contain no control characters"
+                "reason must be non-empty, <= {MAX_ACCESS_REASON_LEN} chars, trimmed, and contain no control characters"
             ));
         }
         Ok(())
@@ -219,6 +241,8 @@ impl ProjectAccessRequestV1 {
 }
 
 /// Policy controlling autonomous read/edit access on project-owned resources.
+///
+/// Unknown resource ownership always fails closed (`requires_approval`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectAccessPolicy {
@@ -228,7 +252,6 @@ pub struct ProjectAccessPolicy {
     pub autonomous_admin: bool,
     #[serde(default)]
     pub protected_resource_patterns: Vec<String>,
-    pub fail_closed_on_unknown_owner: bool,
 }
 
 impl Default for ProjectAccessPolicy {
@@ -239,27 +262,40 @@ impl Default for ProjectAccessPolicy {
             autonomous_delete_resource: false,
             autonomous_admin: false,
             protected_resource_patterns: Vec::new(),
-            fail_closed_on_unknown_owner: true,
         }
     }
 }
 
 impl ProjectAccessPolicy {
+    /// Validates the policy configuration strictly so misconfigured policies fail closed.
+    pub fn validate(&self) -> Result<(), String> {
+        for pattern in &self.protected_resource_patterns {
+            if pattern.is_empty()
+                || pattern.len() > MAX_RESOURCE_ID_LEN
+                || pattern.trim() != pattern
+                || !pattern.is_ascii()
+                || pattern.bytes().any(|b| !(0x21..=0x7e).contains(&b))
+            {
+                return Err(format!(
+                    "invalid protected_resource_pattern {pattern:?}: must be 1..={MAX_RESOURCE_ID_LEN} printable non-whitespace ASCII characters"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns `true` if `resource_id` matches any configured protected pattern.
     ///
-    /// Patterns ending with `*` perform a prefix match (e.g. `billing_*`). All other
-    /// patterns perform an exact match. Empty patterns are ignored.
+    /// Matching is ASCII case-insensitive and supports `*` wildcards anywhere in a
+    /// pattern (for example `billing_*`, `*signing*`, `*_signing_key`, `alpha_*_key`).
     pub fn matches_protected_pattern(&self, resource_id: &str) -> bool {
+        let target = resource_id.to_ascii_lowercase();
         self.protected_resource_patterns.iter().any(|pattern| {
-            let p = pattern.trim();
-            if p.is_empty() {
+            if pattern.is_empty() || !pattern.is_ascii() {
                 return false;
             }
-            if let Some(prefix) = p.strip_suffix('*') {
-                resource_id.starts_with(prefix)
-            } else {
-                resource_id == p
-            }
+            let pat = pattern.to_ascii_lowercase();
+            glob_match_ascii(pat.as_bytes(), target.as_bytes())
         })
     }
 
@@ -281,14 +317,32 @@ pub struct ProjectAccessDecisionV1 {
     pub schema_version: u32,
     pub outcome: ProjectAccessOutcome,
     pub reason_code: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "reject_explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub caller_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "reject_explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub owner_project_id: Option<String>,
     pub kind: ProjectResourceKind,
     pub resource_id: String,
     pub operation: ProjectAccessOperation,
     pub evaluated_at: String,
+}
+
+/// Validates a trimmed non-empty string with no C0, DEL, C1, or Unicode line/paragraph separators.
+pub fn is_valid_trimmed_text(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.trim() == s
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 /// Validates a canonical `project_id` (`1..=128` chars of `[A-Za-z0-9._-]`, no `/`, not `.` or `..`).
@@ -302,13 +356,45 @@ pub fn is_valid_project_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Validates a resource identifier (non-empty, `<= 256` chars, no control chars or `..`).
+/// Validates a resource identifier against the strict ASCII allowlist
+/// `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$` with no `..` sequence.
 pub fn is_valid_resource_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_RESOURCE_ID_LEN
-        && id.trim() == id
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_RESOURCE_ID_LEN
+        && bytes[0].is_ascii_alphanumeric()
         && !id.contains("..")
-        && !id.chars().any(char::is_control)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+/// Iterative wildcard matcher supporting `*` anywhere in `pattern`.
+fn glob_match_ascii(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+
+    while ti < text.len() {
+        if pi < pattern.len() && pattern[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 /// Validates a high-risk tag (`^[a-z0-9][a-z0-9_-]{0,63}$`).
@@ -342,7 +428,9 @@ pub fn is_valid_namespace_path(path: &str) -> bool {
 }
 
 /// Converts a canonical `project_id` into a deterministic lowercase DNS-safe bucket slug
-/// (`[a-z0-9-]`, max 63 chars, replacing `.` and `_` with `-`, collapsing and trimming `-`).
+/// (`[a-z0-9-]`, max 63 chars). Whenever normalization loses information (uppercase, `.`, `_`,
+/// consecutive/leading/trailing `-`, or length > 63), appends a deterministic 8-hex-char SHA-256
+/// suffix of the raw `project_id` so distinct IDs never collide.
 pub fn project_bucket_slug(project_id: &str) -> Result<String, String> {
     if !is_valid_project_id(project_id) {
         return Err(format!("invalid project_id {project_id:?}"));
@@ -369,9 +457,6 @@ pub fn project_bucket_slug(project_id: &str) -> Result<String, String> {
             prev_dash = false;
         }
     }
-    if slug.len() > MAX_BUCKET_SLUG_LEN {
-        slug.truncate(MAX_BUCKET_SLUG_LEN);
-    }
     while slug.ends_with('-') {
         slug.pop();
     }
@@ -380,7 +465,39 @@ pub fn project_bucket_slug(project_id: &str) -> Result<String, String> {
             "project_id {project_id:?} produces an empty bucket slug"
         ));
     }
-    Ok(slug)
+    if slug == project_id && slug.len() <= MAX_BUCKET_SLUG_LEN {
+        return Ok(slug);
+    }
+    let digest = Sha256::digest(project_id.as_bytes());
+    let hash8 = hex::encode(&digest[..4]);
+    let max_prefix = MAX_BUCKET_SLUG_LEN - 1 - hash8.len();
+    if slug.len() > max_prefix {
+        slug.truncate(max_prefix);
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        Ok(hash8)
+    } else {
+        Ok(format!("{slug}-{hash8}"))
+    }
+}
+
+/// Sanitizes `caller_project_id` so every emitted decision stays schema-valid.
+pub fn sanitize_caller_project_id(project_id: Option<&str>) -> Option<String> {
+    project_id
+        .filter(|pid| is_valid_project_id(pid))
+        .map(str::to_string)
+}
+
+/// Sanitizes `resource_id` so every emitted decision stays schema-valid.
+pub fn sanitize_resource_id(resource_id: &str) -> String {
+    if is_valid_resource_id(resource_id) {
+        resource_id.to_string()
+    } else {
+        "invalid_resource_id".to_string()
+    }
 }
 
 fn decision(
@@ -391,14 +508,20 @@ fn decision(
     reason_code: &str,
     now: DateTime<Utc>,
 ) -> ProjectAccessDecisionV1 {
+    let caller_project_id = sanitize_caller_project_id(caller.project_id.as_deref());
+    // L3: Redact owner_project_id in client-facing decisions when caller != owner.
+    let visible_owner = match (&caller_project_id, owner_project_id) {
+        (Some(c), Some(o)) if c == &o && is_valid_project_id(&o) => Some(o),
+        _ => None,
+    };
     ProjectAccessDecisionV1 {
         schema_version: PROJECT_ACCESS_SCHEMA_VERSION,
         outcome,
         reason_code: reason_code.to_string(),
-        caller_project_id: caller.project_id.clone(),
-        owner_project_id,
+        caller_project_id,
+        owner_project_id: visible_owner,
         kind: request.kind,
-        resource_id: request.resource_id.clone(),
+        resource_id: sanitize_resource_id(&request.resource_id),
         operation: request.operation,
         evaluated_at: now.to_rfc3339(),
     }
@@ -415,11 +538,21 @@ pub fn evaluate_project_access(
     policy: &ProjectAccessPolicy,
     now: DateTime<Utc>,
 ) -> ProjectAccessDecisionV1 {
+    if policy.validate().is_err() {
+        return decision(
+            caller,
+            request,
+            None,
+            ProjectAccessOutcome::Denied,
+            "invalid_policy",
+            now,
+        );
+    }
     if request.validate().is_err() {
         return decision(
             caller,
             request,
-            descriptor.owner_project_id.clone(),
+            None,
             ProjectAccessOutcome::Denied,
             "invalid_request",
             now,
@@ -429,7 +562,7 @@ pub fn evaluate_project_access(
         return decision(
             caller,
             request,
-            descriptor.owner_project_id.clone(),
+            None,
             ProjectAccessOutcome::Denied,
             "invalid_caller_identity",
             now,
@@ -439,7 +572,7 @@ pub fn evaluate_project_access(
         return decision(
             caller,
             request,
-            descriptor.owner_project_id.clone(),
+            None,
             ProjectAccessOutcome::Denied,
             "invalid_descriptor",
             now,
@@ -449,7 +582,7 @@ pub fn evaluate_project_access(
         return decision(
             caller,
             request,
-            descriptor.owner_project_id.clone(),
+            None,
             ProjectAccessOutcome::Denied,
             "descriptor_mismatch",
             now,
@@ -762,7 +895,7 @@ mod tests {
         assert_eq!(dec.outcome, ProjectAccessOutcome::RequiresApproval);
         assert_eq!(dec.reason_code, "unknown_resource_owner");
 
-        // 5. Cross-project access
+        // 5. Cross-project access (L3: client-facing owner_project_id is redacted)
         let dec = evaluate_project_access(
             &caller(Some("alpha")),
             &request(
@@ -776,6 +909,7 @@ mod tests {
         );
         assert_eq!(dec.outcome, ProjectAccessOutcome::RequiresApproval);
         assert_eq!(dec.reason_code, "cross_project_access");
+        assert_eq!(dec.owner_project_id, None);
 
         // 6. High-risk sensitivity
         let mut hr = owned_descriptor(ProjectResourceKind::Secret, "alpha_key", "alpha");
@@ -918,22 +1052,162 @@ mod tests {
     }
 
     #[test]
-    fn project_bucket_slug_is_deterministic_and_dns_safe() {
-        assert_eq!(
-            project_bucket_slug("Alpha_One.Two").unwrap(),
-            "alpha-one-two"
-        );
-        assert_eq!(project_bucket_slug("--foo__..bar--").unwrap(), "foo-bar");
-        let long_id = "a".repeat(80);
-        let slug = project_bucket_slug(&long_id).unwrap();
-        assert_eq!(slug.len(), MAX_BUCKET_SLUG_LEN);
+    fn project_bucket_slug_is_deterministic_collision_free_and_dns_safe() {
+        // Pure canonical lowercase [a-z0-9-] <= 63 stays clean.
+        assert_eq!(project_bucket_slug("a-b").unwrap(), "a-b");
+        // Distinct IDs that normalize similarly NEVER collide.
+        let variants = ["a.b", "a_b", "a-b", "A-B", "a--b", "-a-b-"];
+        let slugs: Vec<String> = variants
+            .iter()
+            .map(|id| project_bucket_slug(id).unwrap())
+            .collect();
+        for s in &slugs {
+            assert!(s.len() <= MAX_BUCKET_SLUG_LEN, "slug too long: {s}");
+            assert!(
+                s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            );
+            assert!(!s.starts_with('-') && !s.ends_with('-'));
+        }
+        let unique: std::collections::HashSet<&String> = slugs.iter().collect();
+        assert_eq!(unique.len(), variants.len(), "slug collision: {slugs:?}");
+
+        let long_a = format!("{}{}", "a".repeat(70), "1");
+        let long_b = format!("{}{}", "a".repeat(70), "2");
+        let slug_a = project_bucket_slug(&long_a).unwrap();
+        let slug_b = project_bucket_slug(&long_b).unwrap();
+        assert!(slug_a.len() <= MAX_BUCKET_SLUG_LEN);
+        assert!(slug_b.len() <= MAX_BUCKET_SLUG_LEN);
+        assert_ne!(slug_a, slug_b);
         assert!(project_bucket_slug("..").is_err());
         assert!(project_bucket_slug("a/b").is_err());
         assert!(project_bucket_slug("___").is_err());
     }
 
     #[test]
-    fn deny_unknown_fields_enforced_on_all_contract_structs() {
+    fn h1_protected_patterns_glob_case_insensitive_and_policy_validation() {
+        let now = Utc::now();
+        let policy = ProjectAccessPolicy {
+            protected_resource_patterns: vec![
+                "billing_*".to_string(),
+                "*signing*".to_string(),
+                "*_signing_key".to_string(),
+                "alpha_*_key".to_string(),
+            ],
+            ..Default::default()
+        };
+        policy.validate().unwrap();
+
+        for protected_id in [
+            "billing_key",
+            "BILLING_X",
+            "alpha_signing_key",
+            "SIGNING_CERT",
+            "alpha_prod_key",
+            "ALPHA_PROD_KEY",
+        ] {
+            let dec = evaluate_project_access(
+                &caller(Some("alpha")),
+                &request(
+                    ProjectResourceKind::Secret,
+                    protected_id,
+                    ProjectAccessOperation::Read,
+                ),
+                &owned_descriptor(ProjectResourceKind::Secret, protected_id, "alpha"),
+                &policy,
+                now,
+            );
+            assert_eq!(
+                dec.outcome,
+                ProjectAccessOutcome::RequiresApproval,
+                "expected protection for {protected_id}"
+            );
+            assert_eq!(dec.reason_code, "protected_pattern_match");
+        }
+
+        // Valid ordinary secret keys pass cleanly.
+        for valid_id in [
+            "DB_PASSWORD",
+            "my-app/api-key",
+            "projects/alpha/obj",
+            "alpha_config",
+        ] {
+            assert!(is_valid_resource_id(valid_id), "should accept {valid_id}");
+        }
+
+        // Invalid resource IDs are rejected.
+        for bad_id in [
+            "/billing_x",
+            "%2e%2e",
+            "alpha\u{200b}key",
+            "\u{ff21}lpha_key",
+            " billing_key",
+            "billing_key ",
+            "alpha/../beta",
+            "alpha\nkey",
+        ] {
+            assert!(!is_valid_resource_id(bad_id), "should reject {bad_id:?}");
+        }
+
+        // Invalid policies fail closed with Denied / invalid_policy.
+        for bad_pattern in ["", "   ", "billing key", "alpha\nkey", "café"] {
+            let bad_policy = ProjectAccessPolicy {
+                protected_resource_patterns: vec![bad_pattern.to_string()],
+                ..Default::default()
+            };
+            assert!(
+                bad_policy.validate().is_err(),
+                "policy pattern should fail: {bad_pattern:?}"
+            );
+            let dec = evaluate_project_access(
+                &caller(Some("alpha")),
+                &request(
+                    ProjectResourceKind::Secret,
+                    "alpha_config",
+                    ProjectAccessOperation::Read,
+                ),
+                &owned_descriptor(ProjectResourceKind::Secret, "alpha_config", "alpha"),
+                &bad_policy,
+                now,
+            );
+            assert_eq!(dec.outcome, ProjectAccessOutcome::Denied);
+            assert_eq!(dec.reason_code, "invalid_policy");
+        }
+    }
+
+    #[test]
+    fn l4_denied_decisions_for_invalid_inputs_remain_schema_valid() {
+        let schema: serde_json::Value =
+            serde_json::from_str(project_access_v1_schema_json()).expect("schema JSON must parse");
+        let validator = jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .expect("schema must compile");
+        let now = Utc::now();
+        let policy = ProjectAccessPolicy::default();
+
+        let bad_caller = caller(Some("a/../b"));
+        let bad_req = request(
+            ProjectResourceKind::Secret,
+            "/billing_x\u{200b}",
+            ProjectAccessOperation::Read,
+        );
+        let desc = owned_descriptor(ProjectResourceKind::Secret, "alpha_key", "alpha");
+        let dec = evaluate_project_access(&bad_caller, &bad_req, &desc, &policy, now);
+        assert_eq!(dec.outcome, ProjectAccessOutcome::Denied);
+        assert_eq!(dec.caller_project_id, None);
+        assert_eq!(dec.owner_project_id, None);
+        assert_eq!(dec.resource_id, "invalid_resource_id");
+        let val = serde_json::to_value(&dec).unwrap();
+        assert!(
+            validator.is_valid(&val),
+            "denied decision must be schema-valid: {:?}",
+            validator.iter_errors(&val).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn deny_unknown_fields_and_explicit_null_enforced_on_all_contract_structs() {
         assert!(
             serde_json::from_value::<ProjectAccessRequestV1>(json!({
                 "schema_version": 1,
@@ -946,9 +1220,44 @@ mod tests {
             "caller must not be able to inject project_id into request"
         );
         assert!(
+            serde_json::from_value::<ProjectAccessRequestV1>(json!({
+                "schema_version": 1,
+                "kind": "secret",
+                "resource_id": "alpha_key",
+                "operation": "read",
+                "reason": null
+            }))
+            .is_err(),
+            "explicit null reason must be rejected"
+        );
+        assert!(
+            serde_json::from_value::<VerifiedCallerIdentity>(json!({
+                "principal": "pod/a",
+                "project_id": null
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<VerifiedCallerIdentity>(json!({
+                "principal": "pod/a",
+                "thread_id": null
+            }))
+            .is_err()
+        );
+        assert!(
             serde_json::from_value::<VerifiedCallerIdentity>(json!({
                 "principal": "pod/a",
                 "extra": true
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ProjectResourceDescriptor>(json!({
+                "kind": "secret",
+                "resource_id": "k",
+                "scope": "project_owned",
+                "sensitivity": "standard",
+                "namespace_path": null
             }))
             .is_err()
         );
@@ -968,10 +1277,10 @@ mod tests {
                 "autonomous_project_edit": true,
                 "autonomous_delete_resource": false,
                 "autonomous_admin": false,
-                "fail_closed_on_unknown_owner": true,
-                "extra": true
+                "fail_closed_on_unknown_owner": true
             }))
-            .is_err()
+            .is_err(),
+            "removed fail_closed_on_unknown_owner must be rejected"
         );
     }
 
@@ -1057,5 +1366,59 @@ mod tests {
         let mut bad_date = serde_json::to_value(&dec).unwrap();
         bad_date["evaluated_at"] = json!("not-a-timestamp");
         assert!(!validator.is_valid(&bad_date));
+
+        // Shared accept/reject parity table validated against BOTH Rust and Draft 2020-12 JSON Schema.
+        let req_cases = [
+            (
+                json!({"schema_version": 1, "kind": "secret", "resource_id": "DB_PASSWORD", "operation": "read"}),
+                true,
+            ),
+            (
+                json!({"schema_version": 1, "kind": "bucket", "resource_id": "projects/alpha/obj", "operation": "edit", "reason": "sync"}),
+                true,
+            ),
+            (
+                json!({"schema_version": 1, "kind": "secret", "resource_id": "alpha_key\n", "operation": "read"}),
+                false,
+            ),
+            (
+                json!({"schema_version": 1, "kind": "secret", "resource_id": "/billing_x", "operation": "read"}),
+                false,
+            ),
+            (
+                json!({"schema_version": 1, "kind": "secret", "resource_id": " alpha_key", "operation": "read"}),
+                false,
+            ),
+            (
+                json!({"schema_version": 1, "kind": "secret", "resource_id": "alpha_key", "operation": "read", "reason": " leading"}),
+                false,
+            ),
+            (
+                json!({"schema_version": 1, "kind": "secret", "resource_id": "alpha_key", "operation": "read", "reason": "bad\u{2028}line"}),
+                false,
+            ),
+            (
+                json!({"schema_version": 1, "kind": "secret", "resource_id": "alpha_key", "operation": "read", "reason": null}),
+                false,
+            ),
+            (
+                json!({"schema_version": 1, "kind": "secret", "resource_id": "alpha_key", "operation": "read", "reason": "ok\n"}),
+                false,
+            ),
+        ];
+        for (val, expect_ok) in req_cases {
+            let rust_ok = serde_json::from_value::<ProjectAccessRequestV1>(val.clone())
+                .ok()
+                .is_some_and(|r| r.validate().is_ok());
+            let schema_ok = validator.is_valid(&val);
+            assert_eq!(
+                rust_ok, expect_ok,
+                "Rust parity mismatch for {val}: got {rust_ok}, expected {expect_ok}"
+            );
+            assert_eq!(
+                schema_ok, expect_ok,
+                "JSON Schema parity mismatch for {val}: got {schema_ok}, expected {expect_ok}"
+            );
+        }
     }
 }

@@ -618,8 +618,7 @@ impl McpToolCall {
             "resource_project_access_evaluate" => {
                 let mut args: ResourceProjectAccessEvaluateArgs =
                     serde_json::from_value(arguments).map_err(parse_err)?;
-                args.resource_id = normalize_required_field("resource_id", args.resource_id)?;
-                args.reason = normalize_optional_str(args.reason);
+                // I1: Do not trim resource_id or reason; reject untrimmed values consistently with REST.
                 let req = ProjectAccessRequestV1 {
                     schema_version: args.schema_version.unwrap_or(PROJECT_ACCESS_SCHEMA_VERSION),
                     kind: args.kind,

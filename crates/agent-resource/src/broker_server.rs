@@ -2577,35 +2577,6 @@ impl BrokerMcpExecutor {
         ctx: &McpCallContext,
         args: ResourceProjectAccessEvaluateArgs,
     ) -> McpToolExecutionOutput {
-        let verified_caller = match ctx.principal.trust_zone {
-            TrustZone::InClusterPod => {
-                let id = match self.require_verified_pod(ctx, None).await {
-                    Ok(id) => id,
-                    Err(out) => return *out,
-                };
-                let Some(project_id) = pod_bound_project(&id).map(str::to_string) else {
-                    return McpToolExecutionOutput::err(
-                        "unbound_caller_project",
-                        "caller pod is missing a verified project binding",
-                    );
-                };
-                VerifiedCallerIdentity {
-                    project_id: Some(project_id),
-                    thread_id: if id.caller.thread.is_empty() {
-                        None
-                    } else {
-                        Some(id.caller.thread.clone())
-                    },
-                    principal: format!("pod/{}", id.caller.pod),
-                }
-            }
-            _ => {
-                return McpToolExecutionOutput::err(
-                    "unbound_caller_project",
-                    "caller identity is not bound to a verified project pod",
-                );
-            }
-        };
         let req = ProjectAccessRequestV1 {
             schema_version: args.schema_version.unwrap_or(PROJECT_ACCESS_SCHEMA_VERSION),
             kind: args.kind,
@@ -2613,13 +2584,72 @@ impl BrokerMcpExecutor {
             operation: args.operation,
             reason: args.reason,
         };
+        let verified_caller = match ctx.principal.trust_zone {
+            TrustZone::InClusterPod => {
+                let id = match self.require_verified_pod(ctx, None).await {
+                    Ok(id) => id,
+                    Err(out) => return *out,
+                };
+                let thread_id = if id.caller.thread.is_empty() {
+                    None
+                } else {
+                    Some(id.caller.thread.clone())
+                };
+                let principal = format!("pod/{}", id.caller.pod);
+                let Some(project_id) = pod_bound_project(&id).map(str::to_string) else {
+                    let unbound = VerifiedCallerIdentity {
+                        project_id: None,
+                        thread_id,
+                        principal,
+                    };
+                    let _ = self.state.project_access.evaluate(&unbound, &req).await;
+                    return McpToolExecutionOutput::err(
+                        "unbound_caller_project",
+                        "caller pod is missing a verified or unambiguous project binding",
+                    );
+                };
+                VerifiedCallerIdentity {
+                    project_id: Some(project_id),
+                    thread_id,
+                    principal,
+                }
+            }
+            _ => {
+                let unbound = VerifiedCallerIdentity {
+                    project_id: None,
+                    thread_id: None,
+                    principal: format!("agent/{}", ctx.principal.agent),
+                };
+                let _ = self.state.project_access.evaluate(&unbound, &req).await;
+                return McpToolExecutionOutput::err(
+                    "unbound_caller_project",
+                    "caller identity is not bound to a verified project pod",
+                );
+            }
+        };
         let decision = self
             .state
             .project_access
             .evaluate(&verified_caller, &req)
             .await;
+        let audit_decision = match decision.outcome {
+            agent_resource_core::project_access::ProjectAccessOutcome::AutoGranted => {
+                "auto_granted"
+            }
+            agent_resource_core::project_access::ProjectAccessOutcome::RequiresApproval => {
+                "requires_approval"
+            }
+            agent_resource_core::project_access::ProjectAccessOutcome::Denied => "denied",
+        };
         match serde_json::to_value(&decision) {
-            Ok(val) => McpToolExecutionOutput::ok(val),
+            Ok(val) => McpToolExecutionOutput {
+                is_error: false,
+                structured_content: val,
+                text: None,
+                approval_id: None,
+                decision: Some(audit_decision.to_string()),
+                reason: Some(decision.reason_code),
+            },
             Err(e) => McpToolExecutionOutput::err("internal_error", e.to_string()),
         }
     }
@@ -6914,21 +6944,32 @@ struct ScopeExtendBody {
     request_id: Option<String>,
 }
 
+/// Returns the pod's verified project binding from labels/annotations.
+///
+/// Fails closed (returns `None`) if no project binding is set OR if multiple
+/// binding keys/sources are present with conflicting values.
+///
+/// Security requirement: agent service accounts MUST NOT have RBAC permission
+/// to patch pod labels or annotations containing `agent-resource/project` or
+/// `agent-resource.io/project`.
 fn pod_bound_project(id: &IdentifiedPod) -> Option<&str> {
     const PROJECT_KEYS: &[&str] = &["agent-resource/project", "agent-resource.io/project"];
+    let mut found: Option<&str> = None;
     for key in PROJECT_KEYS {
-        if let Some(v) = id.labels.get(*key).map(String::as_str)
-            && !v.trim().is_empty()
-        {
-            return Some(v.trim());
-        }
-        if let Some(v) = id.annotations.get(*key).map(String::as_str)
-            && !v.trim().is_empty()
-        {
-            return Some(v.trim());
+        for source in [&id.labels, &id.annotations] {
+            if let Some(v) = source.get(*key).map(String::as_str) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    match found {
+                        None => found = Some(trimmed),
+                        Some(prev) if prev == trimmed => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
         }
     }
-    None
+    found
 }
 
 fn pod_can_access_scope(
@@ -6991,26 +7032,35 @@ async fn handle_project_access_evaluate(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
+    let thread_id = if id.caller.thread.is_empty() {
+        None
+    } else {
+        Some(id.caller.thread.clone())
+    };
+    let principal = format!("pod/{}", id.caller.pod);
     let Some(project_id) = pod_bound_project(&id).map(str::to_string) else {
+        let unbound = VerifiedCallerIdentity {
+            project_id: None,
+            thread_id,
+            principal,
+        };
+        let _ = st.project_access.evaluate(&unbound, &req).await;
         return ApiError::new(
             StatusCode::FORBIDDEN,
             "unbound_caller_project",
-            "caller pod is missing a verified project binding",
+            "caller pod is missing a verified or unambiguous project binding",
         )
         .into_response();
     };
-    if let Err(msg) = req.validate() {
-        return ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", msg).into_response();
-    }
     let caller = VerifiedCallerIdentity {
         project_id: Some(project_id),
-        thread_id: if id.caller.thread.is_empty() {
-            None
-        } else {
-            Some(id.caller.thread.clone())
-        },
-        principal: format!("pod/{}", id.caller.pod),
+        thread_id,
+        principal,
     };
+    if let Err(msg) = req.validate() {
+        let _ = st.project_access.evaluate(&caller, &req).await;
+        return ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", msg).into_response();
+    }
     let decision = st.project_access.evaluate(&caller, &req).await;
     (StatusCode::OK, Json(decision)).into_response()
 }
