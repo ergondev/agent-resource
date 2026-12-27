@@ -1,17 +1,39 @@
 {
-  "schema_version": 1,
-  "component": "agent-resource",
+  "schemaVersion": "agent-foundry.compatibility.v1",
+  "repository": "ergondev/agent-resource",
   "version": "0.4.0",
-  "contracts": [
-    "storage-mount-v1",
-    "approval-contract-v1",
-    "project-access-v1",
-    "external-mounts-v1",
-    "compatibility-v1"
-  ],
+  "nextVersion": "0.5.0",
+  "contracts": {
+    "storage-mount-v1": {
+      "schemaVersion": "agent-resource.storage-mount.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/storage-mount-v1.schema.json",
+      "specPath": null
+    },
+    "approval-contract-v1": {
+      "schemaVersion": "agent-resource.approval-contract.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/approval-contract-v1.schema.json",
+      "specPath": null
+    },
+    "project-access-v1": {
+      "schemaVersion": "agent-resource.project-access.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/project-access-v1.schema.json",
+      "specPath": null
+    }
+  },
   "peers": {
+    "agent-foundry": {
+      "repository": "ergondev/agent-foundry",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "compatibility-v1"
+      ]
+    },
     "agent-depot": {
-      "range": ">=0.1.0, <1.0.0",
+      "repository": "ergondev/agent-depot",
+      "versionRange": ">=0.1.0, <1.0.0",
       "contracts": [
         "storage-catalogue-v1",
         "ephemeral-scratch-v1",
@@ -23,7 +45,8 @@
       ]
     },
     "agent-toolset": {
-      "range": ">=0.1.0, <1.0.0",
+      "repository": "ergondev/agent-toolset",
+      "versionRange": ">=0.1.0, <1.0.0",
       "contracts": [
         "catalogue-v1",
         "compatibility-v1"

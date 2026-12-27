@@ -771,6 +771,19 @@ impl HostXfsMountSpec {
         validate_mount_target_not_protected("host_mount_path", &host_path, self.class)?;
         if self.class == StorageMountClass::External {
             validate_external_mount_path(&self.container_mount_path)?;
+        } else {
+            let norm_container = normalize_absolute_path(&self.container_mount_path);
+            if norm_container == CANONICAL_EXTERNAL_MOUNT_PREFIX
+                || norm_container.starts_with(&format!("{CANONICAL_EXTERNAL_MOUNT_PREFIX}/"))
+            {
+                return Err(StorageMountValidationError::InvalidField {
+                    field: "container_mount_path",
+                    detail: format!(
+                        "{:?} is reserved exclusively for StorageMountClass::External",
+                        self.container_mount_path
+                    ),
+                });
+            }
         }
         validate_mount_target_not_protected(
             "container_mount_path",
@@ -888,6 +901,17 @@ impl EphemeralScratchContract {
                 return Err(StorageMountValidationError::InvalidField {
                     field: "scratch.env_vars",
                     detail: format!("forbidden env var name {k:?}"),
+                });
+            }
+            if EXTERNAL_MOUNT_RESERVED_ENV_PREFIXES
+                .iter()
+                .any(|prefix| k.starts_with(prefix))
+            {
+                return Err(StorageMountValidationError::InvalidField {
+                    field: "scratch.env_vars",
+                    detail: format!(
+                        "env var {k:?} uses a reserved external-mount prefix ({EXTERNAL_MOUNT_RESERVED_ENV_PREFIXES:?})"
+                    ),
                 });
             }
             if v.chars().any(|c| c.is_control()) {
@@ -1769,5 +1793,102 @@ mod tests {
             "valid external mount manifest rejected by schema: {:?}",
             validator.iter_errors(&val).collect::<Vec<_>>()
         );
+
+        // L1: Non-external classes must not mount at /external or /external/...
+        for bad_path in ["/external", "/external/media", "/external/a/b"] {
+            let mut bad = sample_manifest();
+            bad.mounts[0].container_mount_path = bad_path.to_string();
+            assert!(
+                bad.validate(&policy).is_err(),
+                "non-external mount must not target {bad_path:?}"
+            );
+        }
+
+        // L2: Scratch env_vars must reject reserved external-mount prefixes.
+        for bad_env in [
+            "FILEDECK_URL",
+            "FILEDECK_TOKEN",
+            "AGENT_DEPOT_EXTERNAL_MOUNTS",
+        ] {
+            let mut bad = sample_manifest();
+            bad.scratch
+                .env_vars
+                .insert(bad_env.to_string(), "value".to_string());
+            assert!(
+                bad.validate(&policy).is_err(),
+                "scratch env_vars must reject reserved prefix key {bad_env:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compatibility_json_conforms_to_v1_and_matches_workspace() {
+        let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let compat_path = root_dir.join("compatibility.json");
+        let raw = std::fs::read_to_string(&compat_path).expect("compatibility.json must exist");
+        let doc: serde_json::Value =
+            serde_json::from_str(&raw).expect("compatibility.json must be valid JSON");
+
+        assert_eq!(doc["schemaVersion"], "agent-foundry.compatibility.v1");
+        assert_eq!(doc["repository"], "ergondev/agent-resource");
+        assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            doc["nextVersion"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "nextVersion must be non-empty"
+        );
+
+        let contracts = doc["contracts"]
+            .as_object()
+            .expect("contracts must be an object");
+        assert!(!contracts.is_empty());
+        for (name, entry) in contracts {
+            assert!(
+                entry["schemaVersion"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "contract {name} missing schemaVersion"
+            );
+            assert!(
+                entry["version"].as_str().is_some_and(|s| !s.is_empty()),
+                "contract {name} missing version"
+            );
+            let schema_path = entry["schemaPath"]
+                .as_str()
+                .expect("contract missing schemaPath");
+            assert!(
+                root_dir.join(schema_path).is_file(),
+                "contract {name} schemaPath {schema_path:?} does not exist in repo"
+            );
+            assert!(
+                entry.get("specPath").is_some(),
+                "contract {name} missing specPath key"
+            );
+        }
+
+        let peers = doc["peers"].as_object().expect("peers must be an object");
+        assert!(peers.contains_key("agent-foundry"));
+        assert!(peers.contains_key("agent-depot"));
+        assert!(peers.contains_key("agent-toolset"));
+        for (peer_name, peer) in peers {
+            assert!(
+                peer["repository"].as_str().is_some_and(|s| s.contains('/')),
+                "peer {peer_name} missing valid repository"
+            );
+            assert!(
+                peer["versionRange"].as_str().is_some_and(|s| !s.is_empty()),
+                "peer {peer_name} missing versionRange"
+            );
+            assert!(
+                peer["contracts"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty()),
+                "peer {peer_name} missing non-empty contracts"
+            );
+        }
     }
 }
