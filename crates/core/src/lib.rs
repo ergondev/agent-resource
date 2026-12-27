@@ -39,6 +39,7 @@ pub mod units;
 pub mod warner;
 pub mod window;
 pub mod xfs_mount;
+pub mod xfs_repair;
 
 use std::net::SocketAddr;
 
