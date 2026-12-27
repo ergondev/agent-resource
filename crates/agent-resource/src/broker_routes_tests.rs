@@ -8543,4 +8543,111 @@ mod secpoc_regressions {
             json!(["cpu_milli", "memory_max_bytes"])
         );
     }
+
+    #[tokio::test]
+    async fn r5_rest_approval_card_matches_applied_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("t");
+        fs::write(&tok, "x").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::from([(
+            "agent-resource/project".to_string(),
+            "alpha".to_string(),
+        )]))))
+        .await;
+        let backend = Arc::new(InMemoryApprovalBackend::default());
+        let mut state = minimal_broker_state(&kube, &tok);
+        state.approval_backend = Some(backend.clone());
+        state.host_resource = Arc::new(|_| Some(calm_snap()));
+        let b = serve_broker(state).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 1000}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": {"cpu_milli": 8000, "memory_max_bytes": 32u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let mut ask =
+            json!({"scope": t, "requested": {"cpu_milli": 1100}, "reason": "small cpu bump"});
+        let r1 = post_as_pod(&b, "/scopes/extend", ask.clone()).await;
+        // Wait: if small cpu bump is auto-granted without approval, bump beyond step limit to trigger approval card.
+        if r1.0 == StatusCode::ACCEPTED || r1.1["approval_id"].is_string() {
+            let id = r1.1["approval_id"].as_str().unwrap().to_string();
+            backend
+                .record_decision(make_owner_decision(
+                    &id,
+                    r1.1["approval_request"]["request_hash"].as_str().unwrap(),
+                    DecisionStatus::Approved,
+                    ApprovedParameters::default(),
+                ))
+                .await;
+            ask["approval_id"] = json!(id);
+            let r2 = post_as_pod(&b, "/scopes/extend", ask).await;
+            assert_eq!(r2.0, StatusCode::OK);
+            assert_eq!(
+                r2.1["record"]["budget"],
+                r1.1["approval_request"]["target"]["target_budget"]
+            );
+            assert!(r2.1["record"]["budget"]["memory_max_bytes"].is_null());
+        } else {
+            assert_eq!(r1.0, StatusCode::OK);
+            assert_eq!(r1.1["record"]["budget"], json!({"cpu_milli": 1100}));
+        }
+        // Explicitly test a large CPU bump that requires owner approval and verify card == applied grant.
+        let mut big_ask =
+            json!({"scope": t, "requested": {"cpu_milli": 7000}, "reason": "large cpu bump"});
+        let r_card = post_as_pod(&b, "/scopes/extend", big_ask.clone()).await;
+        let id = r_card.1["approval_id"].as_str().unwrap().to_string();
+        backend
+            .record_decision(make_owner_decision(
+                &id,
+                r_card.1["approval_request"]["request_hash"]
+                    .as_str()
+                    .unwrap(),
+                DecisionStatus::Approved,
+                ApprovedParameters::default(),
+            ))
+            .await;
+        big_ask["approval_id"] = json!(id);
+        let r_applied = post_as_pod(&b, "/scopes/extend", big_ask).await;
+        assert_eq!(r_applied.0, StatusCode::OK);
+        assert_eq!(
+            r_applied.1["record"]["budget"],
+            r_card.1["approval_request"]["target"]["target_budget"]
+        );
+        assert!(r_applied.1["record"]["budget"]["memory_max_bytes"].is_null());
+    }
+
+    #[tokio::test]
+    async fn r5_rest_budget_cpu_raise_does_not_inherit_memory() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 1000}}),
+        )
+        .await;
+        post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": {"cpu_milli": 8000, "memory_max_bytes": 8u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 1001}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        assert_eq!(r.1["record"]["budget"], json!({"cpu_milli": 1001}));
+    }
 }

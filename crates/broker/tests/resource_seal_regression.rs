@@ -167,17 +167,20 @@ async fn h3_omitted_dimensions_inherit_sealed_limits() {
 
 #[tokio::test]
 async fn h3_h4_pressure_caps_cannot_be_stripped_without_approval() {
-    let (b, _) = mk();
+    let (b, enf) = mk();
     let n = Utc::now();
     let t = ResourceScope::thread("p", "t");
     let c = ResourceBudget {
         pressure: Some(PressureThresholds::conservative_default()),
         ..Default::default()
     };
+    b.set_budget_with_host(t.clone(), c.clone(), &calm_host(), n)
+        .await
+        .unwrap();
     b.seal_scope(t.clone(), seal(c), n).await.unwrap();
 
     // Stripping via empty PressureThresholds::default() must preserve existing caps
-    // (merge field-by-field, never wipe).
+    // (merge field-by-field, never wipe) in both stored budget and enforced budget.
     let out = b
         .extend_scope(
             ScopeExtendRequest {
@@ -198,6 +201,16 @@ async fn h3_h4_pressure_caps_cannot_be_stripped_without_approval() {
     let rec = out.record.unwrap();
     assert_eq!(
         rec.budget.pressure,
+        Some(PressureThresholds::conservative_default())
+    );
+    let last_enforced = enf
+        .applied()
+        .into_iter()
+        .rev()
+        .find(|(s, _)| s == &t)
+        .unwrap();
+    assert_eq!(
+        last_enforced.1.pressure,
         Some(PressureThresholds::conservative_default())
     );
 

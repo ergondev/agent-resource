@@ -93,6 +93,7 @@ pub enum EnforcementStatus {
     Pending,
     Applied,
     PartiallyApplied,
+    Drifted,
 }
 
 /// Persisted state for a single hierarchical resource scope.
@@ -246,12 +247,10 @@ pub trait ResourceSealStore: Send + Sync {
     /// active caps and accurately report `unenforced_dimensions`.
     async fn resolve_enforced_budget(
         &self,
-        _scope: &ResourceScope,
+        scope: &ResourceScope,
         budget: &ResourceBudget,
-        _self_seal: Option<&ResourceSeal>,
-    ) -> Result<ResourceBudget, ScopeStoreError> {
-        Ok(budget.clone())
-    }
+        self_seal: Option<&ResourceSeal>,
+    ) -> Result<ResourceBudget, ScopeStoreError>;
 }
 
 fn push_ring<T>(vec: &mut Vec<T>, item: T, max_len: usize) {
@@ -959,6 +958,7 @@ impl SealStoreEngine {
 
     fn mark_drifted(&mut self, scope: &ResourceScope, reason: String) -> Option<ScopeRecord> {
         let entry = self.map.get_mut(&scope.path())?;
+        entry.enforcement_status = EnforcementStatus::Drifted;
         entry.enforcer_drifted = true;
         entry.drift_reason = Some(reason);
         Some(entry.clone())
@@ -1733,18 +1733,43 @@ impl ResourceSealBroker {
         previous: Vec<(String, Option<ScopeRecord>)>,
         cause: &ScopeStoreError,
     ) {
-        let mut drift_errors: Vec<(ResourceScope, String)> = Vec::new();
-        let mut drifted_new_keys: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
+        // Restore previously existing store records FIRST so that `resolve_enforced_budget`
+        // reads the rolled-back ancestor seals when re-applying enforcer limits.
+        let existing_restore: Vec<(String, Option<ScopeRecord>)> = previous
+            .iter()
+            .filter(|(_, prev_opt)| prev_opt.is_some())
+            .cloned()
+            .collect();
+        if !existing_restore.is_empty()
+            && let Err(store_err) = self.store.rollback_records(existing_restore).await
+        {
+            eprintln!("scope store rollback failed after ({cause}): {store_err}");
+        }
 
-        for (key, prev_opt) in &previous {
+        let mut drift_errors: Vec<(ResourceScope, String)> = Vec::new();
+        let mut clean_new_keys: Vec<(String, Option<ScopeRecord>)> = Vec::new();
+
+        for (key, prev_opt) in previous {
             match prev_opt {
                 Some(prev) => {
-                    let prev_enforced = self
+                    let prev_enforced = match self
                         .store
                         .resolve_enforced_budget(&prev.scope, &prev.budget, Some(&prev.seal))
                         .await
-                        .unwrap_or_else(|_| prev.budget.clone());
+                    {
+                        Ok(b) => b,
+                        Err(res_err) => {
+                            let msg = format!(
+                                "enforcer rollback budget resolution failed after ({cause}): {res_err}"
+                            );
+                            eprintln!(
+                                "scope enforcer drift detected on {}: {msg}",
+                                prev.scope.path()
+                            );
+                            drift_errors.push((prev.scope, msg));
+                            continue;
+                        }
+                    };
                     if let Err(rb_err) = self
                         .enforcer
                         .apply_budget(&prev.scope, &prev_enforced)
@@ -1755,42 +1780,50 @@ impl ResourceSealBroker {
                             "scope enforcer drift detected on {}: {msg}",
                             prev.scope.path()
                         );
-                        drift_errors.push((prev.scope.clone(), msg));
+                        drift_errors.push((prev.scope, msg));
                     }
                 }
                 None => {
-                    let Ok(scope) = ResourceScope::parse_path(key) else {
+                    let Ok(scope) = ResourceScope::parse_path(&key) else {
                         eprintln!(
                             "scope enforcer rollback skipped unparseable scope key '{key}' after ({cause})"
                         );
+                        clean_new_keys.push((key, None));
                         continue;
                     };
-                    let reset_budget = self
+                    let reset_budget = match self
                         .store
                         .resolve_enforced_budget(&scope, &ResourceBudget::default(), None)
                         .await
-                        .unwrap_or_default();
+                    {
+                        Ok(b) => b,
+                        Err(res_err) => {
+                            let msg = format!(
+                                "enforcer reset rollback budget resolution failed on new scope after ({cause}): {res_err}"
+                            );
+                            eprintln!("scope enforcer drift detected on {key}: {msg}");
+                            drift_errors.push((scope, msg));
+                            continue;
+                        }
+                    };
                     if let Err(rb_err) = self.enforcer.apply_budget(&scope, &reset_budget).await {
                         let msg = format!(
                             "enforcer reset rollback failed on new scope after ({cause}): {rb_err}"
                         );
                         eprintln!("scope enforcer drift detected on {key}: {msg}");
-                        drifted_new_keys.insert(key.clone());
                         drift_errors.push((scope, msg));
+                    } else {
+                        clean_new_keys.push((key, None));
                     }
                 }
             }
         }
 
-        // Keep brand-new scopes in the store when enforcer reset failed so drift is visible.
-        let to_rollback: Vec<(String, Option<ScopeRecord>)> = previous
-            .into_iter()
-            .filter(|(k, prev)| prev.is_some() || !drifted_new_keys.contains(k))
-            .collect();
-        if !to_rollback.is_empty()
-            && let Err(store_err) = self.store.rollback_records(to_rollback).await
+        // Remove brand-new scopes whose enforcer reset succeeded; keep drifted ones in the store.
+        if !clean_new_keys.is_empty()
+            && let Err(store_err) = self.store.rollback_records(clean_new_keys).await
         {
-            eprintln!("scope store rollback failed after ({cause}): {store_err}");
+            eprintln!("scope store new-scope rollback failed after ({cause}): {store_err}");
         }
         for (scope, msg) in drift_errors {
             if let Err(drift_err) = self.store.mark_drifted(&scope, msg).await {
@@ -1972,11 +2005,18 @@ impl ResourceSealBroker {
         let rec = res
             .record
             .expect("committed extend_scope must return a record");
-        let enforced = self
+        let enforced = match self
             .store
             .resolve_enforced_budget(&req.scope, &rec.budget, Some(&rec.seal))
             .await
-            .unwrap_or_else(|_| rec.budget.clone());
+        {
+            Ok(b) => b,
+            Err(e) => {
+                self.rollback_enforcer_and_store(vec![(req.scope.path(), res.previous)], &e)
+                    .await;
+                return Err(e);
+            }
+        };
         match self.enforcer.apply_budget(&req.scope, &enforced).await {
             Ok(report) => {
                 let unenforced = report.unenforced_dimensions;
@@ -2658,5 +2698,263 @@ mod tests {
             std::fs::read_to_string(d.path().join("project/p/thread/t/memory.max")).unwrap();
         assert_eq!(proj.trim(), (4 * GIB).to_string());
         assert_eq!(thread.trim(), (4 * GIB).to_string());
+    }
+
+    #[derive(Default)]
+    struct R5RecordingKernel {
+        live: Mutex<BTreeMap<String, ResourceBudget>>,
+        fail_on: Mutex<Option<String>>,
+    }
+
+    impl R5RecordingKernel {
+        fn mem(&self, scope: &ResourceScope) -> Option<u64> {
+            self.live
+                .lock()
+                .unwrap()
+                .get(&scope.path())
+                .and_then(|b| b.memory_max_bytes)
+        }
+    }
+
+    #[async_trait]
+    impl ResourceSealEnforcer for R5RecordingKernel {
+        async fn apply_budget(
+            &self,
+            scope: &ResourceScope,
+            budget: &ResourceBudget,
+        ) -> Result<EnforcerApplyReport, ScopeStoreError> {
+            let mut fail = self.fail_on.lock().unwrap();
+            if fail.as_deref() == Some(scope.path().as_str()) {
+                *fail = None;
+                return Err(ScopeStoreError::Enforcer("EIO".into()));
+            }
+            self.live
+                .lock()
+                .unwrap()
+                .insert(scope.path(), budget.clone());
+            Ok(EnforcerApplyReport::default())
+        }
+    }
+
+    async fn run_failed_seal_change(old: u64, new: u64) -> (Option<u64>, ScopeRecord, ScopeRecord) {
+        let kernel = Arc::new(R5RecordingKernel::default());
+        let broker = ResourceSealBroker::new(
+            Arc::new(MemResourceSealStore::new()),
+            kernel.clone(),
+            ExtensionHeadroomPolicy::default(),
+        );
+        let now = Utc::now();
+        let host = calm_host();
+        let p = ResourceScope::project("p");
+        let a = ResourceScope::thread("p", "a");
+        let z = ResourceScope::thread("p", "z");
+        let seal_mem = |b| {
+            ResourceSeal::sealed(
+                ResourceBudget {
+                    memory_max_bytes: Some(b),
+                    ..Default::default()
+                },
+                "owner",
+                "cap",
+                now,
+            )
+        };
+        broker
+            .seal_scope_with_host(p.clone(), seal_mem(old), &host, now)
+            .await
+            .unwrap();
+        for t in [&a, &z] {
+            broker
+                .set_budget_with_host(t.clone(), ResourceBudget::default(), &host, now)
+                .await
+                .unwrap();
+        }
+        assert_eq!(kernel.mem(&a), Some(old));
+        *kernel.fail_on.lock().unwrap() = Some(z.path());
+        broker
+            .seal_scope_checked(
+                p.clone(),
+                seal_mem(new),
+                true,
+                Some("ap".into()),
+                None,
+                &host,
+                now,
+            )
+            .await
+            .unwrap_err();
+        (
+            kernel.mem(&a),
+            broker.get_scope(&a).await.unwrap().unwrap(),
+            broker.get_scope(&p).await.unwrap().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn r5_failed_relax_rollback_restores_descendant_limit() {
+        let (live, ra, rp) = run_failed_seal_change(4 * GIB, 64 * GIB).await;
+        assert_eq!(live, Some(4 * GIB));
+        assert_eq!(rp.seal.ceiling.memory_max_bytes, Some(4 * GIB));
+        assert!(!ra.enforcer_drifted);
+    }
+
+    #[tokio::test]
+    async fn r5_failed_tighten_rollback_restores_descendant_limit() {
+        let (live, ra, rp) = run_failed_seal_change(64 * GIB, 4 * GIB).await;
+        assert_eq!(live, Some(64 * GIB));
+        assert_eq!(rp.seal.ceiling.memory_max_bytes, Some(64 * GIB));
+        assert!(!ra.enforcer_drifted);
+    }
+
+    #[tokio::test]
+    async fn r5_owner_approved_cpu_extend_does_not_grant_memory_ceiling() {
+        let broker = ResourceSealBroker::new(
+            Arc::new(MemResourceSealStore::new()),
+            Arc::new(R5RecordingKernel::default()),
+            ExtensionHeadroomPolicy::default(),
+        );
+        let now = Utc::now();
+        let host = calm_host();
+        let t = ResourceScope::thread("p", "t");
+        broker
+            .set_budget_with_host(
+                t.clone(),
+                ResourceBudget {
+                    cpu_milli: Some(1000),
+                    ..Default::default()
+                },
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        broker
+            .seal_scope_with_host(
+                t.clone(),
+                ResourceSeal::sealed(
+                    ResourceBudget {
+                        cpu_milli: Some(8000),
+                        memory_max_bytes: Some(64 * GIB),
+                        ..Default::default()
+                    },
+                    "owner",
+                    "cap",
+                    now,
+                ),
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        let outcome = broker
+            .extend_scope(
+                ScopeExtendRequest {
+                    scope: t,
+                    requested: ResourceBudget {
+                        cpu_milli: Some(1100),
+                        ..Default::default()
+                    },
+                    reason: "cpu bump".into(),
+                    approval_id: Some("ap".into()),
+                    owner_approved: true,
+                },
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        let rec = outcome.record.unwrap();
+        assert_eq!(rec.budget.cpu_milli, Some(1100));
+        assert_eq!(rec.budget.memory_max_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn r5_auto_cpu_extend_does_not_inherit_memory_ceiling() {
+        let broker = ResourceSealBroker::new(
+            Arc::new(MemResourceSealStore::new()),
+            Arc::new(R5RecordingKernel::default()),
+            ExtensionHeadroomPolicy::default(),
+        );
+        let now = Utc::now();
+        let host = calm_host();
+        let t = ResourceScope::thread("p", "t");
+        broker
+            .set_budget_with_host(
+                t.clone(),
+                ResourceBudget {
+                    cpu_milli: Some(1000),
+                    ..Default::default()
+                },
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        broker
+            .seal_scope_with_host(
+                t.clone(),
+                ResourceSeal::sealed(
+                    ResourceBudget {
+                        cpu_milli: Some(8000),
+                        memory_max_bytes: Some(8 * GIB),
+                        ..Default::default()
+                    },
+                    "owner",
+                    "cap",
+                    now,
+                ),
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        let outcome = broker
+            .extend_scope(
+                ScopeExtendRequest {
+                    scope: t,
+                    requested: ResourceBudget {
+                        cpu_milli: Some(1001),
+                        ..Default::default()
+                    },
+                    reason: "tiny cpu bump".into(),
+                    approval_id: None,
+                    owner_approved: false,
+                },
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        let rec = outcome.record.unwrap();
+        assert_eq!(rec.budget.cpu_milli, Some(1001));
+        assert_eq!(rec.budget.memory_max_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn r5_mark_drifted_sets_enforcement_status_to_drifted() {
+        let store = MemResourceSealStore::new();
+        let now = Utc::now();
+        let scope = ResourceScope::thread("p", "t");
+        store
+            .upsert_budget(
+                scope.clone(),
+                ResourceBudget {
+                    cpu_milli: Some(1000),
+                    ..Default::default()
+                },
+                &calm_host(),
+                &ExtensionHeadroomPolicy::default(),
+                now,
+            )
+            .await
+            .unwrap();
+        store.mark_enforced(&scope, vec![]).await.unwrap();
+        let drifted = store
+            .mark_drifted(&scope, "rollback failed".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(drifted.enforcer_drifted);
+        assert_eq!(drifted.enforcement_status, EnforcementStatus::Drifted);
     }
 }

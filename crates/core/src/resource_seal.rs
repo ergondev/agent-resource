@@ -1668,18 +1668,7 @@ pub fn validate_extension_against_seal_and_headroom(
     }
 
     let merged = current_budget.merged_with(requested_budget);
-    let mut ancestor_ceilings: Vec<&ResourceBudget> = ancestor_seals
-        .iter()
-        .filter(|(_, s)| s.sealed)
-        .map(|(_, s)| &s.ceiling)
-        .collect();
-    if let Some(seal) = self_seal
-        && seal.sealed
-    {
-        ancestor_ceilings.push(&seal.ceiling);
-    }
-    let effective = merged.resolve_effective(&ancestor_ceilings);
-    if let Err(e) = effective.validate() {
+    if let Err(e) = merged.validate() {
         return ExtensionEvaluation::Denied {
             code: "invalid_budget".to_string(),
             reason: e.to_string(),
@@ -1688,8 +1677,7 @@ pub fn validate_extension_against_seal_and_headroom(
 
     // 1. Ancestor sealed ceilings are absolute and fail closed.
     for (ancestor_scope, ancestor_seal) in ancestor_seals {
-        if let Err(e) =
-            validate_child_within_parent(scope, &effective, ancestor_scope, ancestor_seal)
+        if let Err(e) = validate_child_within_parent(scope, &merged, ancestor_scope, ancestor_seal)
         {
             return ExtensionEvaluation::Denied {
                 code: "parent_seal_exceeded".to_string(),
@@ -1698,48 +1686,49 @@ pub fn validate_extension_against_seal_and_headroom(
         }
     }
 
-    // Compute positive deltas across ALL dimensions.
-    let delta_mem = effective
+    // Compute positive deltas across ALL dimensions using `merged` (never inheriting unset
+    // sealed ceilings into the granted budget or approval card).
+    let delta_mem = merged
         .memory_max_bytes
         .unwrap_or(0)
         .saturating_sub(current_budget.memory_max_bytes.unwrap_or(0));
-    let delta_mem_high = effective
+    let delta_mem_high = merged
         .memory_high_bytes
         .unwrap_or(0)
         .saturating_sub(current_budget.memory_high_bytes.unwrap_or(0));
-    let delta_swap = effective
+    let delta_swap = merged
         .swap_max_bytes
         .unwrap_or(0)
         .saturating_sub(current_budget.swap_max_bytes.unwrap_or(0));
-    let delta_storage = effective
+    let delta_storage = merged
         .storage_bytes
         .unwrap_or(0)
         .saturating_sub(current_budget.storage_bytes.unwrap_or(0));
-    let delta_inodes = effective
+    let delta_inodes = merged
         .storage_inodes
         .unwrap_or(0)
         .saturating_sub(current_budget.storage_inodes.unwrap_or(0));
-    let delta_cpu = effective
+    let delta_cpu = merged
         .cpu_milli
         .unwrap_or(0)
         .saturating_sub(current_budget.cpu_milli.unwrap_or(0));
-    let delta_cpu_weight = effective
+    let delta_cpu_weight = merged
         .cpu_weight
         .unwrap_or(0)
         .saturating_sub(current_budget.cpu_weight.unwrap_or(0));
-    let delta_io_read_bps = effective
+    let delta_io_read_bps = merged
         .io_read_bps
         .unwrap_or(0)
         .saturating_sub(current_budget.io_read_bps.unwrap_or(0));
-    let delta_io_write_bps = effective
+    let delta_io_write_bps = merged
         .io_write_bps
         .unwrap_or(0)
         .saturating_sub(current_budget.io_write_bps.unwrap_or(0));
-    let delta_io_read_iops = effective
+    let delta_io_read_iops = merged
         .io_read_iops
         .unwrap_or(0)
         .saturating_sub(current_budget.io_read_iops.unwrap_or(0));
-    let delta_io_write_iops = effective
+    let delta_io_write_iops = merged
         .io_write_iops
         .unwrap_or(0)
         .saturating_sub(current_budget.io_write_iops.unwrap_or(0));
@@ -1747,7 +1736,7 @@ pub fn validate_extension_against_seal_and_headroom(
         || delta_io_write_bps > 0
         || delta_io_read_iops > 0
         || delta_io_write_iops > 0;
-    let pressure_relaxed = match (&current_budget.pressure, &effective.pressure) {
+    let pressure_relaxed = match (&current_budget.pressure, &merged.pressure) {
         (Some(cur), Some(eff)) => eff.relaxed_or_removed_vs(cur),
         (Some(cur), None) if !cur.is_empty() => Some("pressure caps removed".to_string()),
         _ => None,
@@ -1955,7 +1944,7 @@ pub fn validate_extension_against_seal_and_headroom(
     // 3. Check scope's own seal: exceeding a sealed ceiling requires explicit owner approval.
     if let Some(seal) = self_seal
         && seal.sealed
-        && let Err(e) = validate_budget_within_ceiling(&scope.path(), &effective, &seal.ceiling)
+        && let Err(e) = validate_budget_within_ceiling(&scope.path(), &merged, &seal.ceiling)
         && !owner_approved
     {
         return ExtensionEvaluation::RequiresOwnerApproval {
@@ -1964,14 +1953,14 @@ pub fn validate_extension_against_seal_and_headroom(
                 "requested extension exceeds sealed ceiling on {}: {e}",
                 scope.path()
             ),
-            target_budget: effective,
+            target_budget: merged,
         };
     }
 
     // 4. Check automatic step limits across ALL dimensions (require owner approval if exceeded).
     if !owner_approved {
         if delta_mem > policy.auto_raise_max_memory_step_bytes
-            || effective.memory_max_bytes.is_some_and(|m| {
+            || merged.memory_max_bytes.is_some_and(|m| {
                 exceeds_step_ratio(
                     current_budget.memory_max_bytes,
                     m,
@@ -1984,11 +1973,11 @@ pub fn validate_extension_against_seal_and_headroom(
                 reason: format!(
                     "requested memory increase (+{delta_mem} B) exceeds automatic step policy"
                 ),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
         if delta_mem_high > policy.auto_raise_max_memory_high_step_bytes
-            || effective.memory_high_bytes.is_some_and(|m| {
+            || merged.memory_high_bytes.is_some_and(|m| {
                 exceeds_step_ratio(
                     current_budget.memory_high_bytes,
                     m,
@@ -2001,11 +1990,11 @@ pub fn validate_extension_against_seal_and_headroom(
                 reason: format!(
                     "requested memory_high increase (+{delta_mem_high} B) exceeds automatic step policy"
                 ),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
         if delta_swap > policy.auto_raise_max_swap_step_bytes
-            || effective.swap_max_bytes.is_some_and(|s| {
+            || merged.swap_max_bytes.is_some_and(|s| {
                 exceeds_step_ratio(
                     current_budget.swap_max_bytes,
                     s,
@@ -2018,11 +2007,11 @@ pub fn validate_extension_against_seal_and_headroom(
                 reason: format!(
                     "requested swap increase (+{delta_swap} B) exceeds automatic step policy"
                 ),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
         if delta_storage > policy.auto_raise_max_storage_step_bytes
-            || effective.storage_bytes.is_some_and(|s| {
+            || merged.storage_bytes.is_some_and(|s| {
                 exceeds_step_ratio(
                     current_budget.storage_bytes,
                     s,
@@ -2035,11 +2024,11 @@ pub fn validate_extension_against_seal_and_headroom(
                 reason: format!(
                     "requested storage increase (+{delta_storage} B) exceeds automatic step policy"
                 ),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
         if delta_inodes > policy.auto_raise_max_inodes_step
-            || effective.storage_inodes.is_some_and(|i| {
+            || merged.storage_inodes.is_some_and(|i| {
                 exceeds_step_ratio(
                     current_budget.storage_inodes,
                     i,
@@ -2052,11 +2041,11 @@ pub fn validate_extension_against_seal_and_headroom(
                 reason: format!(
                     "requested storage_inodes increase (+{delta_inodes}) exceeds automatic step policy"
                 ),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
         if delta_cpu > policy.auto_raise_max_cpu_step_milli
-            || effective.cpu_milli.is_some_and(|c| {
+            || merged.cpu_milli.is_some_and(|c| {
                 exceeds_step_ratio(
                     current_budget.cpu_milli,
                     c,
@@ -2069,11 +2058,11 @@ pub fn validate_extension_against_seal_and_headroom(
                 reason: format!(
                     "requested CPU increase (+{delta_cpu}m) exceeds automatic step policy"
                 ),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
         if delta_cpu_weight > policy.auto_raise_max_cpu_weight_step
-            || effective.cpu_weight.is_some_and(|w| {
+            || merged.cpu_weight.is_some_and(|w| {
                 exceeds_step_ratio(
                     current_budget.cpu_weight,
                     w,
@@ -2086,19 +2075,19 @@ pub fn validate_extension_against_seal_and_headroom(
                 reason: format!(
                     "requested cpu_weight increase (+{delta_cpu_weight}) exceeds automatic step policy"
                 ),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
         if delta_io_read_bps > policy.auto_raise_max_io_bps_step
             || delta_io_write_bps > policy.auto_raise_max_io_bps_step
-            || effective.io_read_bps.is_some_and(|v| {
+            || merged.io_read_bps.is_some_and(|v| {
                 exceeds_step_ratio(
                     current_budget.io_read_bps,
                     v,
                     policy.auto_raise_max_step_ratio,
                 )
             })
-            || effective.io_write_bps.is_some_and(|v| {
+            || merged.io_write_bps.is_some_and(|v| {
                 exceeds_step_ratio(
                     current_budget.io_write_bps,
                     v,
@@ -2110,19 +2099,19 @@ pub fn validate_extension_against_seal_and_headroom(
                 code: "io_bps_step_exceeds_auto_limit".to_string(),
                 reason: "requested I/O bandwidth increase exceeds automatic step policy"
                     .to_string(),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
         if delta_io_read_iops > policy.auto_raise_max_io_iops_step
             || delta_io_write_iops > policy.auto_raise_max_io_iops_step
-            || effective.io_read_iops.is_some_and(|v| {
+            || merged.io_read_iops.is_some_and(|v| {
                 exceeds_step_ratio(
                     current_budget.io_read_iops,
                     v,
                     policy.auto_raise_max_step_ratio,
                 )
             })
-            || effective.io_write_iops.is_some_and(|v| {
+            || merged.io_write_iops.is_some_and(|v| {
                 exceeds_step_ratio(
                     current_budget.io_write_iops,
                     v,
@@ -2133,7 +2122,7 @@ pub fn validate_extension_against_seal_and_headroom(
             return ExtensionEvaluation::RequiresOwnerApproval {
                 code: "io_iops_step_exceeds_auto_limit".to_string(),
                 reason: "requested I/O IOPS increase exceeds automatic step policy".to_string(),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
         if let Some(detail) = pressure_relaxed {
@@ -2142,13 +2131,13 @@ pub fn validate_extension_against_seal_and_headroom(
                 reason: format!(
                     "relaxing PSI pressure thresholds ({detail}) requires owner approval"
                 ),
-                target_budget: effective,
+                target_budget: merged,
             };
         }
     }
 
     ExtensionEvaluation::AutoGranted {
-        new_budget: effective,
+        new_budget: merged,
         reason: if owner_approved {
             "owner-approved extension within parent ceilings and host headroom".to_string()
         } else {
