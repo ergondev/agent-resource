@@ -723,19 +723,49 @@ impl ThreadGrantStore for KubeThreadGrantStore {
                 && let Ok(grant) = serde_json::from_str::<ThreadGrant>(raw)
                 && !grant.is_active(now)
             {
-                match self
-                    .api
-                    .do_empty::<()>(
-                        Method::DELETE,
-                        &self.lease_path(&item.metadata.name),
-                        None,
-                        None,
-                        Some(self.timeout),
-                    )
-                    .await
-                {
+                let mut preconditions = serde_json::Map::new();
+                if !item.metadata.uid.is_empty() {
+                    preconditions.insert(
+                        "uid".to_string(),
+                        serde_json::Value::String(item.metadata.uid.clone()),
+                    );
+                }
+                if !item.metadata.resource_version.is_empty() {
+                    preconditions.insert(
+                        "resourceVersion".to_string(),
+                        serde_json::Value::String(item.metadata.resource_version.clone()),
+                    );
+                }
+                let delete_res = if preconditions.is_empty() {
+                    self.api
+                        .do_empty::<()>(
+                            Method::DELETE,
+                            &self.lease_path(&item.metadata.name),
+                            None,
+                            None,
+                            Some(self.timeout),
+                        )
+                        .await
+                } else {
+                    let body = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "DeleteOptions",
+                        "preconditions": preconditions,
+                    });
+                    self.api
+                        .do_empty(
+                            Method::DELETE,
+                            &self.lease_path(&item.metadata.name),
+                            Some("application/json"),
+                            Some(&body),
+                            Some(self.timeout),
+                        )
+                        .await
+                };
+                match delete_res {
                     Ok(()) => removed += 1,
-                    Err(e) if e.is_status(404) => {}
+                    // 404: already deleted. 409 / 412: concurrently renewed (uid/resourceVersion changed).
+                    Err(e) if e.is_status(404) || e.is_status(409) || e.is_status(412) => {}
                     Err(e) => return Err(ThreadGrantError::Kube(e)),
                 }
             }
@@ -1198,5 +1228,132 @@ mod tests {
             store.get(&gid).await.unwrap().is_none(),
             "deleted Lease must stay deleted and never be recreated by PUT"
         );
+    }
+
+    #[tokio::test]
+    async fn sweep_sends_delete_preconditions_and_preserves_concurrently_renewed_grant() {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        #[derive(Clone)]
+        struct PrecondState {
+            current_rv: Arc<Mutex<String>>,
+            current_uid: String,
+            delete_saw_preconditions: Arc<Mutex<Option<serde_json::Value>>>,
+            deleted: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        async fn list_leases(
+            State(st): State<PrecondState>,
+        ) -> (StatusCode, Json<serde_json::Value>) {
+            let now = Utc::now();
+            let expired = ThreadGrant {
+                id: "tg-renew-race".to_string(),
+                namespace: "agents".to_string(),
+                owner_thread: "thread-1".to_string(),
+                root_thread: "thread-1".to_string(),
+                scope: GrantScope::ThreadTree,
+                payload: ThreadGrantPayload::PodRaise {
+                    memory_bytes: Some(8 << 30),
+                    cpu_milli: None,
+                },
+                approval_id: "appr-old".to_string(),
+                approved_by: "owner".to_string(),
+                granted_at: now - TimeDelta::hours(2),
+                expires_at: now - TimeDelta::seconds(5),
+                revoked: false,
+                revoked_at: None,
+            };
+            let labels = ThreadGrantLabels::default();
+            // Simulate concurrent renewal bumping resourceVersion from "10" -> "11" right as list returns.
+            *st.current_rv.lock().await = "11".to_string();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "items": [{
+                        "apiVersion": "coordination.k8s.io/v1",
+                        "kind": "Lease",
+                        "metadata": {
+                            "name": grant_lease_name(&expired.id),
+                            "namespace": "broker-ns",
+                            "uid": st.current_uid,
+                            "resourceVersion": "10",
+                            "annotations": {
+                                labels.data_annotation: serde_json::to_string(&expired).unwrap(),
+                            }
+                        },
+                        "spec": {}
+                    }]
+                })),
+            )
+        }
+
+        async fn delete_lease_checked(
+            State(st): State<PrecondState>,
+            AxumPath((_ns, _name)): AxumPath<(String, String)>,
+            body: Option<Json<serde_json::Value>>,
+        ) -> StatusCode {
+            let rv = st.current_rv.lock().await.clone();
+            if let Some(Json(v)) = body {
+                *st.delete_saw_preconditions.lock().await = v.get("preconditions").cloned();
+                let req_rv = v
+                    .pointer("/preconditions/resourceVersion")
+                    .and_then(|x| x.as_str());
+                let req_uid = v.pointer("/preconditions/uid").and_then(|x| x.as_str());
+                if req_rv != Some(rv.as_str()) || req_uid != Some(st.current_uid.as_str()) {
+                    return StatusCode::CONFLICT;
+                }
+            }
+            st.deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+            StatusCode::OK
+        }
+
+        let st = PrecondState {
+            current_rv: Arc::new(Mutex::new("10".to_string())),
+            current_uid: "uid-renew-123".to_string(),
+            delete_saw_preconditions: Arc::new(Mutex::new(None)),
+            deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases",
+                get(list_leases),
+            )
+            .route(
+                "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}",
+                axum::routing::delete(delete_lease_checked),
+            )
+            .with_state(st.clone());
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("token");
+        std::fs::write(&tok, "fake-k8s-token").unwrap();
+        let api = KubeApi::new(format!("http://{addr}"), tok, reqwest::Client::new());
+        let store = KubeThreadGrantStore::new(api, "broker-ns");
+
+        let removed = store.sweep(Utc::now()).await.expect("sweep should succeed");
+        assert_eq!(removed, 0, "renewed grant must not be counted as removed");
+        assert!(
+            !st.deleted.load(std::sync::atomic::Ordering::SeqCst),
+            "renewed grant must not be deleted"
+        );
+        let pre = st
+            .delete_saw_preconditions
+            .lock()
+            .await
+            .clone()
+            .expect("DELETE must send preconditions");
+        assert_eq!(pre["uid"], "uid-renew-123");
+        assert_eq!(pre["resourceVersion"], "10");
     }
 }

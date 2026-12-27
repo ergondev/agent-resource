@@ -38,6 +38,10 @@ use crate::peers::PeerPool;
 use crate::raise::{
     HOST_MAX_CPU_QUOTA_PCT, HostRaiseRequest, apply_host_raise, plan_host_raise_with_current,
 };
+use crate::{
+    DEFAULT_DRAIN_GRACE_PERIOD, DEFAULT_GRACEFUL_DRAIN_TIMEOUT, parse_env_bool, parse_env_duration,
+    serve_with_graceful_drain_and_grace, validate_http_url_with_loopback, wait_for_shutdown,
+};
 
 const HOST_AGENT_MAX_BODY: usize = 64 << 10;
 pub const DEFAULT_HOST_AGENT_LISTEN: &str = "127.0.0.1:8080";
@@ -120,7 +124,10 @@ pub struct HostAgentConfig {
     pub approval_backend_url: Option<String>,
     pub approval_backend_token_file: Option<PathBuf>,
     pub approval_backend_allow_insecure_http: bool,
+    pub approval_self_test_required: bool,
     pub ledger_path: PathBuf,
+    pub drain_timeout: Duration,
+    pub drain_grace_period: Duration,
 }
 
 impl HostAgentConfig {
@@ -145,16 +152,41 @@ impl HostAgentConfig {
         let auth_token = get("AGENT_RESOURCE_HOST_TOKEN")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let approval_backend_url = get("APPROVAL_BACKEND_URL")
+        let approval_backend_allow_insecure_http = match get("APPROVAL_BACKEND_ALLOW_INSECURE_HTTP")
+        {
+            Some(v) if !v.trim().is_empty() => {
+                parse_env_bool(&v, "APPROVAL_BACKEND_ALLOW_INSECURE_HTTP")?
+            }
+            _ => false,
+        };
+        let approval_backend_url = match get("APPROVAL_BACKEND_URL")
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(validate_http_url_with_loopback(
+                &raw,
+                "APPROVAL_BACKEND_URL",
+                approval_backend_allow_insecure_http,
+                true,
+            )?),
+            None => None,
+        };
         let approval_backend_token_file = get("APPROVAL_BACKEND_TOKEN_FILE")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let approval_backend_allow_insecure_http = get("APPROVAL_BACKEND_ALLOW_INSECURE_HTTP")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+        let approval_self_test_required = match get("APPROVAL_SELF_TEST_REQUIRED") {
+            Some(v) if !v.trim().is_empty() => parse_env_bool(&v, "APPROVAL_SELF_TEST_REQUIRED")?,
+            _ => true,
+        };
+        let drain_timeout = match get("DRAIN_TIMEOUT") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_TIMEOUT")?,
+            _ => DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        };
+        let drain_grace_period = match get("DRAIN_GRACE_PERIOD") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_GRACE_PERIOD")?,
+            _ => DEFAULT_DRAIN_GRACE_PERIOD,
+        };
         let ledger_path = get("AGENT_RESOURCE_HOST_LEDGER_PATH")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -182,7 +214,10 @@ impl HostAgentConfig {
             approval_backend_url,
             approval_backend_token_file,
             approval_backend_allow_insecure_http,
+            approval_self_test_required,
             ledger_path,
+            drain_timeout,
+            drain_grace_period,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -747,11 +782,28 @@ pub async fn run_host_agent_with_config(cfg: HostAgentConfig) -> Result<(), Stri
             .map_err(|e| format!("open host ledger {}: {e}", cfg.ledger_path.display()))?,
     );
     let sweep_ledger = ledger.clone();
-    tokio::spawn(async move {
+    if cfg.approval_self_test_required
+        && let Some(ref backend) = approval_backend
+    {
+        backend
+            .self_test()
+            .await
+            .map_err(|e| format!("approval backend self-test failed: {e}"))?;
+    }
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut sweep_shutdown_rx = shutdown_rx.clone();
+    let sweep_handle = tokio::spawn(async move {
         let mut tick = tokio::time::interval(LEDGER_SWEEP_PERIOD);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
         loop {
-            tick.tick().await;
-            let _ = sweep_ledger.sweep(sweep_cutoff(Utc::now())).await;
+            tokio::select! {
+                _ = wait_for_shutdown(&mut sweep_shutdown_rx) => break,
+                _ = tick.tick() => {
+                    let _ = sweep_ledger.sweep(sweep_cutoff(Utc::now())).await;
+                }
+            }
         }
     });
 
@@ -775,14 +827,25 @@ pub async fn run_host_agent_with_config(cfg: HostAgentConfig) -> Result<(), Stri
         .map_err(|e| format!("bind {}: {e}", cfg.listen_addr))?;
     let app = host_agent_router(state);
     let drain_flag = draining.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            drain_flag.store(true, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        })
-        .await
-        .map_err(|e| format!("serve host agent: {e}"))
+    let tx_signal = shutdown_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        drain_flag.store(true, Ordering::SeqCst);
+        let _ = tx_signal.send(true);
+    });
+    let res = serve_with_graceful_drain_and_grace(
+        listener,
+        app,
+        draining,
+        shutdown_rx,
+        cfg.drain_grace_period,
+        cfg.drain_timeout,
+    )
+    .await
+    .map_err(|e| format!("serve host agent: {e}"));
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(cfg.drain_timeout, sweep_handle).await;
+    res
 }
 
 #[cfg(test)]
@@ -1370,6 +1433,40 @@ mod tests {
         assert_eq!(
             replay.json::<serde_json::Value>().await.unwrap()["code"],
             "approval_spent"
+        );
+    }
+
+    #[test]
+    fn host_agent_config_accepts_loopback_http_and_rejects_non_loopback() {
+        let env_map = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let cfg = HostAgentConfig::from_env(env_map(&[("APPROVAL_BACKEND_URL", url)]))
+                .unwrap_or_else(|e| panic!("loopback URL {url} must succeed: {e}"));
+            assert_eq!(cfg.approval_backend_url.as_deref(), Some(url));
+        }
+        let err = HostAgentConfig::from_env(env_map(&[(
+            "APPROVAL_BACKEND_URL",
+            "http://svc:hunter2@approvals.example.com:8080",
+        )]))
+        .expect_err("non-loopback HTTP without opt-in must fail");
+        assert!(
+            !err.contains("hunter2") && !err.contains("svc"),
+            "error message must redact embedded credentials: {err}"
         );
     }
 }

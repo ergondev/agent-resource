@@ -29,6 +29,14 @@ pub trait ApprovalMirror: Send + Sync {
         true
     }
 
+    /// Returns `true` if this mirror is backed by a real approval source.
+    ///
+    /// Placeholder mirrors such as [`NoopApprovalMirror`] return `false` so startup
+    /// self-tests do not treat them as a healthy approval source.
+    fn has_backing_source(&self) -> bool {
+        true
+    }
+
     /// Reads mirrored answers for `(node, thread_id)` since `since`.
     async fn read_answers(
         &self,
@@ -50,6 +58,10 @@ pub struct NoopApprovalMirror;
 #[async_trait]
 impl ApprovalMirror for NoopApprovalMirror {
     fn has_source(&self, _node: &str) -> bool {
+        false
+    }
+
+    fn has_backing_source(&self) -> bool {
         false
     }
 
@@ -184,6 +196,23 @@ struct ReaderAnswerWire {
     by_agent: bool,
 }
 
+/// Structured result returned by [`ApprovalFailover::self_test`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalFailoverSelfTestReport {
+    pub healthy_readers: usize,
+    pub total_readers: usize,
+    pub mirror_healthy: bool,
+    pub errors: Vec<String>,
+}
+
+impl ApprovalFailoverSelfTestReport {
+    /// Returns `true` when at least one real approval source (a healthy reader or
+    /// a backing primary mirror) is available.
+    pub fn has_healthy_source(&self) -> bool {
+        self.healthy_readers > 0 || self.mirror_healthy
+    }
+}
+
 /// Coordinates primary approval reads from an `ApprovalMirror` with automatic failover to
 /// per-node approval readers.
 pub struct ApprovalFailover {
@@ -193,6 +222,7 @@ pub struct ApprovalFailover {
     pub http: reqwest::Client,
     pub max_mirror_lag: Duration,
     fallback_counts: Mutex<HashMap<String, u64>>,
+    self_test_failures: Mutex<HashMap<String, u64>>,
 }
 
 impl ApprovalFailover {
@@ -208,6 +238,7 @@ impl ApprovalFailover {
             http,
             max_mirror_lag: DEFAULT_MIRROR_MAX_LAG,
             fallback_counts: Mutex::new(HashMap::new()),
+            self_test_failures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -221,6 +252,11 @@ impl ApprovalFailover {
         *guard
             .entry(format!("{node}|{}", reason.as_str()))
             .or_insert(0) += 1;
+    }
+
+    async fn record_self_test_failure(&self, node: &str) {
+        let mut guard = self.self_test_failures.lock().await;
+        *guard.entry(node.to_string()).or_insert(0) += 1;
     }
 
     /// Reads the projected approval reader bearer token from disk if configured.
@@ -244,6 +280,121 @@ impl ApprovalFailover {
             }
             None => Ok(None),
         }
+    }
+
+    /// Startup self-test verifying configured reader credentials and probing each
+    /// configured approval reader's `/healthz` endpoint concurrently.
+    ///
+    /// Local misconfigurations (missing/empty/invalid token file or malformed reader URL)
+    /// always return `Err(...)`. Reachability probe failures are recorded in metrics,
+    /// logged with redacted URLs, and returned in [`ApprovalFailoverSelfTestReport::errors`]
+    /// so the caller can decide whether another healthy approval source allows degraded startup.
+    pub async fn self_test(&self) -> Result<ApprovalFailoverSelfTestReport, String> {
+        let token = self.read_reader_token().await?;
+        let mut nodes: Vec<&String> = self.readers.keys().collect();
+        nodes.sort();
+        // Validate every reader URL locally first so malformed config always fails fast.
+        let mut parsed_readers = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let base = &self.readers[node];
+            let redacted_base = crate::common::redact_url_for_log(base);
+            let mut parsed = url::Url::parse(base).map_err(|e| {
+                format!(
+                    "approval reader self-test for node {node:?}: invalid url {redacted_base:?}: {e}"
+                )
+            })?;
+            parsed.set_path("/healthz");
+            parsed.set_query(None);
+            parsed_readers.push((node.clone(), parsed));
+        }
+
+        let total_readers = parsed_readers.len();
+        let mut join_set = tokio::task::JoinSet::new();
+        for (node, parsed) in parsed_readers {
+            let http = self.http.clone();
+            let tok = token.clone();
+            join_set.spawn(async move {
+                let redacted_url = crate::common::redact_url_for_log(parsed.as_str());
+                let mut req = http.get(parsed.as_str());
+                if let Some(ref t) = tok {
+                    req = req.bearer_auth(t);
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => (node, Ok(())),
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let msg = format!(
+                            "approval reader self-test for node {node:?} ({redacted_url}) returned HTTP {status}"
+                        );
+                        (node, Err((Some(status), msg)))
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "approval reader self-test for node {node:?} ({redacted_url}): {}",
+                            e.without_url()
+                        );
+                        (node, Err((None, msg)))
+                    }
+                }
+            });
+        }
+
+        let mut results = Vec::with_capacity(total_readers);
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(entry) => results.push(entry),
+                Err(join_err) => {
+                    results.push((
+                        "<task>".to_string(),
+                        Err((
+                            None,
+                            format!("approval reader self-test task panicked: {join_err}"),
+                        )),
+                    ));
+                }
+            }
+        }
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut healthy_readers = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        for (node, outcome) in results {
+            match outcome {
+                Ok(()) => healthy_readers += 1,
+                Err((status, msg)) => {
+                    self.record_self_test_failure(&node).await;
+                    if let Some(code) = status {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "approval_reader_self_test_degraded",
+                                "node": node,
+                                "status": code,
+                                "error": msg,
+                            })
+                        );
+                    } else {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "approval_reader_self_test_degraded",
+                                "node": node,
+                                "error": msg,
+                            })
+                        );
+                    }
+                    errors.push(msg);
+                }
+            }
+        }
+
+        let mirror_healthy = self.mirror.as_ref().is_some_and(|m| m.has_backing_source());
+        Ok(ApprovalFailoverSelfTestReport {
+            healthy_readers,
+            total_readers,
+            mirror_healthy,
+            errors,
+        })
     }
 
     /// Reads answers directly from a node's approval reader (`GET /approvals?thread=...&since=...`).
@@ -351,6 +502,19 @@ impl ApprovalFailover {
                 ));
             }
         }
+        let st_guard = self.self_test_failures.lock().await;
+        if !st_guard.is_empty() {
+            out.push_str("# HELP agent_approval_reader_self_test_failures_total Approval reader startup self-test probe failures by node.\n");
+            out.push_str("# TYPE agent_approval_reader_self_test_failures_total counter\n");
+            let mut st_nodes: Vec<&String> = st_guard.keys().collect();
+            st_nodes.sort();
+            for node in st_nodes {
+                let n = st_guard[node];
+                out.push_str(&format!(
+                    "agent_approval_reader_self_test_failures_total{{node={node:?}}} {n}\n"
+                ));
+            }
+        }
         if let Some(mirror) = &self.mirror {
             out.push_str(&mirror.render_metrics());
         }
@@ -391,8 +555,12 @@ pub async fn fetch_approval_reader(
     since: DateTime<Utc>,
     bearer_token: Option<&str>,
 ) -> Result<Vec<Answer>, String> {
-    let mut url = url::Url::parse(base_url)
-        .map_err(|e| format!("invalid approval reader URL {base_url:?}: {e}"))?;
+    let mut url = url::Url::parse(base_url).map_err(|e| {
+        format!(
+            "invalid approval reader URL {:?}: {e}",
+            crate::common::redact_url_for_log(base_url)
+        )
+    })?;
     url.set_path("/approvals");
     url.query_pairs_mut()
         .append_pair("thread", thread_id)
@@ -797,6 +965,89 @@ mod tests {
         assert!(
             formatted.contains(": "),
             "expected source chain in: {formatted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn self_test_probes_readers_concurrently_and_redacts_urls() {
+        use axum::routing::get;
+
+        let slow_app = Router::new().route(
+            "/healthz",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                axum::http::StatusCode::UNAUTHORIZED
+            }),
+        );
+        let ln1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = ln1.local_addr().unwrap();
+        let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = ln2.local_addr().unwrap();
+        let ln3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = ln3.local_addr().unwrap();
+        for ln in [ln1, ln2, ln3] {
+            let app = slow_app.clone();
+            tokio::spawn(async move {
+                let _ = axum::serve(ln, app).await;
+            });
+        }
+
+        let mut readers = HashMap::new();
+        readers.insert(
+            "node-c".to_string(),
+            format!("http://svc:hunter%2F2@{addr3}/base?token=secret"),
+        );
+        readers.insert(
+            "node-a".to_string(),
+            format!("http://user:pw@{addr1}/base?api_key=xyz"),
+        );
+        readers.insert("node-b".to_string(), format!("http://{addr2}/base"));
+
+        let fo = ApprovalFailover::new(
+            Some(Arc::new(NoopApprovalMirror)),
+            readers,
+            reqwest::Client::new(),
+        );
+        let start = std::time::Instant::now();
+        let report = fo.self_test().await.expect("returns structured report");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "3x250ms probes must run concurrently, took {elapsed:?}"
+        );
+        assert_eq!(report.total_readers, 3);
+        assert_eq!(report.healthy_readers, 0);
+        assert!(!report.mirror_healthy, "NoopApprovalMirror is not healthy");
+        assert!(!report.has_healthy_source());
+        assert_eq!(report.errors.len(), 3);
+        assert!(report.errors[0].contains("node-a"));
+        assert!(report.errors[1].contains("node-b"));
+        assert!(report.errors[2].contains("node-c"));
+        for err in &report.errors {
+            assert!(!err.contains("hunter"), "secret leaked: {err}");
+            assert!(!err.contains("pw@"), "secret leaked: {err}");
+            assert!(!err.contains("secret"), "query leaked: {err}");
+            assert!(!err.contains("xyz"), "query leaked: {err}");
+        }
+
+        // Raw slash in password fails URL parsing and still redacts userinfo + query.
+        let mut bad_readers = HashMap::new();
+        bad_readers.insert(
+            "node-bad".to_string(),
+            format!("http://svc:hunter/2@{addr3}/base?token=secret"),
+        );
+        let fo_bad = ApprovalFailover::new(None, bad_readers, reqwest::Client::new());
+        let bad_err = fo_bad.self_test().await.unwrap_err();
+        assert!(!bad_err.contains("hunter/2"), "secret leaked: {bad_err}");
+        assert!(!bad_err.contains("secret"), "query leaked: {bad_err}");
+        assert!(
+            bad_err.contains("<redacted>@"),
+            "expected redaction: {bad_err}"
+        );
+        assert!(
+            bad_err.contains("?<redacted>"),
+            "expected query redaction: {bad_err}"
         );
     }
 }

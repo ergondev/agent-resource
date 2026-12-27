@@ -59,8 +59,19 @@ Configure the generic HTTP backend or inject a custom `Arc<dyn ApprovalBackend>`
 | `APPROVAL_BACKEND_ALLOW_INSECURE_HTTP` | `broker`, `agent` | Optional boolean (`true`/`1`) allowing non-loopback `http://` URLs for `HttpApprovalBackend` (default `false`). |
 | `APPROVAL_BACKEND_TOKEN_FILE` | `broker`, `agent` | Optional path to a non-empty bearer token file (re-read on each request to support secret rotation). |
 | `APPROVAL_CALLBACK_HMAC_SECRET_FILE` | `broker` | Optional path to a shared HMAC-SHA256 secret file. When set, mounts `POST /v1/approvals/callback`, verifying `X-Approval-Timestamp` (RFC 3339, +-5 minute skew), replay protection (`409 callback_replay`), and constant-time `X-Approval-Signature: sha256=<hex>` over `<timestamp>.<raw_body>`. |
+| `APPROVAL_SELF_TEST_REQUIRED` | `broker`, `agent` | Optional boolean (`true`/`1`, default `true`) controlling whether startup runs approval reader, approval backend, and HMAC secret self-tests. On `broker`, local misconfigurations fail fast and transient reader/backend network outages degrade with metrics when another approval source is healthy. On `agent`, any backend outage stops startup. |
+| `OWNER_DENY_RETENTION_TTL` | `broker` | Retention TTL for cached `Declined` owner decisions in `CallbackDecisionCache` (default `7d` / `604800s`, matching max grant lifetime). |
 | `AGENT_RESOURCE_HOST_LEDGER_PATH` | `agent` | Path to the persistent JSON `FileLedger` for single-use host raise approval claims (defaults to `$XDG_STATE_HOME/agent-resource/host-ledger.json`, `$HOME/.local/state/agent-resource/host-ledger.json`, or `/var/lib/agent-resource/host-ledger.json`). |
 | `RESOURCE_SEAL_STATE_PATH` | `broker` | Optional path to the durable JSON `FileResourceSealStore` file (with sibling `.lock` file) so resource seals and budgets survive broker restarts. When unset, the broker logs a warning and falls back to an in-memory store. |
+
+### Reliability & Shutdown Configuration
+
+| Environment Variable | Applies To | Description |
+| --- | --- | --- |
+| `DRAIN_GRACE_PERIOD` | `broker`, `agent` | Pre-stop readiness propagation window after `SIGTERM`/`SIGINT` during which `/readyz` returns `503 Service Unavailable` while new connections are still accepted so load balancers can drain endpoints (default `500ms`). |
+| `DRAIN_TIMEOUT` | `broker`, `agent`, `approval-reader`, `approval-reader-db`, `ssh-signer` | Maximum time to wait for in-flight HTTP, mTLS, or Unix-socket connections and background loops to drain after stopping accept (default `30s` for HTTP/mTLS and Unix socket). |
+| `EXPIRY_REAP_INTERVAL` | `broker` | Interval between periodic expiry-reaper sweeps for LAN egress grants, thread grants, and SSH leases (default `15s`, maximum `1h`). |
+| `SOCKET_LOCK_TIMEOUT` | `ssh-signer` | Maximum time to wait when acquiring the exclusive Unix-socket lock file during restart handoff (default `5s`). |
 
 ## Core Feature Flags
 

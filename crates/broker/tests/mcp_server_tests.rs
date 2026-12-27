@@ -1437,3 +1437,193 @@ async fn scope_tools_enforce_hierarchical_acl_and_deny_unknown_fields() {
         .unwrap();
     assert_eq!(unknown_field["error"]["code"], -32602);
 }
+
+#[tokio::test]
+async fn r5_low1_access_status_bare_target_matching_known_kind_blocked_by_bare_deny() {
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+
+    struct KnownKindExecutor;
+    #[async_trait]
+    impl McpToolExecutor for KnownKindExecutor {
+        async fn execute(
+            &self,
+            _ctx: &McpCallContext,
+            call: McpToolCall,
+        ) -> McpToolExecutionOutput {
+            McpToolExecutionOutput::ok(json!({ "executed": call.tool_name() }))
+        }
+        fn known_access_kinds(&self) -> Vec<String> {
+            vec!["db-read".to_string()]
+        }
+    }
+
+    let allow_all = McpAclRule {
+        id: Some("allow-all".to_string()),
+        effect: McpAclEffect::Allow,
+        trust_zones: vec![TrustZone::ExternalAgent],
+        orgs: vec!["*".to_string()],
+        workspaces: vec!["*".to_string()],
+        pods: vec!["*".to_string()],
+        agents: vec!["*".to_string()],
+        tools: vec!["access_status".to_string()],
+        targets: vec!["*".to_string()],
+    };
+    let deny_prod_db = McpAclRule {
+        id: Some("deny-prod-db".to_string()),
+        effect: McpAclEffect::Deny,
+        targets: vec!["prod-db".to_string()],
+        ..allow_all.clone()
+    };
+    let auth = Arc::new(
+        StaticBearerAuthenticator::new()
+            .with_token("good-tok", principal_external())
+            .unwrap(),
+    );
+    let state = McpServerState::new(
+        auth,
+        Arc::new(McpAclPolicy::try_new(vec![allow_all, deny_prod_db]).unwrap()),
+        Arc::new(KnownKindExecutor),
+    )
+    .with_allow_any_host(true);
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            ln,
+            mcp_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let url = format!("http://{addr}/mcp");
+    let client = reqwest::Client::new();
+
+    // All three forms must be blocked consistently by the bare `Deny prod-db` rule.
+    for args in [
+        json!({ "target": "db-read" }),
+        json!({ "kind": "db-read" }),
+        json!({ "target": "db-read/*" }),
+    ] {
+        let resp = client
+            .post(&url)
+            .bearer_auth("good-tok")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "access_status",
+                    "arguments": args,
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["error"]["code"],
+            json!(-32003),
+            "access_status with {args} must be denied (-32003 forbidden) by bare Deny prod-db; got {body}"
+        );
+    }
+
+    // A bare target that is NOT a known access kind and NOT denied still succeeds.
+    let ok_resp = client
+        .post(&url)
+        .bearer_auth("good-tok")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "access_status",
+                "arguments": { "target": "staging-db" },
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let ok_body: serde_json::Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_body["result"]["isError"], json!(false));
+}
+
+#[tokio::test]
+async fn r5_low3_aborted_bad_token_request_still_records_failure_and_rate_limits() {
+    use agent_resource_broker::mcp_acl::{McpAuthError, McpAuthenticator};
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+
+    struct SlowBadAuth;
+    #[async_trait]
+    impl McpAuthenticator for SlowBadAuth {
+        async fn authenticate(
+            &self,
+            _headers: &axum::http::HeaderMap,
+        ) -> Result<McpPrincipal, McpAuthError> {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Err(McpAuthError::InvalidToken)
+        }
+    }
+
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let state = McpServerState::new(
+        Arc::new(SlowBadAuth),
+        Arc::new(McpAclPolicy::deny_all()),
+        Arc::new(StubExecutor),
+    )
+    .with_allow_any_host(true)
+    .with_unauth_rate_limiter(McpRateLimiter::new(3, Duration::from_secs(60)))
+    .with_audit_sink(audit.clone());
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            ln,
+            mcp_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let url = format!("http://{addr}/mcp");
+    let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+
+    // Send 3 bad-token requests that disconnect after 20ms (while SlowBadAuth takes 80ms).
+    let short_client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(20))
+        .build()
+        .unwrap();
+    for _ in 0..3 {
+        let _ = short_client
+            .post(&url)
+            .bearer_auth("bad-tok")
+            .json(&rpc)
+            .send()
+            .await;
+    }
+
+    // Wait for the spawned auth tasks to finish and record their failures.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    // 4th request must now be rate-limited (429), proving aborted bad-token requests were counted.
+    let client = reqwest::Client::new();
+    let fourth = client
+        .post(&url)
+        .bearer_auth("bad-tok")
+        .json(&rpc)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fourth.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "aborted mid-auth bad-token requests must still count toward the rate-limit window"
+    );
+    assert!(
+        audit.events().len() >= 3,
+        "aborted bad-token requests must still emit auth_denied audit events"
+    );
+}

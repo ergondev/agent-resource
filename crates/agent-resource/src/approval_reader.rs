@@ -30,6 +30,11 @@ use agent_resource_core::tls::{
     build_client_tls, build_reader_http_client, build_server_tls, cert_matches_dns_san,
 };
 
+use crate::{
+    DEFAULT_GRACEFUL_DRAIN_TIMEOUT, parse_env_duration, serve_with_graceful_drain,
+    validate_http_url,
+};
+
 pub const READER_TLS_DIR: &str = "/etc/approval-reader-tls";
 const MAX_UPSTREAM_RESPONSE: usize = 1 << 20;
 const MAX_THREAD_ID_LEN: usize = 256;
@@ -141,6 +146,7 @@ pub fn approval_db_router_with_extensions(
 ) -> Router {
     let base = Router::new()
         .route("/healthz", get(handle_db_healthz))
+        .route("/readyz", get(handle_db_healthz))
         .route("/approvals", get(handle_approvals))
         .route("/parent", get(handle_parent))
         .route("/root", get(handle_root))
@@ -598,8 +604,10 @@ async fn handle_standalone_auth(
     if state.allow_livez && req.method() == Method::GET && req.uri().path() == "/livez" {
         return StatusCode::NO_CONTENT.into_response();
     }
-    // `/healthz` is open on the standalone reader for kubelet probes.
-    if req.method() == Method::GET && req.uri().path() == "/healthz" {
+    // `/healthz` and `/readyz` are open on the standalone reader for kubelet probes.
+    if req.method() == Method::GET
+        && (req.uri().path() == "/healthz" || req.uri().path() == "/readyz")
+    {
         return state.inner.clone().oneshot(req).await.into_response();
     }
 
@@ -646,20 +654,46 @@ pub fn reader_metrics_router(metrics: ApprovalMetrics, draining: Arc<AtomicBool>
     )
 }
 
-/// Serves an axum `Router` over mTLS, attaching peer leaf cert DER as `PeerCertDer` extension.
+/// Serves an axum `Router` over mTLS, attaching peer leaf cert DER as `PeerCertDer` extension,
+/// and draining active connections up to [`DEFAULT_GRACEFUL_DRAIN_TIMEOUT`] on shutdown.
 pub async fn serve_mtls(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     app: Router,
     draining: Arc<AtomicBool>,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
+    serve_mtls_with_drain_timeout(
+        listener,
+        acceptor,
+        app,
+        draining,
+        shutdown,
+        DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
+/// Serves an axum `Router` over mTLS, attaching peer leaf cert DER as `PeerCertDer` extension,
+/// and draining active connections bounded by `drain_timeout` on shutdown.
+pub async fn serve_mtls_with_drain_timeout(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: Router,
+    draining: Arc<AtomicBool>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    drain_timeout: Duration,
+) -> Result<(), String> {
+    let (conn_shutdown_tx, conn_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut connections: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                draining.store(true, Ordering::Relaxed);
+                draining.store(true, Ordering::SeqCst);
+                let _ = conn_shutdown_tx.send(true);
                 break;
             }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, _addr) = match accepted {
                     Ok(pair) => pair,
@@ -667,7 +701,8 @@ pub async fn serve_mtls(
                 };
                 let acceptor = acceptor.clone();
                 let app = app.clone();
-                tokio::spawn(async move {
+                let mut conn_shutdown = conn_shutdown_rx.clone();
+                connections.spawn(async move {
                     let tls_stream = match acceptor.accept(stream).await {
                         Ok(s) => s,
                         Err(_) => return,
@@ -689,12 +724,26 @@ pub async fn serve_mtls(
                         }
                     });
                     let io = TokioIo::new(tls_stream);
-                    let _ = HyperBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, TowerToHyperService::new(svc))
-                        .await;
+                    let builder = HyperBuilder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection(io, TowerToHyperService::new(svc));
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = &mut conn => {}
+                        _ = async { let _ = conn_shutdown.wait_for(|v| *v).await; } => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
                 });
             }
         }
+    }
+    if !connections.is_empty() {
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        connections.abort_all();
     }
     Ok(())
 }
@@ -711,6 +760,7 @@ pub struct ApprovalReaderConfig {
     pub auth_audience: String,
     pub auth_username: String,
     pub environment_file: Option<PathBuf>,
+    pub drain_timeout: Duration,
 }
 
 impl ApprovalReaderConfig {
@@ -736,6 +786,17 @@ impl ApprovalReaderConfig {
         let environment_file = get("T3_APPROVAL_ENVIRONMENT_ID_FILE")
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
+        let drain_timeout = match get("DRAIN_TIMEOUT") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_TIMEOUT")?,
+            _ => DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        };
+
+        if !upstream.is_empty() {
+            validate_http_url(&upstream, "T3_APPROVAL_UPSTREAM", true)?;
+        }
+        if !writer_ready_url.is_empty() {
+            validate_http_url(&writer_ready_url, "T3_APPROVAL_WRITER_READY", true)?;
+        }
 
         if tier == "approval-reader-db" {
             if db_path.is_empty()
@@ -773,6 +834,7 @@ impl ApprovalReaderConfig {
             auth_audience,
             auth_username,
             environment_file,
+            drain_timeout,
         })
     }
 }
@@ -827,7 +889,8 @@ pub async fn run_approval_reader_with_extensions(
         let listener = TcpListener::bind(cfg.listen_addr)
             .await
             .map_err(|e| e.to_string())?;
-        serve_mtls(listener, acceptor, guarded, draining, rx).await
+        serve_mtls_with_drain_timeout(listener, acceptor, guarded, draining, rx, cfg.drain_timeout)
+            .await
     } else {
         let api = KubeApi::in_cluster().map_err(|e| e.to_string())?;
         let metrics = ApprovalMetrics::new();
@@ -859,10 +922,21 @@ pub async fn run_approval_reader_with_extensions(
             )
         };
 
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let metrics_router = reader_metrics_router(metrics.clone(), draining.clone());
-        tokio::spawn(async move {
+        let metrics_draining = draining.clone();
+        let metrics_shutdown = shutdown_rx.clone();
+        let metrics_timeout = cfg.drain_timeout;
+        let metrics_handle = tokio::spawn(async move {
             if let Ok(ln) = TcpListener::bind("0.0.0.0:8080").await {
-                let _ = axum::serve(ln, metrics_router).await;
+                let _ = serve_with_graceful_drain(
+                    ln,
+                    metrics_router,
+                    metrics_draining,
+                    metrics_shutdown,
+                    metrics_timeout,
+                )
+                .await;
             }
         });
 
@@ -878,13 +952,19 @@ pub async fn run_approval_reader_with_extensions(
         let listener = TcpListener::bind(cfg.listen_addr)
             .await
             .map_err(|e| e.to_string())?;
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-                draining.store(true, Ordering::Relaxed);
-            })
-            .await
-            .map_err(|e| e.to_string())
+        let drain_flag = draining.clone();
+        let tx_signal = shutdown_tx.clone();
+        tokio::spawn(async move {
+            let _ = rx.await;
+            drain_flag.store(true, Ordering::SeqCst);
+            let _ = tx_signal.send(true);
+        });
+        let res =
+            serve_with_graceful_drain(listener, app, draining, shutdown_rx, cfg.drain_timeout)
+                .await;
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(cfg.drain_timeout, metrics_handle).await;
+        res
     }
 }
 

@@ -261,6 +261,7 @@ fn minimal_broker_state(kube_base: &str, kube_tok: &std::path::Path) -> BrokerSt
         ),
         extra_metrics: None,
         mcp: None,
+        expiry_reaper_metrics: Arc::new(super::ExpiryReaperMetrics::default()),
     }
 }
 

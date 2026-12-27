@@ -478,20 +478,65 @@ pub struct McpAclRule {
     pub targets: Vec<String>,
 }
 
-fn is_malformed_dotted_ipv4(s: &str) -> bool {
-    if !s.contains('.') || s.parse::<Ipv4Addr>().is_ok() {
+fn is_integer_or_hex_ip(raw: &str) -> bool {
+    let s = raw.trim_end_matches('.');
+    if s.is_empty() {
         return false;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn is_numeric_hex_or_x_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'x' || b == b'X')
+}
+
+fn is_malformed_dotted_ipv4(raw: &str) -> bool {
+    let s = raw.trim_end_matches('.');
+    let had_trailing_dot = s.len() != raw.len();
+    if s.is_empty() || !s.contains('.') {
+        return false;
+    }
+    if s.parse::<Ipv4Addr>().is_ok() {
+        return had_trailing_dot;
     }
     if s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return true;
     }
-    // Reject IPv4-like patterns such as "10.0.0.x" where the first 3 dotted labels
-    // are numeric octets.
     let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts[..3]
+    if parts.len() >= 2 && parts.iter().all(|p| is_numeric_hex_or_x_label(p)) {
+        return true;
+    }
+    if parts.len() == 4 {
+        // Reject IPv4-like patterns such as "10.0.0.x" where the first 3 dotted labels
+        // are numeric octets.
+        if parts[..3]
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_ip_dash_range(s: &str) -> bool {
@@ -514,9 +559,19 @@ fn validate_non_cidr_target_part(label: &str, item: &str, part: &str) -> Result<
             "rule '{label}': targets entry {item:?} must not contain whitespace"
         ));
     }
+    if part.contains(',') {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} must not contain ',' (use separate list entries)"
+        ));
+    }
     if part.contains(':') {
         return Err(format!(
             "rule '{label}': targets entry {item:?} contains ':' but is not a valid IPv6 address or CIDR"
+        ));
+    }
+    if is_integer_or_hex_ip(part) {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} uses unsupported integer or hex IP form (use dotted IPv4/CIDR)"
         ));
     }
     if is_malformed_dotted_ipv4(part) {
@@ -541,6 +596,11 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
             "rule '{label}': targets entry {item:?} must not contain whitespace"
         ));
     }
+    if item.contains(',') {
+        return Err(format!(
+            "rule '{label}': targets entry {item:?} must not contain ',' (use separate list entries)"
+        ));
+    }
     if IpCidr::parse(item).is_some() {
         return Ok(());
     }
@@ -551,10 +611,13 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
                 "rule '{label}': targets entry {item:?} is malformed"
             ));
         }
-        // Reject invalid CIDR strings such as "10.0.0.0/33" or "2001:db8::/129".
+        // Reject invalid CIDR strings such as "10.0.0.0/33", "2001:db8::/129",
+        // "167772165/32", "0x0a000005/32", or "10.0.x.x/16".
         let left = segments[0];
         let looks_like_ip = left.parse::<IpAddr>().is_ok()
             || left.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || is_integer_or_hex_ip(left)
+            || is_malformed_dotted_ipv4(left)
             || left.contains(':');
         if looks_like_ip {
             return Err(format!(
@@ -1155,10 +1218,17 @@ impl Drop for McpAuthPermit {
         if self.settled {
             return;
         }
+        // If the spawned auth task panicked while holding this permit, count it
+        // toward the pre-auth rate limit as well as releasing the in-flight slot.
+        let panicked = std::thread::panicking();
+        let now = Instant::now();
         let notify = {
             let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = inner.map.get_mut(&self.key) {
                 entry.in_flight = entry.in_flight.saturating_sub(1);
+                if panicked {
+                    entry.timestamps.push_back(now);
+                }
                 let n = Arc::clone(&entry.notify);
                 if entry.timestamps.is_empty() && entry.in_flight == 0 {
                     inner.map.remove(&self.key);
@@ -2482,5 +2552,58 @@ mod tests {
                 .evaluate(&principal, "scope_status", Some("project/dev/thread/t1"))
                 .is_allow()
         );
+    }
+
+    #[test]
+    fn r5_low2_rejects_commas_integer_hex_ips_and_multi_x_dotted() {
+        let allow_all = McpAclRule {
+            id: Some("allow".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::ExternalAgent],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        for bad in [
+            "10.0.0.5,10.0.0.6",
+            "db-read/10.0.0.5,10.0.0.6",
+            "167772165",
+            "0x0a000005",
+            "0X0A000005",
+            "db-read/167772165",
+            "db-read/0x0a000005",
+            "10.0.x.x",
+            "10.x.x.x",
+            "10.X.0.X",
+            "db-read/10.0.x.x",
+            "0x0a.0.0.5",
+            "0x0a.0x00.0x00.0x05",
+            "0xa.5",
+            "10.x",
+            "10.0.x",
+            "0x0a000005.",
+            "db-read/0x0a.0.0.5",
+            "db-read/0x0a000005.",
+            "10.0.0.5.",
+            "db-read/10.0.0.5.",
+            "10.0.0.5..",
+            "db-read/10.0.0.5..",
+            "0x0a000005..",
+            "db-read/0x0a000005..",
+        ] {
+            let deny = McpAclRule {
+                id: Some("bad-deny".to_string()),
+                effect: McpAclEffect::Deny,
+                targets: vec![bad.to_string()],
+                ..allow_all.clone()
+            };
+            assert!(
+                McpAclPolicy::try_new(vec![allow_all.clone(), deny]).is_err(),
+                "R5-LOW-2 entry {bad:?} must be rejected at policy validation"
+            );
+        }
     }
 }
