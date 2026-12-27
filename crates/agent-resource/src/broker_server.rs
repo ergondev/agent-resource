@@ -6979,13 +6979,13 @@ mod tests {
         assert!(
             BrokerConfig::from_env(env_map(&[(
                 "APPROVAL_BACKEND_URL",
-                "http://approvals.internal:8080"
+                "http://approvals.example.com:8080"
             )]))
             .is_err()
         );
         assert!(
             BrokerConfig::from_env(env_map(&[
-                ("APPROVAL_BACKEND_URL", "http://approvals.internal:8080"),
+                ("APPROVAL_BACKEND_URL", "http://approvals.example.com:8080"),
                 ("APPROVAL_BACKEND_ALLOW_INSECURE_HTTP", "true"),
             ]))
             .is_ok()
