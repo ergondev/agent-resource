@@ -34,8 +34,60 @@ pub const DEFAULT_SCRATCH_MARKER_FILENAME: &str = ".ephemeral-scratch.json";
 /// Default host mount roots permitted by [`HostMountPolicy::default`].
 pub const DEFAULT_ALLOWED_HOST_ROOTS: &[&str] = &["/mnt/agent-resource", "/var/lib/agent-resource"];
 
+/// Default device path prefixes permitted by [`HostMountPolicy::default`].
+pub const DEFAULT_ALLOWED_DEVICE_PREFIXES: &[&str] = &["/dev/"];
+
+/// Pseudo-filesystem subtrees under `/dev/` that must never be used as block device paths.
+pub const BLOCKED_DEVICE_SUBTREES: &[&str] = &[
+    "/dev/shm",
+    "/dev/pts",
+    "/dev/fd",
+    "/dev/mqueue",
+    "/dev/hugepages",
+];
+
+/// System directories that must never be mounted over or unmounted.
+pub const PROTECTED_SYSTEM_PATHS: &[&str] = &[
+    "/proc", "/sys", "/dev", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/root",
+];
+
 /// Maximum permitted length for identifier fields (`id`, `snapshot_id`, `volume_id`, `event_id`).
 pub const MAX_STORAGE_ID_LEN: usize = 128;
+
+/// Maximum permitted length for `marker_filename` (leaves headroom for `.tmp.<nonce>` < 255).
+pub const MAX_MARKER_FILENAME_LEN: usize = 128;
+
+/// Maximum permitted length for a single mount option token.
+pub const MAX_MOUNT_OPTION_LEN: usize = 64;
+
+/// Maximum permitted numeric byte size for `size=` and `allocsize=` mount options (16 TiB).
+pub const MAX_MOUNT_SIZE_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+
+/// Dangerous loader/runtime environment variable names rejected in scratch contracts.
+pub const FORBIDDEN_SCRATCH_ENV_VARS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_DEBUG",
+    "PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "GCONV_PATH",
+    "LOCPATH",
+    "HOSTALIASES",
+    "PYTHONPATH",
+    "NODE_OPTIONS",
+    "RUSTC_WRAPPER",
+];
+
+fn default_allowed_device_prefixes() -> Vec<String> {
+    DEFAULT_ALLOWED_DEVICE_PREFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
 
 /// Logical storage mount class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -88,6 +140,8 @@ pub enum XfsRepairOutcome {
 #[serde(rename_all = "snake_case")]
 pub struct HostMountPolicy {
     pub allowed_host_roots: Vec<String>,
+    #[serde(default = "default_allowed_device_prefixes")]
+    pub allowed_device_prefixes: Vec<String>,
 }
 
 impl Default for HostMountPolicy {
@@ -97,12 +151,13 @@ impl Default for HostMountPolicy {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            allowed_device_prefixes: default_allowed_device_prefixes(),
         }
     }
 }
 
 impl HostMountPolicy {
-    /// Creates a policy with the specified allowed host root directories.
+    /// Creates a policy with the specified allowed host root directories and default device prefixes.
     pub fn with_allowed_host_roots<I, S>(roots: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -110,13 +165,24 @@ impl HostMountPolicy {
     {
         Self {
             allowed_host_roots: roots.into_iter().map(Into::into).collect(),
+            allowed_device_prefixes: default_allowed_device_prefixes(),
         }
+    }
+
+    /// Overrides the allowed device path prefixes for this policy.
+    pub fn with_allowed_device_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_device_prefixes = prefixes.into_iter().map(Into::into).collect();
+        self
     }
 }
 
 /// Specification for a single host-managed mount exposed into a workload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HostXfsMountSpec {
     pub id: String,
     pub device_path: String,
@@ -135,7 +201,7 @@ pub struct HostXfsMountSpec {
 
 /// Contract describing ephemeral scratch volatility, quotas, reclaim thresholds, and alternatives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct EphemeralScratchContract {
     pub mount_path: String,
     pub env_vars: BTreeMap<String, String>,
@@ -183,7 +249,7 @@ impl Default for EphemeralScratchContract {
 
 /// Canonical V1 manifest of host-managed storage mounts and ephemeral scratch policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct StorageMountManifestV1 {
     pub schema_version: u32,
     pub mounts: Vec<HostXfsMountSpec>,
@@ -193,7 +259,7 @@ pub struct StorageMountManifestV1 {
 
 /// Manifest describing a point-in-time XFS snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct XfsSnapshotManifestV1 {
     pub schema_version: u32,
     pub snapshot_id: String,
@@ -212,7 +278,7 @@ pub struct XfsSnapshotManifestV1 {
 
 /// Audit event emitted for an XFS repair evaluation or attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct XfsRepairEventV1 {
     pub schema_version: u32,
     pub event_id: String,
@@ -265,15 +331,35 @@ pub fn is_valid_storage_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
-/// Returns `true` iff `name` is a single safe filename with no separators, traversal, or control chars.
+/// Returns `true` iff `name` is a single safe filename (<= 128 bytes) with no separators, traversal, or control chars.
 pub fn is_valid_marker_filename(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 255
+        && name.len() <= MAX_MARKER_FILENAME_LEN
         && name != "."
         && name != ".."
         && !name
             .chars()
             .any(|c| c == '/' || c == '\\' || c.is_control())
+}
+
+/// Returns `true` iff `name` matches strict POSIX env var syntax `^[A-Z_][A-Z0-9_]{0,63}$`.
+pub fn is_valid_env_var_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_uppercase() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Returns `true` iff `name` is a forbidden loader/runtime environment variable.
+pub fn is_forbidden_scratch_env_var(name: &str) -> bool {
+    FORBIDDEN_SCRATCH_ENV_VARS.contains(&name) || name.starts_with("DYLD_")
 }
 
 /// Validates that `raw` is a clean absolute POSIX path without `..`, NUL, or control characters.
@@ -342,6 +428,9 @@ fn is_equal_or_under(path: &str, root: &str) -> bool {
 fn is_strictly_under(path: &str, root: &str) -> bool {
     let norm_path = normalize_absolute_path(path);
     let norm_root = normalize_absolute_path(root);
+    if norm_root == "/" {
+        return norm_path != "/";
+    }
     norm_path
         .strip_prefix(&norm_root)
         .is_some_and(|rest| rest.starts_with('/'))
@@ -358,7 +447,7 @@ pub fn validate_mount_target_not_protected(
     if path == "/" || path == "/run" || path == "/var/run" {
         return Err(StorageMountValidationError::ProtectedMountTarget { field, path });
     }
-    for always_blocked in ["/proc", "/sys", "/dev", "/etc"] {
+    for always_blocked in PROTECTED_SYSTEM_PATHS {
         if is_equal_or_under(&path, always_blocked) {
             return Err(StorageMountValidationError::ProtectedMountTarget { field, path });
         }
@@ -373,7 +462,7 @@ pub fn validate_mount_target_not_protected(
     Ok(path)
 }
 
-/// Ensures `path` is under at least one root in `policy.allowed_host_roots`.
+/// Ensures `raw_path` is strictly beneath at least one root in `policy.allowed_host_roots`.
 pub fn validate_host_path_allowed(
     field: &'static str,
     raw_path: &str,
@@ -385,7 +474,7 @@ pub fn validate_host_path_allowed(
     }
     let allowed = policy.allowed_host_roots.iter().any(|root| {
         if let Ok(norm_root) = validate_safe_absolute_path("allowed_host_roots", root) {
-            is_equal_or_under(&path, &norm_root)
+            is_strictly_under(&path, &norm_root)
         } else {
             false
         }
@@ -396,18 +485,75 @@ pub fn validate_host_path_allowed(
     Ok(path)
 }
 
+/// Ensures `raw_path` is strictly beneath an allowed device prefix and not in a pseudo-fs subtree.
+pub fn validate_device_path_allowed(
+    field: &'static str,
+    raw_path: &str,
+    policy: &HostMountPolicy,
+) -> Result<String, StorageMountValidationError> {
+    let path = validate_safe_absolute_path(field, raw_path)?;
+    if path == "/dev" {
+        return Err(StorageMountValidationError::ProtectedMountTarget { field, path });
+    }
+    for blocked in BLOCKED_DEVICE_SUBTREES {
+        if is_equal_or_under(&path, blocked) {
+            return Err(StorageMountValidationError::ProtectedMountTarget { field, path });
+        }
+    }
+    if policy.allowed_device_prefixes.is_empty() {
+        return Err(StorageMountValidationError::InvalidPath {
+            field,
+            detail: format!("device path {path:?} is not allowed (empty allowed_device_prefixes)"),
+        });
+    }
+    let allowed = policy.allowed_device_prefixes.iter().any(|prefix| {
+        if let Ok(norm_prefix) = validate_safe_absolute_path("allowed_device_prefixes", prefix) {
+            is_strictly_under(&path, &norm_prefix)
+        } else {
+            false
+        }
+    });
+    if !allowed {
+        return Err(StorageMountValidationError::InvalidPath {
+            field,
+            detail: format!("device path {path:?} is outside allowed_device_prefixes"),
+        });
+    }
+    Ok(path)
+}
+
 fn is_valid_size_value(val: &str) -> bool {
     if val.is_empty() {
         return false;
     }
-    let digits = val
-        .strip_suffix(['k', 'K', 'm', 'M', 'g', 'G', 't', 'T'])
-        .unwrap_or(val);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    let (digits, mult): (&str, u64) = match val.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
+        Some(b'm' | b'M') => (&val[..val.len() - 1], 1024 * 1024),
+        Some(b'g' | b'G') => (&val[..val.len() - 1], 1024 * 1024 * 1024),
+        Some(b't' | b'T') => (&val[..val.len() - 1], 1024 * 1024 * 1024 * 1024),
+        _ => (val, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(num) = digits.parse::<u64>() else {
+        return false;
+    };
+    let Some(bytes) = num.checked_mul(mult) else {
+        return false;
+    };
+    bytes > 0 && bytes <= MAX_MOUNT_SIZE_BYTES
 }
 
 fn is_valid_octal_mode(val: &str) -> bool {
-    (3..=4).contains(&val.len()) && val.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    if !((3..=4).contains(&val.len()) && val.bytes().all(|b| (b'0'..=b'7').contains(&b))) {
+        return false;
+    }
+    // Reject setuid, setgid, and sticky bits (4-digit modes must start with '0').
+    if val.len() == 4 && !val.starts_with('0') {
+        return false;
+    }
+    true
 }
 
 /// Validates a single mount option against the explicit safe allowlist for `filesystem`.
@@ -420,6 +566,13 @@ pub fn validate_mount_option(
             option: option.to_string(),
             filesystem,
             detail: "mount option must not be empty".to_string(),
+        });
+    }
+    if option.len() > MAX_MOUNT_OPTION_LEN {
+        return Err(StorageMountValidationError::InvalidMountOption {
+            option: option.to_string(),
+            filesystem,
+            detail: format!("mount option exceeds maximum length of {MAX_MOUNT_OPTION_LEN} bytes"),
         });
     }
     if option
@@ -543,7 +696,7 @@ impl HostXfsMountSpec {
                 value: self.id.clone(),
             });
         }
-        validate_safe_absolute_path("device_path", &self.device_path)?;
+        validate_device_path_allowed("device_path", &self.device_path, policy)?;
         let host_path =
             validate_host_path_allowed("host_mount_path", &self.host_mount_path, policy)?;
         validate_mount_target_not_protected("host_mount_path", &host_path, self.class)?;
@@ -552,8 +705,36 @@ impl HostXfsMountSpec {
             &self.container_mount_path,
             self.class,
         )?;
+        let mut saw_ro = false;
+        let mut saw_rw = false;
         for opt in &self.mount_options {
             validate_mount_option(opt, self.filesystem)?;
+            if opt == "ro" {
+                saw_ro = true;
+            } else if opt == "rw" {
+                saw_rw = true;
+            }
+        }
+        if saw_ro && saw_rw {
+            return Err(StorageMountValidationError::InvalidMountOption {
+                option: "ro/rw".to_string(),
+                filesystem: self.filesystem,
+                detail: "conflicting 'ro' and 'rw' options".to_string(),
+            });
+        }
+        if saw_ro && self.access == MountAccessMode::ReadWrite {
+            return Err(StorageMountValidationError::InvalidMountOption {
+                option: "ro".to_string(),
+                filesystem: self.filesystem,
+                detail: "mount option 'ro' conflicts with access=read_write".to_string(),
+            });
+        }
+        if saw_rw && self.access == MountAccessMode::ReadOnly {
+            return Err(StorageMountValidationError::InvalidMountOption {
+                option: "rw".to_string(),
+                filesystem: self.filesystem,
+                detail: "mount option 'rw' conflicts with access=read_only".to_string(),
+            });
         }
         if self.class == StorageMountClass::ScratchEphemeral {
             if !self.ephemeral {
@@ -625,10 +806,16 @@ impl EphemeralScratchContract {
             });
         }
         for (k, v) in &self.env_vars {
-            if k.is_empty() || k.chars().any(|c| c.is_control() || c == '=') {
+            if !is_valid_env_var_name(k) {
                 return Err(StorageMountValidationError::InvalidField {
                     field: "scratch.env_vars",
                     detail: format!("invalid env var name {k:?}"),
+                });
+            }
+            if is_forbidden_scratch_env_var(k) {
+                return Err(StorageMountValidationError::InvalidField {
+                    field: "scratch.env_vars",
+                    detail: format!("forbidden env var name {k:?}"),
                 });
             }
             if v.chars().any(|c| c.is_control()) {
@@ -658,8 +845,8 @@ impl StorageMountManifestV1 {
         self.scratch.validate()?;
 
         let mut seen_ids = BTreeSet::new();
-        let mut seen_host_paths = BTreeSet::new();
-        let mut seen_container_paths = BTreeSet::new();
+        let mut seen_host_paths: Vec<String> = Vec::new();
+        let mut seen_container_paths: Vec<String> = Vec::new();
 
         for mount in &self.mounts {
             mount.validate(policy)?;
@@ -669,20 +856,131 @@ impl StorageMountManifestV1 {
                 });
             }
             let norm_host = normalize_absolute_path(&mount.host_mount_path);
-            if !seen_host_paths.insert(norm_host.clone()) {
+            if seen_host_paths.iter().any(|existing| {
+                is_equal_or_under(&norm_host, existing) || is_equal_or_under(existing, &norm_host)
+            }) {
                 return Err(StorageMountValidationError::CollidingMountPath {
                     field: "host_mount_path",
                     path: norm_host,
                 });
             }
+            seen_host_paths.push(norm_host);
             let norm_container = normalize_absolute_path(&mount.container_mount_path);
-            if !seen_container_paths.insert(norm_container.clone()) {
+            if seen_container_paths.iter().any(|existing| {
+                is_equal_or_under(&norm_container, existing)
+                    || is_equal_or_under(existing, &norm_container)
+            }) {
                 return Err(StorageMountValidationError::CollidingMountPath {
                     field: "container_mount_path",
                     path: norm_container,
                 });
             }
+            seen_container_paths.push(norm_container);
         }
+        Ok(())
+    }
+}
+
+fn validate_rfc3339_timestamp(
+    field: &'static str,
+    raw: &str,
+) -> Result<(), StorageMountValidationError> {
+    chrono::DateTime::parse_from_rfc3339(raw).map_err(|e| {
+        StorageMountValidationError::InvalidField {
+            field,
+            detail: format!("invalid RFC 3339 timestamp {raw:?}: {e}"),
+        }
+    })?;
+    Ok(())
+}
+
+impl XfsSnapshotManifestV1 {
+    /// Validates the snapshot manifest against `policy`.
+    pub fn validate(&self, policy: &HostMountPolicy) -> Result<(), StorageMountValidationError> {
+        if self.schema_version != STORAGE_MOUNT_CONTRACT_VERSION {
+            return Err(StorageMountValidationError::UnsupportedSchemaVersion {
+                expected: STORAGE_MOUNT_CONTRACT_VERSION,
+                got: self.schema_version,
+            });
+        }
+        if !is_valid_storage_id(&self.snapshot_id) {
+            return Err(StorageMountValidationError::InvalidIdentifier {
+                field: "snapshot_id",
+                value: self.snapshot_id.clone(),
+            });
+        }
+        if !is_valid_storage_id(&self.volume_id) {
+            return Err(StorageMountValidationError::InvalidIdentifier {
+                field: "volume_id",
+                value: self.volume_id.clone(),
+            });
+        }
+        if let Some(ref parent) = self.parent_snapshot_id
+            && !is_valid_storage_id(parent)
+        {
+            return Err(StorageMountValidationError::InvalidIdentifier {
+                field: "parent_snapshot_id",
+                value: parent.clone(),
+            });
+        }
+        let src = validate_host_path_allowed("source_mount_path", &self.source_mount_path, policy)?;
+        validate_mount_target_not_protected(
+            "source_mount_path",
+            &src,
+            StorageMountClass::Workspace,
+        )?;
+        let snap = validate_host_path_allowed("snapshot_path", &self.snapshot_path, policy)?;
+        validate_mount_target_not_protected("snapshot_path", &snap, StorageMountClass::Workspace)?;
+        validate_rfc3339_timestamp("created_at_rfc3339", &self.created_at_rfc3339)?;
+        if let Some(ref sha) = self.sha256_manifest
+            && (sha.len() != 64
+                || !sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err(StorageMountValidationError::InvalidField {
+                field: "sha256_manifest",
+                detail: "must be 64 lowercase hex characters".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl XfsRepairEventV1 {
+    /// Validates the repair event against `policy`.
+    pub fn validate(&self, policy: &HostMountPolicy) -> Result<(), StorageMountValidationError> {
+        if self.schema_version != STORAGE_MOUNT_CONTRACT_VERSION {
+            return Err(StorageMountValidationError::UnsupportedSchemaVersion {
+                expected: STORAGE_MOUNT_CONTRACT_VERSION,
+                got: self.schema_version,
+            });
+        }
+        if !is_valid_storage_id(&self.event_id) {
+            return Err(StorageMountValidationError::InvalidIdentifier {
+                field: "event_id",
+                value: self.event_id.clone(),
+            });
+        }
+        if !is_valid_storage_id(&self.volume_id) {
+            return Err(StorageMountValidationError::InvalidIdentifier {
+                field: "volume_id",
+                value: self.volume_id.clone(),
+            });
+        }
+        validate_device_path_allowed("device_path", &self.device_path, policy)?;
+        let mp = validate_host_path_allowed("mount_path", &self.mount_path, policy)?;
+        validate_mount_target_not_protected("mount_path", &mp, StorageMountClass::Workspace)?;
+        if self.detected_reason.trim().is_empty()
+            || self.detected_reason.chars().any(|c| c.is_control())
+        {
+            return Err(StorageMountValidationError::InvalidField {
+                field: "detected_reason",
+                detail: "must be non-empty and contain no control characters".to_string(),
+            });
+        }
+        validate_rfc3339_timestamp("started_at_rfc3339", &self.started_at_rfc3339)?;
+        validate_rfc3339_timestamp("finished_at_rfc3339", &self.finished_at_rfc3339)?;
         Ok(())
     }
 }
@@ -965,5 +1263,177 @@ mod tests {
                 "expected invalid mount option rejection for {bad_opt}"
             );
         }
+    }
+
+    #[test]
+    fn security_regressions_m5_m6_l1_l2_l4_l5_l7() {
+        let policy = HostMountPolicy::default();
+        let valid = sample_manifest();
+
+        // M5: Allowed root itself rejected.
+        let mut m = valid.clone();
+        m.mounts[0].host_mount_path = "/var/lib/agent-resource".to_string();
+        assert!(matches!(
+            m.validate(&policy),
+            Err(StorageMountValidationError::HostPathOutsideAllowedRoots { .. })
+        ));
+
+        // H2: Pseudo-fs device paths and non-/dev paths rejected.
+        for bad_dev in [
+            "/dev",
+            "/dev/shm/foo",
+            "/dev/pts/0",
+            "/tmp/fake-block",
+            "/device/sda",
+        ] {
+            let mut m = valid.clone();
+            m.mounts[0].device_path = bad_dev.to_string();
+            assert!(
+                m.validate(&policy).is_err(),
+                "expected device rejection for {bad_dev}"
+            );
+        }
+
+        // L2: Extended protected system paths rejected.
+        for bad_target in [
+            "/usr",
+            "/usr/local",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/boot",
+            "/root/.ssh",
+        ] {
+            let mut m = valid.clone();
+            m.mounts[0].container_mount_path = bad_target.to_string();
+            assert!(
+                matches!(
+                    m.validate(&policy),
+                    Err(StorageMountValidationError::ProtectedMountTarget { .. })
+                ),
+                "expected protected target rejection for {bad_target}"
+            );
+        }
+
+        // L1: Conflicting ro/rw, zero/oversized sizes, setuid/setgid/sticky mode, and long options rejected.
+        let mut m = valid.clone();
+        m.mounts[0].mount_options.push("ro".to_string());
+        assert!(m.validate(&policy).is_err());
+
+        let mut m = valid.clone();
+        m.mounts[0].mount_options.push("rw".to_string());
+        m.mounts[0].mount_options.push("ro".to_string());
+        assert!(m.validate(&policy).is_err());
+
+        for bad_opt in [
+            "size=0",
+            "size=99999t",
+            "mode=4777",
+            "mode=2755",
+            "mode=1777",
+        ] {
+            let mut m = valid.clone();
+            m.mounts[1].mount_options.push(bad_opt.to_string());
+            assert!(
+                m.validate(&policy).is_err(),
+                "expected option rejection for {bad_opt}"
+            );
+        }
+        let mut m = valid.clone();
+        m.mounts[0].mount_options.push("allocsize=0".to_string());
+        assert!(m.validate(&policy).is_err());
+        let mut m = valid.clone();
+        m.mounts[0].mount_options.push("a".repeat(65));
+        assert!(m.validate(&policy).is_err());
+
+        // M6: Unknown JSON fields rejected by serde(deny_unknown_fields).
+        let mut bad_json = serde_json::to_value(sample_snapshot()).unwrap();
+        bad_json["unexpected"] = json!(1);
+        assert!(serde_json::from_value::<XfsSnapshotManifestV1>(bad_json).is_err());
+
+        let mut bad_event_json = serde_json::to_value(sample_repair_event()).unwrap();
+        bad_event_json["unexpected"] = json!(1);
+        assert!(serde_json::from_value::<XfsRepairEventV1>(bad_event_json).is_err());
+
+        // M6: Snapshot & repair event validate() reject bad version and traversal.
+        let mut snap = sample_snapshot();
+        assert!(snap.validate(&policy).is_ok());
+        snap.schema_version = 99;
+        assert!(matches!(
+            snap.validate(&policy),
+            Err(StorageMountValidationError::UnsupportedSchemaVersion {
+                expected: 1,
+                got: 99
+            })
+        ));
+        let mut snap = sample_snapshot();
+        snap.snapshot_path = "/var/lib/agent-resource/../etc/passwd".to_string();
+        assert!(snap.validate(&policy).is_err());
+
+        let mut ev = sample_repair_event();
+        assert!(ev.validate(&policy).is_ok());
+        ev.schema_version = 2;
+        assert!(matches!(
+            ev.validate(&policy),
+            Err(StorageMountValidationError::UnsupportedSchemaVersion {
+                expected: 1,
+                got: 2
+            })
+        ));
+        let mut ev = sample_repair_event();
+        ev.mount_path = "/var/lib/agent-resource/../tmp".to_string();
+        assert!(ev.validate(&policy).is_err());
+
+        // L4 & L5: Dangerous and invalid POSIX env vars rejected.
+        for bad_var in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "PATH",
+            "lower_case",
+            "1BAD",
+        ] {
+            let mut m = valid.clone();
+            m.scratch
+                .env_vars
+                .insert(bad_var.to_string(), "evil".to_string());
+            assert!(
+                m.validate(&policy).is_err(),
+                "expected env var rejection for {bad_var}"
+            );
+        }
+
+        // L4: C1 control chars rejected.
+        let mut m = valid.clone();
+        m.scratch
+            .env_vars
+            .insert("AGENT_OK".to_string(), "bad\u{0085}val".to_string());
+        assert!(m.validate(&policy).is_err());
+
+        // L7: Overlapping/nested mount paths rejected.
+        let mut m = valid.clone();
+        m.mounts[1].container_mount_path = "/workspace/nested".to_string();
+        assert!(matches!(
+            m.validate(&policy),
+            Err(StorageMountValidationError::CollidingMountPath {
+                field: "container_mount_path",
+                ..
+            })
+        ));
+        let mut m = valid.clone();
+        m.mounts[1].host_mount_path = format!("{}/nested", m.mounts[0].host_mount_path);
+        assert!(matches!(
+            m.validate(&policy),
+            Err(StorageMountValidationError::CollidingMountPath {
+                field: "host_mount_path",
+                ..
+            })
+        ));
+
+        // L7: Marker filename > 128 bytes rejected.
+        let mut m = valid.clone();
+        m.scratch.marker_filename = "a".repeat(129);
+        assert!(m.validate(&policy).is_err());
     }
 }

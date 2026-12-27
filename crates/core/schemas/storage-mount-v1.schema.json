@@ -20,14 +20,14 @@
       "description": "Absolute POSIX path rejecting relative paths, `..` traversal segments, NUL bytes, control characters, and trailing newlines.",
       "type": "string",
       "minLength": 1,
-      "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
+      "pattern": "^/[^\\u0000-\\u001f\\u007f-\\u009f]*$",
       "not": {
         "anyOf": [
           {
             "pattern": "(^|/)\\.\\.(/|$)"
           },
           {
-            "pattern": "[\\u0000-\\u001f\\u007f]"
+            "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
           }
         ]
       }
@@ -45,11 +45,11 @@
     },
     "MarkerFilename": {
       "title": "MarkerFilename",
-      "description": "Single filename without directory separators, traversal, or control characters.",
+      "description": "Single filename without directory separators, traversal, or control characters (<= 128 bytes).",
       "type": "string",
       "minLength": 1,
-      "maxLength": 255,
-      "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f]+$",
+      "maxLength": 128,
+      "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+$",
       "not": {
         "anyOf": [
           {
@@ -59,7 +59,7 @@
             ]
           },
           {
-            "pattern": "[/\\\\\\u0000-\\u001f\\u007f]"
+            "pattern": "[/\\\\\\u0000-\\u001f\\u007f-\\u009f]"
           }
         ]
       }
@@ -191,10 +191,13 @@
         },
         "env_vars": {
           "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"
+          },
           "additionalProperties": {
             "type": "string",
             "not": {
-              "pattern": "[\\u0000-\\u001f\\u007f]"
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
             }
           }
         },
@@ -246,7 +249,8 @@
         },
         "volatile_notice": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "\\S"
         }
       }
     },
