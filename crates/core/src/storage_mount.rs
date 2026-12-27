@@ -23,6 +23,11 @@ pub const CANONICAL_SCRATCH_MOUNT: &str = "/scratch";
 pub const CANONICAL_CACHE_MOUNT: &str = "/cache";
 /// Canonical container mount point for published artefacts.
 pub const CANONICAL_ARTEFACTS_MOUNT: &str = "/artefacts";
+/// Canonical container mount prefix for external mounts (`/external/{mount_id}`).
+pub const CANONICAL_EXTERNAL_MOUNT_PREFIX: &str = "/external";
+
+/// Reserved environment variable prefixes for external mounts.
+pub const EXTERNAL_MOUNT_RESERVED_ENV_PREFIXES: &[&str] = &["FILEDECK_", "AGENT_DEPOT_EXTERNAL_"];
 
 /// Default host directory root for managed XFS mount points.
 pub const DEFAULT_HOST_MOUNT_ROOT: &str = "/var/lib/agent-resource/mounts";
@@ -109,6 +114,7 @@ pub enum StorageMountClass {
     SharedCache,
     Artefacts,
     RelaySocket,
+    External,
 }
 
 /// Requested read/write access mode for a mount.
@@ -449,6 +455,56 @@ fn is_strictly_under(path: &str, root: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Validates that `path` is a canonical external mount path `/external/{mount_id}`.
+///
+/// Requires `mount_id` to be 1..=128 ASCII characters matching `[A-Za-z0-9._-]`,
+/// neither `.` nor `..`, with no trailing slash, extra path segments, or control characters.
+pub fn validate_external_mount_path(path: &str) -> Result<String, StorageMountValidationError> {
+    if path.is_empty() {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: "external mount path must not be empty".to_string(),
+        });
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: "external mount path contains control character or newline".to_string(),
+        });
+    }
+    let Some(rest) = path.strip_prefix("/external/") else {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: format!(
+                "external mount path must start with '{CANONICAL_EXTERNAL_MOUNT_PREFIX}/': {path:?}"
+            ),
+        });
+    };
+    if rest.is_empty() {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: format!("external mount path is missing mount_id: {path:?}"),
+        });
+    }
+    if rest.contains('/') {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: format!(
+                "external mount path must not contain trailing slash or extra segments: {path:?}"
+            ),
+        });
+    }
+    if rest == "." || rest == ".." || !is_valid_storage_id(rest) {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: format!(
+                "external mount_id must be 1..={MAX_STORAGE_ID_LEN} ASCII chars matching [A-Za-z0-9._-] and not '.' or '..': {rest:?}"
+            ),
+        });
+    }
+    Ok(format!("{CANONICAL_EXTERNAL_MOUNT_PREFIX}/{rest}"))
+}
+
 /// Ensures `path` is not a protected system mount target for `class`.
 pub fn validate_mount_target_not_protected(
     field: &'static str,
@@ -713,6 +769,9 @@ impl HostXfsMountSpec {
         let host_path =
             validate_host_path_allowed("host_mount_path", &self.host_mount_path, policy)?;
         validate_mount_target_not_protected("host_mount_path", &host_path, self.class)?;
+        if self.class == StorageMountClass::External {
+            validate_external_mount_path(&self.container_mount_path)?;
+        }
         validate_mount_target_not_protected(
             "container_mount_path",
             &self.container_mount_path,
@@ -1591,5 +1650,124 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn external_mount_path_and_class_validation() {
+        assert_eq!(CANONICAL_EXTERNAL_MOUNT_PREFIX, "/external");
+        assert_eq!(
+            EXTERNAL_MOUNT_RESERVED_ENV_PREFIXES,
+            &["FILEDECK_", "AGENT_DEPOT_EXTERNAL_"]
+        );
+
+        // Serde round-trip for StorageMountClass::External.
+        let encoded = serde_json::to_string(&StorageMountClass::External).unwrap();
+        assert_eq!(encoded, "\"external\"");
+        let decoded: StorageMountClass = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, StorageMountClass::External);
+
+        // Valid /external/{mount_id} paths.
+        for ok in [
+            "/external/a",
+            "/external/my-data_01.v2",
+            &format!("/external/{}", "a".repeat(MAX_STORAGE_ID_LEN)),
+        ] {
+            assert_eq!(
+                validate_external_mount_path(ok).as_deref(),
+                Ok(ok),
+                "expected valid external path: {ok}"
+            );
+        }
+
+        // Invalid external mount paths.
+        let too_long = format!("/external/{}", "a".repeat(MAX_STORAGE_ID_LEN + 1));
+        for bad in [
+            "",
+            "/external",
+            "/external/",
+            "/external/.",
+            "/external/..",
+            "/external/a/",
+            "/external/a/b",
+            "/external/../etc",
+            "/external//a",
+            "//external/a",
+            "/other/a",
+            "/external/has space",
+            "/external/café",
+            "/external/bad\nname",
+            "/external/bad\0name",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_external_mount_path(bad).is_err(),
+                "expected external path rejection for {bad:?}"
+            );
+        }
+
+        let policy = HostMountPolicy::default();
+
+        // Read-only external mount succeeds.
+        let mut m = sample_manifest();
+        m.mounts.push(HostXfsMountSpec {
+            id: "ext-ro".to_string(),
+            device_path: "/dev/disk/by-id/nvme-ext".to_string(),
+            host_mount_path: "/var/lib/agent-resource/mounts/ext-ro".to_string(),
+            container_mount_path: "/external/datasets_2026".to_string(),
+            class: StorageMountClass::External,
+            access: MountAccessMode::ReadOnly,
+            filesystem: MountFilesystem::Bind,
+            mount_options: vec!["noatime".to_string(), "ro".to_string()],
+            ephemeral: false,
+            allow_live_snapshot: false,
+            allow_auto_repair: false,
+            project_quota_id: None,
+        });
+        assert!(m.validate(&policy).is_ok());
+
+        // Read-write external mount succeeds.
+        m.mounts[2].access = MountAccessMode::ReadWrite;
+        m.mounts[2].mount_options = vec!["noatime".to_string(), "rw".to_string()];
+        assert!(m.validate(&policy).is_ok());
+
+        // External mount with invalid container path fails closed.
+        for bad_container in [
+            "/external",
+            "/external/",
+            "/external/..",
+            "/external/a/b",
+            "/etc/passwd",
+        ] {
+            let mut bad = m.clone();
+            bad.mounts[2].container_mount_path = bad_container.to_string();
+            assert!(
+                bad.validate(&policy).is_err(),
+                "expected manifest rejection for external container path {bad_container:?}"
+            );
+        }
+
+        // External mount with protected / outside-policy host path fails closed.
+        for bad_host in ["/etc/secret", "/proc/1", "/opt/other/ext"] {
+            let mut bad = m.clone();
+            bad.mounts[2].host_mount_path = bad_host.to_string();
+            assert!(
+                bad.validate(&policy).is_err(),
+                "expected manifest rejection for external host path {bad_host:?}"
+            );
+        }
+
+        // Schema validates manifests containing class = "external".
+        let schema: serde_json::Value =
+            serde_json::from_str(storage_mount_v1_schema_json()).expect("schema JSON must parse");
+        let validator = jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .expect("schema must compile as Draft 2020-12");
+        let val = serde_json::to_value(&m).unwrap();
+        assert!(
+            validator.is_valid(&val),
+            "valid external mount manifest rejected by schema: {:?}",
+            validator.iter_errors(&val).collect::<Vec<_>>()
+        );
     }
 }

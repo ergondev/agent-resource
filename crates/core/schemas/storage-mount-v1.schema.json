@@ -77,14 +77,15 @@
     },
     "StorageMountClass": {
       "title": "StorageMountClass",
-      "description": "Logical storage mount class.",
+      "description": "Logical storage mount class. External mounts use canonical container mount paths of the form /external/{mount_id}.",
       "type": "string",
       "enum": [
         "workspace",
         "scratch_ephemeral",
         "shared_cache",
         "artefacts",
-        "relay_socket"
+        "relay_socket",
+        "external"
       ]
     },
     "MountAccessMode": {

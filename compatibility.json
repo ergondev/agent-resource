@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "component": "agent-resource",
+  "version": "0.4.0",
+  "contracts": [
+    "storage-mount-v1",
+    "approval-contract-v1",
+    "project-access-v1",
+    "external-mounts-v1",
+    "compatibility-v1"
+  ],
+  "peers": {
+    "agent-depot": {
+      "range": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "storage-catalogue-v1",
+        "ephemeral-scratch-v1",
+        "artefact-store-v1",
+        "shared-cache-v1",
+        "project-access-v1",
+        "external-mounts-v1",
+        "compatibility-v1"
+      ]
+    },
+    "agent-toolset": {
+      "range": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "catalogue-v1",
+        "compatibility-v1"
+      ]
+    }
+  }
+}
