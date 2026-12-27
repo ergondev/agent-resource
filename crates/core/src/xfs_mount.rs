@@ -108,6 +108,17 @@ pub trait MountTableInspector: Send + Sync {
             .rev()
             .find(|m| normalize_absolute_path(&m.mount_point) == target))
     }
+
+    fn read_mounts_for_device(
+        &self,
+        major_minor: (u32, u32),
+    ) -> Result<Vec<MountInfoEntry>, XfsMountError> {
+        let mounts = self.read_mounts()?;
+        Ok(mounts
+            .into_iter()
+            .filter(|m| m.major_minor == major_minor)
+            .collect())
+    }
 }
 
 /// Inspector verifying that a device path resolves to a real block device under allowed prefixes.
