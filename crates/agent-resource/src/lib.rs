@@ -442,19 +442,35 @@ pub async fn dispatch_subcommand(args: &[String]) -> Option<Result<(), String>> 
             Err(e) => Err(format!("ssh-signer-health: {e}")),
         }),
         "schema" => {
-            if args.len() != 3 || args[2] != "approval-contract-v1" {
-                Some(Err("usage: schema approval-contract-v1".to_string()))
+            if args.len() != 3 {
+                Some(Err(
+                    "usage: schema <approval-contract-v1|project-access-v1>".to_string(),
+                ))
             } else {
-                use std::io::Write as _;
-                let schema =
-                    agent_resource_core::approval_contract::approval_contract_v1_schema_json();
-                let mut stdout = std::io::stdout().lock();
-                Some(
-                    stdout
-                        .write_all(schema.as_bytes())
-                        .and_then(|()| stdout.flush())
-                        .map_err(|e| format!("schema: {e}")),
-                )
+                let schema = match args[2].as_str() {
+                    "approval-contract-v1" => Some(
+                        agent_resource_core::approval_contract::approval_contract_v1_schema_json(),
+                    ),
+                    "project-access-v1" => {
+                        Some(agent_resource_core::project_access::project_access_v1_schema_json())
+                    }
+                    _ => None,
+                };
+                match schema {
+                    Some(schema) => {
+                        use std::io::Write as _;
+                        let mut stdout = std::io::stdout().lock();
+                        Some(
+                            stdout
+                                .write_all(schema.as_bytes())
+                                .and_then(|()| stdout.flush())
+                                .map_err(|e| format!("schema: {e}")),
+                        )
+                    }
+                    None => Some(Err(
+                        "usage: schema <approval-contract-v1|project-access-v1>".to_string(),
+                    )),
+                }
             }
         }
         _ => None,

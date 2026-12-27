@@ -48,13 +48,15 @@ use agent_resource_broker::mcp_acl::{McpPrincipal, TrustZone};
 use agent_resource_broker::mcp_server::{
     AccessGrantArgs, AccessRevokeArgs, AccessStatusArgs, EgressGrantArgs, EgressRevokeArgs,
     EgressStatusArgs, McpCallContext, McpServerState, McpToolCall, McpToolExecutionOutput,
-    McpToolExecutor, ResourceRaiseArgs, ResourceRaiseRevokeArgs, ResourceSelfArgs, ScopeExtendArgs,
-    ScopeSealArgs, ScopeStatusArgs, SshLeaseArgs, SshRevokeArgs, SshStatusArgs, mcp_router,
+    McpToolExecutor, ResourceProjectAccessEvaluateArgs, ResourceRaiseArgs, ResourceRaiseRevokeArgs,
+    ResourceSelfArgs, ScopeExtendArgs, ScopeSealArgs, ScopeStatusArgs, SshLeaseArgs, SshRevokeArgs,
+    SshStatusArgs, mcp_router,
 };
 use agent_resource_broker::podraise::{
     IdentifiedPod, PodRaiseRequest, PodRaiser, PodSelfResponse, newer_owner_deny, parse_milli_cpu,
     verify_pod_raise_approval_with_lineage,
 };
+use agent_resource_broker::project_access::ProjectAccessEngine;
 use agent_resource_broker::resource_seal::{
     DEFAULT_SCOPE_LIST_LIMIT, MAX_SCOPE_LIST_LIMIT, ResourceSealBroker, ScopeExtendRequest,
     ScopeStoreError,
@@ -93,6 +95,9 @@ use agent_resource_core::memory_policy::{
     AutoRaiseDecision, AutoRaisePolicy, HostMemorySnapshot, SoftOverheadPolicy,
 };
 use agent_resource_core::parse_listen_addr;
+use agent_resource_core::project_access::{
+    PROJECT_ACCESS_SCHEMA_VERSION, ProjectAccessRequestV1, VerifiedCallerIdentity,
+};
 use agent_resource_core::resource_seal::{
     ExtensionEvaluation, HostResourceSnapshot, MAX_SCOPE_REASON_LEN, ResourceBudget, ResourceScope,
     ResourceSeal, validate_scope_text,
@@ -159,6 +164,7 @@ pub struct BrokerExtensions {
     pub host_memory_provider: Option<Arc<dyn HostMemoryProvider>>,
     pub host_resource_provider: Option<Arc<dyn HostResourceProvider>>,
     pub resource_seals: Option<Arc<ResourceSealBroker>>,
+    pub project_access: Option<Arc<ProjectAccessEngine>>,
     pub external_nodes: Option<Arc<dyn ExternalNodePolicy>>,
     pub secret_gate: Option<Arc<dyn SecretGateClient>>,
     pub telemetry: Option<Arc<dyn TelemetrySink>>,
@@ -492,6 +498,7 @@ pub struct BrokerState {
     pub host_pressure: HostPressureFn,
     pub host_resource: HostResourceFn,
     pub resource_seals: Arc<ResourceSealBroker>,
+    pub project_access: Arc<ProjectAccessEngine>,
     pub extra_metrics: Option<ExtraMetricsFn>,
     pub mcp: Option<McpServerState>,
     pub expiry_reaper_metrics: Arc<ExpiryReaperMetrics>,
@@ -557,6 +564,10 @@ pub fn broker_router_with_extensions(state: BrokerState, extra_routes: Option<Ro
         .route("/scopes/seal", post(handle_scopes_seal))
         .route("/scopes/extend", post(handle_scopes_extend))
         .route("/scopes/{*id}", get(handle_scopes_get))
+        .route(
+            "/project-access/evaluate",
+            post(handle_project_access_evaluate),
+        )
         .layer(DefaultBodyLimit::max(BROKER_MAX_BODY_BYTES));
 
     if mount_secret_gate {
@@ -2560,6 +2571,60 @@ fn scope_store_err_to_mcp(err: ScopeStoreError) -> McpToolExecutionOutput {
     }
 }
 
+impl BrokerMcpExecutor {
+    async fn exec_resource_project_access_evaluate(
+        &self,
+        ctx: &McpCallContext,
+        args: ResourceProjectAccessEvaluateArgs,
+    ) -> McpToolExecutionOutput {
+        let verified_caller = match ctx.principal.trust_zone {
+            TrustZone::InClusterPod => {
+                let id = match self.require_verified_pod(ctx, None).await {
+                    Ok(id) => id,
+                    Err(out) => return *out,
+                };
+                let Some(project_id) = pod_bound_project(&id).map(str::to_string) else {
+                    return McpToolExecutionOutput::err(
+                        "unbound_caller_project",
+                        "caller pod is missing a verified project binding",
+                    );
+                };
+                VerifiedCallerIdentity {
+                    project_id: Some(project_id),
+                    thread_id: if id.caller.thread.is_empty() {
+                        None
+                    } else {
+                        Some(id.caller.thread.clone())
+                    },
+                    principal: format!("pod/{}", id.caller.pod),
+                }
+            }
+            _ => {
+                return McpToolExecutionOutput::err(
+                    "unbound_caller_project",
+                    "caller identity is not bound to a verified project pod",
+                );
+            }
+        };
+        let req = ProjectAccessRequestV1 {
+            schema_version: args.schema_version.unwrap_or(PROJECT_ACCESS_SCHEMA_VERSION),
+            kind: args.kind,
+            resource_id: args.resource_id,
+            operation: args.operation,
+            reason: args.reason,
+        };
+        let decision = self
+            .state
+            .project_access
+            .evaluate(&verified_caller, &req)
+            .await;
+        match serde_json::to_value(&decision) {
+            Ok(val) => McpToolExecutionOutput::ok(val),
+            Err(e) => McpToolExecutionOutput::err("internal_error", e.to_string()),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl McpToolExecutor for BrokerMcpExecutor {
     async fn execute(&self, ctx: &McpCallContext, call: McpToolCall) -> McpToolExecutionOutput {
@@ -2579,6 +2644,9 @@ impl McpToolExecutor for BrokerMcpExecutor {
             McpToolCall::ScopeStatus(a) => self.exec_scope_status(ctx, a).await,
             McpToolCall::ScopeSeal(a) => self.exec_scope_seal(ctx, a).await,
             McpToolCall::ScopeExtend(a) => self.exec_scope_extend(ctx, a).await,
+            McpToolCall::ResourceProjectAccessEvaluate(a) => {
+                self.exec_resource_project_access_evaluate(ctx, a).await
+            }
         }
     }
 
@@ -6914,6 +6982,39 @@ fn authorize_pod_for_scope(
     }
 }
 
+async fn handle_project_access_evaluate(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    Json(req): Json<ProjectAccessRequestV1>,
+) -> Response {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let Some(project_id) = pod_bound_project(&id).map(str::to_string) else {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "unbound_caller_project",
+            "caller pod is missing a verified project binding",
+        )
+        .into_response();
+    };
+    if let Err(msg) = req.validate() {
+        return ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", msg).into_response();
+    }
+    let caller = VerifiedCallerIdentity {
+        project_id: Some(project_id),
+        thread_id: if id.caller.thread.is_empty() {
+            None
+        } else {
+            Some(id.caller.thread.clone())
+        },
+        principal: format!("pod/{}", id.caller.pod),
+    };
+    let decision = st.project_access.evaluate(&caller, &req).await;
+    (StatusCode::OK, Json(decision)).into_response()
+}
+
 fn scope_approval_subject_for_pod(
     caller: &PodCaller,
     namespace: &str,
@@ -8155,6 +8256,9 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         host_pressure,
         host_resource,
         resource_seals,
+        project_access: ext
+            .project_access
+            .unwrap_or_else(|| Arc::new(ProjectAccessEngine::fail_closed_default())),
         extra_metrics: ext.extra_metrics,
         mcp: None,
         expiry_reaper_metrics: expiry_reaper_metrics.clone(),
@@ -8904,6 +9008,7 @@ mod tests {
             host_pressure: Arc::new(|_| None),
             host_resource: Arc::new(|_| None),
             resource_seals: Arc::new(ResourceSealBroker::in_memory()),
+            project_access: Arc::new(ProjectAccessEngine::fail_closed_default()),
             extra_metrics: None,
             mcp: None,
             expiry_reaper_metrics: Arc::new(ExpiryReaperMetrics::default()),
