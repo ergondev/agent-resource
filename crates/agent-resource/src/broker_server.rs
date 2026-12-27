@@ -8902,6 +8902,8 @@ mod tests {
             auto_raise: AutoRaisePolicy::default(),
             soft_overhead: SoftOverheadPolicy::default(),
             host_pressure: Arc::new(|_| None),
+            host_resource: Arc::new(|_| None),
+            resource_seals: Arc::new(ResourceSealBroker::in_memory()),
             extra_metrics: None,
             mcp: None,
             expiry_reaper_metrics: Arc::new(ExpiryReaperMetrics::default()),

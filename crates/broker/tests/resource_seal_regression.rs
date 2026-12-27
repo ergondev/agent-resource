@@ -90,12 +90,32 @@ async fn h2_sealing_clamps_self_and_children_and_enforces() {
     let n = Utc::now();
     let h = calm_host();
     let (p, t) = (ResourceScope::project("p"), ResourceScope::thread("p", "t"));
-    b.set_budget_with_host(p.clone(), mem(64 * GIB), &h, n)
-        .await
-        .unwrap();
-    b.set_budget_with_host(t.clone(), mem(64 * GIB), &h, n)
-        .await
-        .unwrap();
+    b.extend_scope(
+        ScopeExtendRequest {
+            scope: p.clone(),
+            requested: mem(64 * GIB),
+            reason: "initial owner grant".into(),
+            approval_id: Some("appr-p".into()),
+            owner_approved: true,
+        },
+        &h,
+        n,
+    )
+    .await
+    .unwrap();
+    b.extend_scope(
+        ScopeExtendRequest {
+            scope: t.clone(),
+            requested: mem(64 * GIB),
+            reason: "initial owner grant".into(),
+            approval_id: Some("appr-t".into()),
+            owner_approved: true,
+        },
+        &h,
+        n,
+    )
+    .await
+    .unwrap();
 
     // Sealing project below existing child budget clamps both self and child atomically
     // and enforces both (since post-clamp aggregate fits within the ceiling).
@@ -117,7 +137,7 @@ async fn h2_sealing_clamps_self_and_children_and_enforces() {
 
 #[tokio::test]
 async fn h3_omitted_dimensions_inherit_sealed_limits() {
-    let (b, _) = mk();
+    let (b, e) = mk();
     let n = Utc::now();
     let h = calm_host();
     let t = ResourceScope::thread("p", "t");
@@ -128,12 +148,21 @@ async fn h3_omitted_dimensions_inherit_sealed_limits() {
         .await
         .unwrap();
 
+    // An empty budget update never inflates `record.budget` with the sealed ceiling,
+    // while the enforcer still receives the effective sealed ceiling.
     let r = b
-        .set_budget_with_host(t, ResourceBudget::default(), &h, n)
+        .set_budget_with_host(t.clone(), ResourceBudget::default(), &h, n)
         .await
         .unwrap();
     assert!(r.seal.sealed);
-    assert_eq!(r.budget.memory_max_bytes, Some(GIB));
+    assert_eq!(r.budget.memory_max_bytes, None);
+    let last_t = e
+        .applied()
+        .into_iter()
+        .rev()
+        .find(|(s, _)| s == &t)
+        .unwrap();
+    assert_eq!(last_t.1.memory_max_bytes, Some(GIB));
 }
 
 #[tokio::test]
@@ -677,9 +706,19 @@ async fn r2_p4_owner_extend_preserves_other_ceilings_and_child_invariant() {
     )
     .await
     .unwrap();
-    b.set_budget_with_host(t.clone(), mem(12 * GIB), &h, n)
-        .await
-        .unwrap();
+    b.extend_scope(
+        ScopeExtendRequest {
+            scope: t.clone(),
+            requested: mem(12 * GIB),
+            reason: "owner child grant".into(),
+            approval_id: Some("appr-child".into()),
+            owner_approved: true,
+        },
+        &h,
+        n,
+    )
+    .await
+    .unwrap();
 
     let out = b
         .extend_scope(
@@ -741,7 +780,7 @@ async fn r2_p5_rollback_restores_kernel_limits_and_marks_drift_on_double_failure
         .set_budget_with_host(
             p.clone(),
             ResourceBudget {
-                cpu_milli: Some(6400),
+                cpu_milli: Some(1500),
                 memory_max_bytes: Some(GIB),
                 ..Default::default()
             },

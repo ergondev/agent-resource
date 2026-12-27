@@ -118,11 +118,14 @@ pub struct ScopeRecord {
     pub seal_history: Vec<SealHistoryEntry>,
 }
 
-/// Result of a store seal operation, including any descendants whose budgets were clamped.
+/// Result of a store seal operation, including any descendants whose budgets were clamped
+/// and the resolved effective budgets to pass to the enforcer for the scope and all descendants.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetSealResult {
     pub record: ScopeRecord,
+    pub enforced_budget: ResourceBudget,
     pub clamped_descendants: Vec<ScopeRecord>,
+    pub enforced_descendants: Vec<(ResourceScope, ResourceBudget)>,
     pub previous_records: Vec<(String, Option<ScopeRecord>)>,
 }
 
@@ -130,6 +133,7 @@ pub struct SetSealResult {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoreMutationResult {
     pub record: ScopeRecord,
+    pub enforced_budget: ResourceBudget,
     pub previous: Option<ScopeRecord>,
 }
 
@@ -233,6 +237,21 @@ pub trait ResourceSealStore: Send + Sync {
         &self,
         previous: Vec<(String, Option<ScopeRecord>)>,
     ) -> Result<(), ScopeStoreError>;
+
+    /// Resolves the effective enforced budget for `scope` by combining `budget` with
+    /// `self_seal` (if sealed) and all sealed ancestor ceilings.
+    ///
+    /// Unlike `record.budget`, which tracks only explicitly granted dimensions, the
+    /// enforced budget includes inherited sealed ceilings so enforcers always apply
+    /// active caps and accurately report `unenforced_dimensions`.
+    async fn resolve_enforced_budget(
+        &self,
+        _scope: &ResourceScope,
+        budget: &ResourceBudget,
+        _self_seal: Option<&ResourceSeal>,
+    ) -> Result<ResourceBudget, ScopeStoreError> {
+        Ok(budget.clone())
+    }
 }
 
 fn push_ring<T>(vec: &mut Vec<T>, item: T, max_len: usize) {
@@ -508,6 +527,7 @@ impl SealStoreEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_host_headroom_for_budget(
         &self,
         scope: &ResourceScope,
@@ -516,11 +536,9 @@ impl SealStoreEngine {
         self_seal: Option<&ResourceSeal>,
         host: &HostResourceSnapshot,
         policy: &ExtensionHeadroomPolicy,
+        owner_approved: bool,
     ) -> Result<(), ScopeStoreError> {
         let anc = self.ancestor_seals(scope);
-        // Check headroom/telemetry against host policy by calling the canonical validator
-        // with owner_approved=true so step limits / self-seal do not reject initial installs
-        // or valid seals, while host telemetry, headroom, and PSI always fail closed.
         let eval = validate_extension_against_seal_and_headroom(
             scope,
             current_budget,
@@ -529,7 +547,7 @@ impl SealStoreEngine {
             &anc,
             host,
             policy,
-            true,
+            owner_approved,
         );
         match eval {
             ExtensionEvaluation::AutoGranted { .. } => Ok(()),
@@ -566,64 +584,55 @@ impl SealStoreEngine {
             .map(|r| r.budget.clone())
             .unwrap_or_default();
 
-        let current_effective =
-            self.resolve_effective_budget(&scope, &current_budget, self_seal.as_ref());
-        let effective = self.resolve_effective_budget(&scope, &budget, self_seal.as_ref());
-        effective.validate()?;
+        // Keep `record.budget` strictly as explicitly granted dimensions. Never inflate
+        // unset (`None`) dimensions from sealed ceilings, and never silently clamp an
+        // explicit request that exceeds a parent/self seal.
+        let candidate = budget.clone();
+        candidate.validate()?;
 
         // Tighten-only guard on cap removal: never allow omitting an existing capped
-        // dimension (Some -> None) or jumping to a higher ancestor/self sealed ceiling.
-        // Explicit raises still validate live host headroom/PSI first so callers receive
-        // HeadroomDenied when telemetry is missing or insufficient.
-        if let Some(ref existing) = previous {
-            if let Some(reason) = budget.omitted_cap_vs(&existing.budget) {
-                return Err(ScopeStoreError::ApprovalRequired(format!(
-                    "budget update cannot omit existing cap: {reason}"
-                )));
-            }
-            if let Some(reason) = effective.omitted_cap_vs(&current_effective) {
-                return Err(ScopeStoreError::ApprovalRequired(format!(
-                    "budget update cannot omit effective cap: {reason}"
-                )));
-            }
-            if effective.increases_over(&current_budget)
-                || effective.increases_over(&current_effective)
-            {
-                self.validate_host_headroom_for_budget(
-                    &scope,
-                    &current_budget,
-                    &effective,
-                    self_seal.as_ref(),
-                    host,
-                    policy,
-                )?;
-            }
-        } else {
-            // H-A: Validate any initial budget against live host headroom/PSI.
-            self.validate_host_headroom_for_budget(
-                &scope,
-                &current_budget,
-                &effective,
-                self_seal.as_ref(),
-                host,
-                policy,
-            )?;
+        // dimension (Some -> None). Whenever any dimension increases over the current
+        // live budget (including on a brand-new scope), enforce headroom, PSI, self-seal,
+        // and step limits with owner_approved=false.
+        if let Some(ref existing) = previous
+            && let Some(reason) = budget.omitted_cap_vs(&existing.budget)
+        {
+            return Err(ScopeStoreError::ApprovalRequired(format!(
+                "budget update cannot omit existing cap: {reason}"
+            )));
         }
 
-        self.validate_against_ancestors(&scope, &effective)?;
-        self.validate_sibling_aggregate(&scope, &effective)?;
+        // Validate explicitly requested dimensions fail-closed against ancestors,
+        // sibling aggregates, and self seal before checking headroom/step limits.
+        self.validate_against_ancestors(&scope, &candidate)?;
+        self.validate_sibling_aggregate(&scope, &candidate)?;
 
         if let Some(ref existing) = previous
             && existing.seal.sealed
-            && let Err(e) = validate_budget_within_ceiling(&key, &effective, &existing.seal.ceiling)
+            && let Err(e) = validate_budget_within_ceiling(&key, &candidate, &existing.seal.ceiling)
         {
             return Err(ScopeStoreError::Sealed(e.to_string()));
         }
 
+        if candidate.increases_over(&current_budget) {
+            self.validate_host_headroom_for_budget(
+                &scope,
+                &current_budget,
+                &candidate,
+                self_seal.as_ref(),
+                host,
+                policy,
+                false,
+            )?;
+        }
+
+        let enforced_budget = self.resolve_effective_budget(&scope, &candidate, self_seal.as_ref());
+        enforced_budget.validate()?;
+
         let entry = self.map.entry(key).or_insert_with(|| ScopeRecord {
             scope: scope.clone(),
-            budget: effective.clone(),
-            seal: ResourceSeal::unsealed(effective.clone()),
+            budget: candidate.clone(),
+            seal: ResourceSeal::unsealed(candidate.clone()),
             updated_at: now,
             revision: 0,
             enforcement_status: EnforcementStatus::Pending,
@@ -633,9 +642,9 @@ impl SealStoreEngine {
             extensions: Vec::new(),
             seal_history: Vec::new(),
         });
-        entry.budget = effective.clone();
+        entry.budget = candidate.clone();
         if !entry.seal.sealed {
-            entry.seal.ceiling = effective;
+            entry.seal.ceiling = candidate;
         }
         entry.updated_at = now;
         entry.revision = entry.revision.saturating_add(1);
@@ -643,6 +652,7 @@ impl SealStoreEngine {
 
         Ok(StoreMutationResult {
             record: entry.clone(),
+            enforced_budget,
             previous,
         })
     }
@@ -784,8 +794,8 @@ impl SealStoreEngine {
         // the new ceiling (without granting unset dimensions the full ceiling).
         let mut clamped_descendants = Vec::new();
         if normalized_seal.sealed {
-            for dk in descendant_keys {
-                if let Some(desc) = self.map.get_mut(&dk) {
+            for dk in &descendant_keys {
+                if let Some(desc) = self.map.get_mut(dk) {
                     let clamped_budget = desc.budget.clamp_existing_to_ceiling(&effective_ceiling);
                     let clamped_ceiling = desc
                         .seal
@@ -803,9 +813,25 @@ impl SealStoreEngine {
             }
         }
 
+        // Compute the effective enforced budgets for self and all descendants (including
+        // descendants whose granted budget did not change, e.g. a CPU-only thread under a
+        // memory-sealed project).
+        let enforced_budget =
+            self.resolve_effective_budget(&scope, &record.budget, Some(&record.seal));
+        let mut enforced_descendants = Vec::new();
+        for dk in &descendant_keys {
+            if let Some(desc) = self.map.get(dk) {
+                let desc_enforced =
+                    self.resolve_effective_budget(&desc.scope, &desc.budget, Some(&desc.seal));
+                enforced_descendants.push((desc.scope.clone(), desc_enforced));
+            }
+        }
+
         Ok(SetSealResult {
             record,
+            enforced_budget,
             clamped_descendants,
+            enforced_descendants,
             previous_records,
         })
     }
@@ -1055,6 +1081,19 @@ impl ResourceSealStore for MemResourceSealStore {
         )
     }
 
+    async fn resolve_enforced_budget(
+        &self,
+        scope: &ResourceScope,
+        budget: &ResourceBudget,
+        self_seal: Option<&ResourceSeal>,
+    ) -> Result<ResourceBudget, ScopeStoreError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        Ok(guard.resolve_effective_budget(scope, budget, self_seal))
+    }
+
     async fn evaluate_and_extend(
         &self,
         req: &ScopeExtendRequest,
@@ -1276,6 +1315,19 @@ impl ResourceSealStore for FileResourceSealStore {
             return Err(e);
         }
         Ok(res)
+    }
+
+    async fn resolve_enforced_budget(
+        &self,
+        scope: &ResourceScope,
+        budget: &ResourceBudget,
+        self_seal: Option<&ResourceSeal>,
+    ) -> Result<ResourceBudget, ScopeStoreError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        Ok(guard.resolve_effective_budget(scope, budget, self_seal))
     }
 
     async fn evaluate_and_extend(
@@ -1688,7 +1740,15 @@ impl ResourceSealBroker {
         for (key, prev_opt) in &previous {
             match prev_opt {
                 Some(prev) => {
-                    if let Err(rb_err) = self.enforcer.apply_budget(&prev.scope, &prev.budget).await
+                    let prev_enforced = self
+                        .store
+                        .resolve_enforced_budget(&prev.scope, &prev.budget, Some(&prev.seal))
+                        .await
+                        .unwrap_or_else(|_| prev.budget.clone());
+                    if let Err(rb_err) = self
+                        .enforcer
+                        .apply_budget(&prev.scope, &prev_enforced)
+                        .await
                     {
                         let msg = format!("enforcer rollback failed after ({cause}): {rb_err}");
                         eprintln!(
@@ -1705,11 +1765,12 @@ impl ResourceSealBroker {
                         );
                         continue;
                     };
-                    if let Err(rb_err) = self
-                        .enforcer
-                        .apply_budget(&scope, &ResourceBudget::default())
+                    let reset_budget = self
+                        .store
+                        .resolve_enforced_budget(&scope, &ResourceBudget::default(), None)
                         .await
-                    {
+                        .unwrap_or_default();
+                    if let Err(rb_err) = self.enforcer.apply_budget(&scope, &reset_budget).await {
                         let msg = format!(
                             "enforcer reset rollback failed on new scope after ({cause}): {rb_err}"
                         );
@@ -1766,7 +1827,7 @@ impl ResourceSealBroker {
             .await?;
         match self
             .enforcer
-            .apply_budget(&scope, &mutated.record.budget)
+            .apply_budget(&scope, &mutated.enforced_budget)
             .await
         {
             Ok(report) => {
@@ -1851,7 +1912,11 @@ impl ResourceSealBroker {
             )
             .await?;
 
-        let self_report = match self.enforcer.apply_budget(&scope, &res.record.budget).await {
+        let self_report = match self
+            .enforcer
+            .apply_budget(&scope, &res.enforced_budget)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 self.rollback_enforcer_and_store(res.previous_records, &e)
@@ -1860,12 +1925,12 @@ impl ResourceSealBroker {
             }
         };
 
-        for desc in &res.clamped_descendants {
-            match self.enforcer.apply_budget(&desc.scope, &desc.budget).await {
+        for (desc_scope, desc_enforced) in &res.enforced_descendants {
+            match self.enforcer.apply_budget(desc_scope, desc_enforced).await {
                 Ok(desc_report) => {
                     let _ = self
                         .store
-                        .mark_enforced(&desc.scope, desc_report.unenforced_dimensions)
+                        .mark_enforced(desc_scope, desc_report.unenforced_dimensions)
                         .await;
                 }
                 Err(e) => {
@@ -1907,7 +1972,12 @@ impl ResourceSealBroker {
         let rec = res
             .record
             .expect("committed extend_scope must return a record");
-        match self.enforcer.apply_budget(&req.scope, &rec.budget).await {
+        let enforced = self
+            .store
+            .resolve_enforced_budget(&req.scope, &rec.budget, Some(&rec.seal))
+            .await
+            .unwrap_or_else(|_| rec.budget.clone());
+        match self.enforcer.apply_budget(&req.scope, &enforced).await {
             Ok(report) => {
                 let unenforced = report.unenforced_dimensions;
                 let updated = self
@@ -2477,5 +2547,116 @@ mod tests {
                 .unwrap_or_default()
                 .contains("enforcer reset rollback failed")
         );
+    }
+
+    #[tokio::test]
+    async fn r4_cgroup_seal_enforces_ceiling_without_clearing_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("project/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("memory.max"), format!("{}\n", 2 * GIB)).unwrap();
+        let b = ResourceSealBroker::new(
+            Arc::new(MemResourceSealStore::new()),
+            Arc::new(CgroupV2ResourceSealEnforcer::new(d.path(), None)),
+            ExtensionHeadroomPolicy::default(),
+        );
+        let r = b
+            .seal_scope(
+                ResourceScope::project("p"),
+                ResourceSeal::sealed(
+                    ResourceBudget {
+                        memory_max_bytes: Some(4 * GIB),
+                        ..Default::default()
+                    },
+                    "owner",
+                    "cap",
+                    Utc::now(),
+                ),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let got = std::fs::read_to_string(dir.join("memory.max")).unwrap();
+        assert_eq!(got.trim(), (4 * GIB).to_string());
+        assert_eq!(r.enforcement_status, EnforcementStatus::Applied);
+        assert!(r.unenforced_dimensions.is_empty());
+        assert_eq!(r.budget, ResourceBudget::default());
+    }
+
+    #[tokio::test]
+    async fn r4_empty_budget_under_operator_project_seal_does_not_grant_ceiling() {
+        let b = ResourceSealBroker::in_memory();
+        let n = Utc::now();
+        b.seal_scope_with_host(
+            ResourceScope::project("p"),
+            ResourceSeal::sealed(
+                ResourceBudget {
+                    memory_max_bytes: Some(32 * GIB),
+                    ..Default::default()
+                },
+                "owner",
+                "cap",
+                n,
+            ),
+            &calm_host(),
+            n,
+        )
+        .await
+        .unwrap();
+        assert!(!ResourceBudget::default().increases_over(&ResourceBudget::default()));
+        let r = b
+            .set_budget_with_host(
+                ResourceScope::thread("p", "t"),
+                ResourceBudget::default(),
+                &calm_host(),
+                n,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.budget.memory_max_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn r4_uncapped_child_receives_project_seal_ceiling() {
+        let d = tempfile::tempdir().unwrap();
+        let b = ResourceSealBroker::new(
+            Arc::new(MemResourceSealStore::new()),
+            Arc::new(CgroupV2ResourceSealEnforcer::new(d.path(), None)),
+            ExtensionHeadroomPolicy::default(),
+        );
+        let n = Utc::now();
+        let t = ResourceScope::thread("p", "t");
+        b.set_budget_with_host(
+            t,
+            ResourceBudget {
+                cpu_milli: Some(1000),
+                ..Default::default()
+            },
+            &calm_host(),
+            n,
+        )
+        .await
+        .unwrap();
+        b.seal_scope_with_host(
+            ResourceScope::project("p"),
+            ResourceSeal::sealed(
+                ResourceBudget {
+                    memory_max_bytes: Some(4 * GIB),
+                    ..Default::default()
+                },
+                "owner",
+                "cap",
+                n,
+            ),
+            &calm_host(),
+            n,
+        )
+        .await
+        .unwrap();
+        let proj = std::fs::read_to_string(d.path().join("project/p/memory.max")).unwrap();
+        let thread =
+            std::fs::read_to_string(d.path().join("project/p/thread/t/memory.max")).unwrap();
+        assert_eq!(proj.trim(), (4 * GIB).to_string());
+        assert_eq!(thread.trim(), (4 * GIB).to_string());
     }
 }

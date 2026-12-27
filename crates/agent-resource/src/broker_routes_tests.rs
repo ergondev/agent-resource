@@ -8449,4 +8449,98 @@ mod secpoc_regressions {
             );
         }
     }
+
+    #[tokio::test]
+    async fn r4_empty_budget_after_seal_does_not_grant_ceiling() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let big = json!({"cpu_milli": 20000, "memory_max_bytes": 64u64 << 30});
+        let r = post_as_pod(&b, "/scopes/budget", json!({"scope": t, "budget": big})).await;
+        assert_ne!(
+            r.0,
+            StatusCode::OK,
+            "direct over-limit /scopes/budget must be rejected: {r:?}"
+        );
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": big, "reason": "x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        assert_eq!(r.1["record"]["budget"], json!({}));
+        let r = post_as_pod(&b, "/scopes/budget", json!({"scope": t, "budget": {}})).await;
+        assert_ne!(
+            r.1["record"]["budget"], big,
+            "empty /scopes/budget must not grant the sealed ceiling: {r:?}"
+        );
+        assert_eq!(r.1["record"]["budget"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn r4_tighten_one_dim_does_not_inherit_other_ceiling() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 1000}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": {"cpu_milli": 1000, "memory_max_bytes": 64u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/extend",
+            json!({"scope": t, "requested": {"memory_max_bytes": 64u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        assert_ne!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 999}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        assert_eq!(r.1["record"]["budget"]["cpu_milli"], json!(999));
+        assert_ne!(
+            r.1["record"]["budget"]["memory_max_bytes"],
+            json!(64u64 << 30),
+            "tightening cpu must not inherit sealed memory ceiling into budget: {r:?}"
+        );
+        assert!(r.1["record"]["budget"]["memory_max_bytes"].is_null());
+    }
+
+    #[tokio::test]
+    async fn r4_stock_seal_reports_unenforced_dimensions() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": {"cpu_milli": 1000, "memory_max_bytes": 1u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        assert_ne!(
+            r.1["record"]["enforcement_status"],
+            json!("applied"),
+            "stock NoopResourceSealEnforcer must not report applied for a sealed scope: {r:?}"
+        );
+        assert_eq!(
+            r.1["record"]["enforcement_status"],
+            json!("partially_applied")
+        );
+        assert_eq!(
+            r.1["record"]["unenforced_dimensions"],
+            json!(["cpu_milli", "memory_max_bytes"])
+        );
+    }
 }
