@@ -1674,6 +1674,15 @@ pub fn validate_extension_against_seal_and_headroom(
             reason: e.to_string(),
         };
     }
+    if let Some(seal) = self_seal
+        && seal.sealed
+        && let Err(e) = seal.ceiling.max_per_dimension(&merged).validate()
+    {
+        return ExtensionEvaluation::Denied {
+            code: "invalid_budget".to_string(),
+            reason: format!("resulting sealed ceiling would be invalid: {e}"),
+        };
+    }
 
     // 1. Ancestor sealed ceilings are absolute and fail closed.
     for (ancestor_scope, ancestor_seal) in ancestor_seals {

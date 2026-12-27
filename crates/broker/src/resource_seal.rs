@@ -1733,13 +1733,19 @@ impl ResourceSealBroker {
         previous: Vec<(String, Option<ScopeRecord>)>,
         cause: &ScopeStoreError,
     ) {
-        // Restore previously existing store records FIRST so that `resolve_enforced_budget`
-        // reads the rolled-back ancestor seals when re-applying enforcer limits.
-        let existing_restore: Vec<(String, Option<ScopeRecord>)> = previous
-            .iter()
-            .filter(|(_, prev_opt)| prev_opt.is_some())
-            .cloned()
-            .collect();
+        // 1. Restore previously existing store records FIRST.
+        let mut existing_records: Vec<ScopeRecord> = Vec::new();
+        let mut new_keys: Vec<String> = Vec::new();
+        let mut existing_restore: Vec<(String, Option<ScopeRecord>)> = Vec::new();
+        for (key, prev_opt) in previous {
+            match prev_opt {
+                Some(prev) => {
+                    existing_restore.push((key, Some(prev.clone())));
+                    existing_records.push(prev);
+                }
+                None => new_keys.push(key),
+            }
+        }
         if !existing_restore.is_empty()
             && let Err(store_err) = self.store.rollback_records(existing_restore).await
         {
@@ -1749,82 +1755,82 @@ impl ResourceSealBroker {
         let mut drift_errors: Vec<(ResourceScope, String)> = Vec::new();
         let mut clean_new_keys: Vec<(String, Option<ScopeRecord>)> = Vec::new();
 
-        for (key, prev_opt) in previous {
-            match prev_opt {
-                Some(prev) => {
-                    let prev_enforced = match self
-                        .store
-                        .resolve_enforced_budget(&prev.scope, &prev.budget, Some(&prev.seal))
-                        .await
-                    {
-                        Ok(b) => b,
-                        Err(res_err) => {
-                            let msg = format!(
-                                "enforcer rollback budget resolution failed after ({cause}): {res_err}"
-                            );
-                            eprintln!(
-                                "scope enforcer drift detected on {}: {msg}",
-                                prev.scope.path()
-                            );
-                            drift_errors.push((prev.scope, msg));
-                            continue;
-                        }
-                    };
-                    if let Err(rb_err) = self
-                        .enforcer
-                        .apply_budget(&prev.scope, &prev_enforced)
-                        .await
-                    {
-                        let msg = format!("enforcer rollback failed after ({cause}): {rb_err}");
-                        eprintln!(
-                            "scope enforcer drift detected on {}: {msg}",
-                            prev.scope.path()
-                        );
-                        drift_errors.push((prev.scope, msg));
-                    }
+        // 2. Reset brand-new scopes and remove clean ones from the store BEFORE
+        // re-applying existing records, so descendants resolve against the final
+        // store state without any rolled-back brand-new ancestor seal.
+        for key in new_keys {
+            let Ok(scope) = ResourceScope::parse_path(&key) else {
+                eprintln!(
+                    "scope enforcer rollback skipped unparseable scope key '{key}' after ({cause})"
+                );
+                clean_new_keys.push((key, None));
+                continue;
+            };
+            let reset_budget = match self
+                .store
+                .resolve_enforced_budget(&scope, &ResourceBudget::default(), None)
+                .await
+            {
+                Ok(b) => b,
+                Err(res_err) => {
+                    let msg = format!(
+                        "enforcer reset rollback budget resolution failed on new scope after ({cause}): {res_err}"
+                    );
+                    eprintln!("scope enforcer drift detected on {key}: {msg}");
+                    drift_errors.push((scope, msg));
+                    continue;
                 }
-                None => {
-                    let Ok(scope) = ResourceScope::parse_path(&key) else {
-                        eprintln!(
-                            "scope enforcer rollback skipped unparseable scope key '{key}' after ({cause})"
-                        );
-                        clean_new_keys.push((key, None));
-                        continue;
-                    };
-                    let reset_budget = match self
-                        .store
-                        .resolve_enforced_budget(&scope, &ResourceBudget::default(), None)
-                        .await
-                    {
-                        Ok(b) => b,
-                        Err(res_err) => {
-                            let msg = format!(
-                                "enforcer reset rollback budget resolution failed on new scope after ({cause}): {res_err}"
-                            );
-                            eprintln!("scope enforcer drift detected on {key}: {msg}");
-                            drift_errors.push((scope, msg));
-                            continue;
-                        }
-                    };
-                    if let Err(rb_err) = self.enforcer.apply_budget(&scope, &reset_budget).await {
-                        let msg = format!(
-                            "enforcer reset rollback failed on new scope after ({cause}): {rb_err}"
-                        );
-                        eprintln!("scope enforcer drift detected on {key}: {msg}");
-                        drift_errors.push((scope, msg));
-                    } else {
-                        clean_new_keys.push((key, None));
-                    }
-                }
+            };
+            if let Err(rb_err) = self.enforcer.apply_budget(&scope, &reset_budget).await {
+                let msg = format!(
+                    "enforcer reset rollback failed on new scope after ({cause}): {rb_err}"
+                );
+                eprintln!("scope enforcer drift detected on {key}: {msg}");
+                drift_errors.push((scope, msg));
+            } else {
+                clean_new_keys.push((key, None));
             }
         }
-
-        // Remove brand-new scopes whose enforcer reset succeeded; keep drifted ones in the store.
         if !clean_new_keys.is_empty()
             && let Err(store_err) = self.store.rollback_records(clean_new_keys).await
         {
             eprintln!("scope store new-scope rollback failed after ({cause}): {store_err}");
         }
+
+        // 3. Re-apply existing records against the final restored store state.
+        for prev in existing_records {
+            let prev_enforced = match self
+                .store
+                .resolve_enforced_budget(&prev.scope, &prev.budget, Some(&prev.seal))
+                .await
+            {
+                Ok(b) => b,
+                Err(res_err) => {
+                    let msg = format!(
+                        "enforcer rollback budget resolution failed after ({cause}): {res_err}"
+                    );
+                    eprintln!(
+                        "scope enforcer drift detected on {}: {msg}",
+                        prev.scope.path()
+                    );
+                    drift_errors.push((prev.scope, msg));
+                    continue;
+                }
+            };
+            if let Err(rb_err) = self
+                .enforcer
+                .apply_budget(&prev.scope, &prev_enforced)
+                .await
+            {
+                let msg = format!("enforcer rollback failed after ({cause}): {rb_err}");
+                eprintln!(
+                    "scope enforcer drift detected on {}: {msg}",
+                    prev.scope.path()
+                );
+                drift_errors.push((prev.scope, msg));
+            }
+        }
+
         for (scope, msg) in drift_errors {
             if let Err(drift_err) = self.store.mark_drifted(&scope, msg).await {
                 eprintln!(
@@ -2956,5 +2962,109 @@ mod tests {
             .unwrap();
         assert!(drifted.enforcer_drifted);
         assert_eq!(drifted.enforcement_status, EnforcementStatus::Drifted);
+    }
+
+    #[tokio::test]
+    async fn r6_failed_brand_new_project_seal_rollback_clears_descendant_limits() {
+        let kernel = Arc::new(R5RecordingKernel::default());
+        let broker = ResourceSealBroker::new(
+            Arc::new(MemResourceSealStore::new()),
+            kernel.clone(),
+            ExtensionHeadroomPolicy::default(),
+        );
+        let now = Utc::now();
+        let host = calm_host();
+        let p = ResourceScope::project("p");
+        let a = ResourceScope::thread("p", "a");
+        let z = ResourceScope::thread("p", "z");
+        for t in [&a, &z] {
+            broker
+                .set_budget_with_host(
+                    t.clone(),
+                    ResourceBudget {
+                        cpu_milli: Some(1000),
+                        ..Default::default()
+                    },
+                    &host,
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(kernel.mem(&a), None);
+        *kernel.fail_on.lock().unwrap() = Some(z.path());
+        broker
+            .seal_scope_with_host(
+                p.clone(),
+                ResourceSeal::sealed(
+                    ResourceBudget {
+                        memory_max_bytes: Some(4 * GIB),
+                        ..Default::default()
+                    },
+                    "owner",
+                    "cap",
+                    now,
+                ),
+                &host,
+                now,
+            )
+            .await
+            .unwrap_err();
+        assert!(broker.get_scope(&p).await.unwrap().is_none());
+        assert_eq!(kernel.mem(&a), None);
+        let ra = broker.get_scope(&a).await.unwrap().unwrap();
+        assert!(!ra.enforcer_drifted);
+    }
+
+    #[tokio::test]
+    async fn r6_owner_approved_memory_high_above_sealed_memory_max_denied() {
+        let broker = ResourceSealBroker::new(
+            Arc::new(MemResourceSealStore::new()),
+            Arc::new(R5RecordingKernel::default()),
+            ExtensionHeadroomPolicy::default(),
+        );
+        let now = Utc::now();
+        let host = calm_host();
+        let t = ResourceScope::thread("p", "t");
+        broker
+            .seal_scope_with_host(
+                t.clone(),
+                ResourceSeal::sealed(
+                    ResourceBudget {
+                        memory_max_bytes: Some(4 * GIB),
+                        ..Default::default()
+                    },
+                    "owner",
+                    "cap",
+                    now,
+                ),
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        let outcome = broker
+            .extend_scope(
+                ScopeExtendRequest {
+                    scope: t.clone(),
+                    requested: ResourceBudget {
+                        memory_high_bytes: Some(8 * GIB),
+                        ..Default::default()
+                    },
+                    reason: "invalid high > max".into(),
+                    approval_id: Some("ap".into()),
+                    owner_approved: true,
+                },
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome.evaluation,
+            ExtensionEvaluation::Denied { ref code, .. } if code == "invalid_budget"
+        ));
+        let rec = broker.get_scope(&t).await.unwrap().unwrap();
+        assert!(rec.seal.ceiling.validate().is_ok());
     }
 }
