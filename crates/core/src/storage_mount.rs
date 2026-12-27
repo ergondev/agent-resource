@@ -69,17 +69,28 @@ pub const FORBIDDEN_SCRATCH_ENV_VARS: &[&str] = &[
     "LD_LIBRARY_PATH",
     "LD_AUDIT",
     "LD_DEBUG",
-    "PATH",
-    "IFS",
+    "GLIBC_TUNABLES",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "NODE_OPTIONS",
+    "GIT_SSH_COMMAND",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC_WRAPPER",
     "BASH_ENV",
     "ENV",
+    "IFS",
     "PROMPT_COMMAND",
+    "CDPATH",
+    "PATH",
     "GCONV_PATH",
     "LOCPATH",
     "HOSTALIASES",
-    "PYTHONPATH",
-    "NODE_OPTIONS",
-    "RUSTC_WRAPPER",
 ];
 
 fn default_allowed_device_prefixes() -> Vec<String> {
@@ -137,7 +148,7 @@ pub enum XfsRepairOutcome {
 
 /// Host-side policy bounding allowed mount roots and validation rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HostMountPolicy {
     pub allowed_host_roots: Vec<String>,
     #[serde(default = "default_allowed_device_prefixes")]
@@ -331,15 +342,15 @@ pub fn is_valid_storage_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
-/// Returns `true` iff `name` is a single safe filename (<= 128 bytes) with no separators, traversal, or control chars.
+/// Returns `true` iff `name` matches ASCII-only `^[A-Za-z0-9._-]{1,128}$` (excluding `.` and `..`).
 pub fn is_valid_marker_filename(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_MARKER_FILENAME_LEN
         && name != "."
         && name != ".."
-        && !name
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c.is_control())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
 /// Returns `true` iff `name` matches strict POSIX env var syntax `^[A-Z_][A-Z0-9_]{0,63}$`.
@@ -359,7 +370,9 @@ pub fn is_valid_env_var_name(name: &str) -> bool {
 
 /// Returns `true` iff `name` is a forbidden loader/runtime environment variable.
 pub fn is_forbidden_scratch_env_var(name: &str) -> bool {
-    FORBIDDEN_SCRATCH_ENV_VARS.contains(&name) || name.starts_with("DYLD_")
+    FORBIDDEN_SCRATCH_ENV_VARS.contains(&name)
+        || name.starts_with("LD_")
+        || name.starts_with("DYLD_")
 }
 
 /// Validates that `raw` is a clean absolute POSIX path without `..`, NUL, or control characters.
@@ -841,8 +854,10 @@ impl StorageMountManifestV1 {
                 got: self.schema_version,
             });
         }
-        validate_host_path_allowed("snapshot_root", &self.snapshot_root, policy)?;
+        let norm_snapshot_root =
+            validate_host_path_allowed("snapshot_root", &self.snapshot_root, policy)?;
         self.scratch.validate()?;
+        let norm_scratch_container = normalize_absolute_path(&self.scratch.mount_path);
 
         let mut seen_ids = BTreeSet::new();
         let mut seen_host_paths: Vec<String> = Vec::new();
@@ -856,6 +871,14 @@ impl StorageMountManifestV1 {
                 });
             }
             let norm_host = normalize_absolute_path(&mount.host_mount_path);
+            if is_equal_or_under(&norm_snapshot_root, &norm_host)
+                || is_equal_or_under(&norm_host, &norm_snapshot_root)
+            {
+                return Err(StorageMountValidationError::CollidingMountPath {
+                    field: "snapshot_root",
+                    path: norm_snapshot_root,
+                });
+            }
             if seen_host_paths.iter().any(|existing| {
                 is_equal_or_under(&norm_host, existing) || is_equal_or_under(existing, &norm_host)
             }) {
@@ -866,6 +889,17 @@ impl StorageMountManifestV1 {
             }
             seen_host_paths.push(norm_host);
             let norm_container = normalize_absolute_path(&mount.container_mount_path);
+            if mount.class != StorageMountClass::ScratchEphemeral
+                && (is_equal_or_under(&norm_container, &norm_scratch_container)
+                    || is_equal_or_under(&norm_scratch_container, &norm_container))
+            {
+                return Err(StorageMountValidationError::ScratchContractViolation {
+                    detail: format!(
+                        "non-ephemeral mount {:?} container_mount_path {:?} overlaps scratch mount_path {:?}",
+                        mount.id, norm_container, norm_scratch_container
+                    ),
+                });
+            }
             if seen_container_paths.iter().any(|existing| {
                 is_equal_or_under(&norm_container, existing)
                     || is_equal_or_under(existing, &norm_container)
@@ -1435,5 +1469,127 @@ mod tests {
         let mut m = valid.clone();
         m.scratch.marker_filename = "a".repeat(129);
         assert!(m.validate(&policy).is_err());
+    }
+
+    #[test]
+    fn r2_policy_deny_unknown_fields_env_vars_marker_and_overlaps() {
+        let policy = HostMountPolicy::default();
+        let valid = sample_manifest();
+
+        // L2: Unknown field (e.g. misspelt allowed_device_prefix) rejected.
+        let bad_policy = json!({
+            "allowed_host_roots": ["/var/lib/agent-resource"],
+            "allowed_device_prefix": ["/dev/"]
+        });
+        assert!(serde_json::from_value::<HostMountPolicy>(bad_policy).is_err());
+
+        // L4/L5: Expanded forbidden env vars and LD_ prefix rejected.
+        for bad_var in [
+            "LD_SOMETHING_CUSTOM",
+            "GLIBC_TUNABLES",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "PERL5OPT",
+            "PERL5LIB",
+            "RUBYOPT",
+            "RUBYLIB",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "NODE_OPTIONS",
+            "GIT_SSH_COMMAND",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "RUSTC_WRAPPER",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "PROMPT_COMMAND",
+            "CDPATH",
+            "DYLD_LIBRARY_PATH",
+        ] {
+            let mut m = valid.clone();
+            m.scratch
+                .env_vars
+                .insert(bad_var.to_string(), "evil".to_string());
+            assert!(
+                m.validate(&policy).is_err(),
+                "expected forbidden env var rejection for {bad_var}"
+            );
+        }
+
+        // L4/L5: Non-ASCII marker filename rejected.
+        for bad_marker in [".", "..", "marker café.json", "bad/name.json", ""] {
+            let mut m = valid.clone();
+            m.scratch.marker_filename = bad_marker.to_string();
+            assert!(
+                m.validate(&policy).is_err(),
+                "expected marker rejection for {bad_marker:?}"
+            );
+        }
+
+        // L4/L5: JSON schema also rejects forbidden env vars and non-ASCII marker filenames.
+        let schema: serde_json::Value =
+            serde_json::from_str(storage_mount_v1_schema_json()).expect("schema JSON must parse");
+        let validator = jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .expect("schema must compile as Draft 2020-12");
+
+        let mut bad_env_doc = serde_json::to_value(sample_manifest()).unwrap();
+        bad_env_doc["scratch"]["env_vars"]["LD_CUSTOM"] = json!("evil");
+        assert!(!validator.is_valid(&bad_env_doc));
+
+        let mut bad_env_doc2 = serde_json::to_value(sample_manifest()).unwrap();
+        bad_env_doc2["scratch"]["env_vars"]["GLIBC_TUNABLES"] = json!("glibc.malloc.check=1");
+        assert!(!validator.is_valid(&bad_env_doc2));
+
+        let mut bad_marker_doc = serde_json::to_value(sample_manifest()).unwrap();
+        bad_marker_doc["scratch"]["marker_filename"] = json!("bad marker!.json");
+        assert!(!validator.is_valid(&bad_marker_doc));
+
+        // L6: Durable mount overlapping ephemeral scratch container path rejected.
+        let mut m = valid.clone();
+        m.mounts[0].container_mount_path = "/scratch".to_string();
+        assert!(matches!(
+            m.validate(&policy),
+            Err(StorageMountValidationError::ScratchContractViolation { .. })
+        ));
+
+        let mut m = valid.clone();
+        m.mounts[0].container_mount_path = "/scratch/sub".to_string();
+        assert!(matches!(
+            m.validate(&policy),
+            Err(StorageMountValidationError::ScratchContractViolation { .. })
+        ));
+
+        // L6: snapshot_root overlapping a managed mount host_mount_path rejected (both directions).
+        let mut m = valid.clone();
+        m.snapshot_root = m.mounts[0].host_mount_path.clone();
+        assert!(matches!(
+            m.validate(&policy),
+            Err(StorageMountValidationError::CollidingMountPath {
+                field: "snapshot_root",
+                ..
+            })
+        ));
+
+        let mut m = valid.clone();
+        m.snapshot_root = format!("{}/snaps", m.mounts[0].host_mount_path);
+        assert!(matches!(
+            m.validate(&policy),
+            Err(StorageMountValidationError::CollidingMountPath {
+                field: "snapshot_root",
+                ..
+            })
+        ));
+
+        let mut m = valid.clone();
+        m.snapshot_root = "/var/lib/agent-resource/mounts".to_string();
+        assert!(matches!(
+            m.validate(&policy),
+            Err(StorageMountValidationError::CollidingMountPath {
+                field: "snapshot_root",
+                ..
+            })
+        ));
     }
 }

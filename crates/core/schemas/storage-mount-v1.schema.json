@@ -45,11 +45,11 @@
     },
     "MarkerFilename": {
       "title": "MarkerFilename",
-      "description": "Single filename without directory separators, traversal, or control characters (<= 128 bytes).",
+      "description": "Single ASCII filename matching ^[A-Za-z0-9._-]{1,128}$ (excluding '.' and '..').",
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "pattern": "^[A-Za-z0-9._-]{1,128}$",
       "not": {
         "anyOf": [
           {
@@ -59,7 +59,7 @@
             ]
           },
           {
-            "pattern": "[/\\\\\\u0000-\\u001f\\u007f-\\u009f]"
+            "pattern": "[^A-Za-z0-9._-]"
           }
         ]
       }
@@ -192,7 +192,40 @@
         "env_vars": {
           "type": "object",
           "propertyNames": {
-            "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"
+            "pattern": "^[A-Z_][A-Z0-9_]{0,63}$",
+            "not": {
+              "anyOf": [
+                {
+                  "pattern": "^(LD_|DYLD_)"
+                },
+                {
+                  "enum": [
+                    "GLIBC_TUNABLES",
+                    "JAVA_TOOL_OPTIONS",
+                    "_JAVA_OPTIONS",
+                    "PERL5OPT",
+                    "PERL5LIB",
+                    "RUBYOPT",
+                    "RUBYLIB",
+                    "PYTHONSTARTUP",
+                    "PYTHONPATH",
+                    "NODE_OPTIONS",
+                    "GIT_SSH_COMMAND",
+                    "RUSTC_WORKSPACE_WRAPPER",
+                    "RUSTC_WRAPPER",
+                    "BASH_ENV",
+                    "ENV",
+                    "IFS",
+                    "PROMPT_COMMAND",
+                    "CDPATH",
+                    "PATH",
+                    "GCONV_PATH",
+                    "LOCPATH",
+                    "HOSTALIASES"
+                  ]
+                }
+              ]
+            }
           },
           "additionalProperties": {
             "type": "string",

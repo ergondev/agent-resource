@@ -46,6 +46,8 @@ pub enum ApprovalActionKind {
     HostRaise,
     PodExec,
     SecretRequest,
+    ScopeSeal,
+    ScopeExtend,
     Custom(String),
 }
 
@@ -60,6 +62,8 @@ impl ApprovalActionKind {
             Self::HostRaise => "host_raise",
             Self::PodExec => "pod_exec",
             Self::SecretRequest => "secret_request",
+            Self::ScopeSeal => "scope_seal",
+            Self::ScopeExtend => "scope_extend",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -74,6 +78,8 @@ impl ApprovalActionKind {
             "host_raise" => Self::HostRaise,
             "pod_exec" => Self::PodExec,
             "secret_request" => Self::SecretRequest,
+            "scope_seal" => Self::ScopeSeal,
+            "scope_extend" => Self::ScopeExtend,
             other => Self::Custom(other.to_string()),
         }
     }
@@ -655,6 +661,8 @@ mod tests {
             (ApprovalActionKind::HostRaise, "\"host_raise\""),
             (ApprovalActionKind::PodExec, "\"pod_exec\""),
             (ApprovalActionKind::SecretRequest, "\"secret_request\""),
+            (ApprovalActionKind::ScopeSeal, "\"scope_seal\""),
+            (ApprovalActionKind::ScopeExtend, "\"scope_extend\""),
             (
                 ApprovalActionKind::Custom("custom_action".to_string()),
                 "\"custom_action\"",
@@ -1045,6 +1053,8 @@ mod tests {
             ApprovalActionKind::HostRaise,
             ApprovalActionKind::PodExec,
             ApprovalActionKind::SecretRequest,
+            ApprovalActionKind::ScopeSeal,
+            ApprovalActionKind::ScopeExtend,
         ]
         .iter()
         .map(|v| serde_json::to_value(v).unwrap())

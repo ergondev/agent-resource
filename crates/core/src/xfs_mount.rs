@@ -221,7 +221,17 @@ impl ProcMountInfoInspector {
     /// Splits fields strictly on ASCII space `0x20` (never Unicode whitespace) and skips
     /// individual malformed or non-UTF-8 unrelated entries rather than failing the whole table.
     pub fn parse_mountinfo_bytes(content: &[u8]) -> Result<Vec<MountInfoEntry>, XfsMountError> {
+        Self::parse_mountinfo_bytes_for_target(content, None)
+    }
+
+    /// Parses raw `/proc/self/mountinfo` bytes, failing closed if a line whose mount-point
+    /// field matches `target` is malformed or contains non-UTF-8 source/metadata.
+    pub fn parse_mountinfo_bytes_for_target(
+        content: &[u8],
+        target: Option<&str>,
+    ) -> Result<Vec<MountInfoEntry>, XfsMountError> {
         let mut entries = Vec::new();
+        let norm_target = target.map(normalize_absolute_path);
         for raw_line in content.split(|&b| b == b'\n') {
             let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             if line.iter().all(|&b| b == b' ') {
@@ -229,10 +239,29 @@ impl ProcMountInfoInspector {
             }
             if let Some(entry) = parse_mountinfo_line(line) {
                 entries.push(entry);
+            } else if let Some(ref want) = norm_target
+                && line_mount_point_matches(line, want)
+            {
+                return Err(XfsMountError::Io {
+                    path: PathBuf::from(want),
+                    detail: "malformed or non-UTF-8 mountinfo entry matching target mount point"
+                        .to_string(),
+                });
             }
         }
         Ok(entries)
     }
+}
+
+fn line_mount_point_matches(line: &[u8], normalized_target: &str) -> bool {
+    let fields = split_ascii_spaces(line);
+    if fields.len() < 5 {
+        return false;
+    }
+    let Some(mp) = unescape_mountinfo_field_bytes_strict(fields[4]) else {
+        return false;
+    };
+    normalize_absolute_path(&mp) == normalized_target
 }
 
 fn split_ascii_spaces(bytes: &[u8]) -> Vec<&[u8]> {
@@ -288,6 +317,19 @@ impl MountTableInspector for ProcMountInfoInspector {
             detail: e.to_string(),
         })?;
         Self::parse_mountinfo_bytes(&content)
+    }
+
+    fn find_mount(&self, mount_point: &str) -> Result<Option<MountInfoEntry>, XfsMountError> {
+        let target = normalize_absolute_path(mount_point);
+        let content = fs::read(&self.path).map_err(|e| XfsMountError::Io {
+            path: self.path.clone(),
+            detail: e.to_string(),
+        })?;
+        let mounts = Self::parse_mountinfo_bytes_for_target(&content, Some(&target))?;
+        Ok(mounts
+            .into_iter()
+            .rev()
+            .find(|m| normalize_absolute_path(&m.mount_point) == target))
     }
 }
 
@@ -379,6 +421,20 @@ pub fn reject_symlink_components(path: &Path) -> Result<(), XfsMountError> {
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
                     Err(err) => {
+                        #[cfg(unix)]
+                        if err.raw_os_error() == Some(libc::ELOOP) {
+                            return Err(XfsMountError::SymlinkDetected { path: current });
+                        }
+                        #[cfg(unix)]
+                        if err.raw_os_error() == Some(libc::ENOTDIR)
+                            && let Some(parent) = current.parent()
+                            && let Ok(pmeta) = fs::symlink_metadata(parent)
+                            && pmeta.file_type().is_symlink()
+                        {
+                            return Err(XfsMountError::SymlinkDetected {
+                                path: parent.to_path_buf(),
+                            });
+                        }
                         return Err(XfsMountError::Io {
                             path: current,
                             detail: err.to_string(),
@@ -450,8 +506,23 @@ fn open_dir_nofollow(path: &Path) -> Result<fs::File, XfsMountError> {
                     unsafe { libc::openat(current_file.as_raw_fd(), name_c.as_ptr(), flags) };
                 if next_fd < 0 {
                     let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::ELOOP) {
+                    let raw_err = err.raw_os_error();
+                    if raw_err == Some(libc::ELOOP) {
                         return Err(XfsMountError::SymlinkDetected { path: current_path });
+                    }
+                    if raw_err == Some(libc::ENOTDIR) {
+                        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                        let stat_rc = unsafe {
+                            libc::fstatat(
+                                current_file.as_raw_fd(),
+                                name_c.as_ptr(),
+                                &mut st,
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        };
+                        if stat_rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                            return Err(XfsMountError::SymlinkDetected { path: current_path });
+                        }
                     }
                     return Err(XfsMountError::Io {
                         path: current_path,
@@ -466,6 +537,90 @@ fn open_dir_nofollow(path: &Path) -> Result<fs::File, XfsMountError> {
     }
 
     Ok(current_file)
+}
+
+/// Opens the parent directory of `target_path` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and
+/// verifies via `fstatat(parent_fd, leaf, AT_SYMLINK_NOFOLLOW)` that `leaf` is a real directory
+/// (not a symlink) without holding any open file descriptor on `target_path` itself.
+#[cfg(unix)]
+fn open_parent_and_verify_leaf_dir(
+    target_path: &Path,
+) -> Result<(fs::File, String), XfsMountError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+
+    validate_lexical_absolute_path(target_path)?;
+    let parent = target_path.parent().ok_or_else(|| {
+        XfsMountError::Validation(StorageMountValidationError::InvalidPath {
+            field: "path",
+            detail: format!(
+                "mount target has no parent directory: {}",
+                target_path.display()
+            ),
+        })
+    })?;
+    let leaf_os = target_path.file_name().ok_or_else(|| {
+        XfsMountError::Validation(StorageMountValidationError::InvalidPath {
+            field: "path",
+            detail: format!(
+                "mount target has no final component: {}",
+                target_path.display()
+            ),
+        })
+    })?;
+    let leaf = leaf_os.to_str().ok_or_else(|| {
+        XfsMountError::Validation(StorageMountValidationError::InvalidPath {
+            field: "path",
+            detail: format!(
+                "mount target leaf is not valid UTF-8: {}",
+                target_path.display()
+            ),
+        })
+    })?;
+    let leaf_c = CString::new(leaf_os.as_bytes()).map_err(|_| {
+        XfsMountError::Validation(StorageMountValidationError::InvalidPath {
+            field: "path",
+            detail: format!("mount target leaf contains NUL: {}", target_path.display()),
+        })
+    })?;
+
+    let parent_file = open_dir_nofollow(parent)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // Safety: parent_file is an open directory fd and leaf_c is NUL-terminated.
+    let rc = unsafe {
+        libc::fstatat(
+            parent_file.as_raw_fd(),
+            leaf_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(XfsMountError::SymlinkDetected {
+                path: target_path.to_path_buf(),
+            });
+        }
+        return Err(XfsMountError::Io {
+            path: target_path.to_path_buf(),
+            detail: err.to_string(),
+        });
+    }
+    let mode = st.st_mode & libc::S_IFMT;
+    if mode == libc::S_IFLNK {
+        return Err(XfsMountError::SymlinkDetected {
+            path: target_path.to_path_buf(),
+        });
+    }
+    if mode != libc::S_IFDIR {
+        return Err(XfsMountError::Io {
+            path: target_path.to_path_buf(),
+            detail: "mount target is not a directory".to_string(),
+        });
+    }
+    Ok((parent_file, leaf.to_string()))
 }
 
 /// Computes the effective XFS mount options enforced for `spec`.
@@ -581,6 +736,35 @@ fn verify_xfs_mount_entry(
     if !entry.has_mount_option("nodev") {
         return Err("missing required 'nodev' mount option".to_string());
     }
+    if spec.mount_options.iter().any(|o| o == "noexec") && !entry.has_mount_option("noexec") {
+        return Err("missing required 'noexec' mount option".to_string());
+    }
+
+    let req_pquota = spec
+        .mount_options
+        .iter()
+        .any(|o| matches!(o.as_str(), "pquota" | "prjquota"));
+    let req_uquota = spec
+        .mount_options
+        .iter()
+        .any(|o| matches!(o.as_str(), "uquota" | "usrquota"));
+    let req_gquota = spec
+        .mount_options
+        .iter()
+        .any(|o| matches!(o.as_str(), "gquota" | "grpquota"));
+
+    if (req_pquota || req_uquota || req_gquota) && entry.has_mount_option("noquota") {
+        return Err("mount has 'noquota' but quota option was requested".to_string());
+    }
+    if req_pquota && !(entry.has_mount_option("pquota") || entry.has_mount_option("prjquota")) {
+        return Err("missing required project quota option ('pquota'/'prjquota')".to_string());
+    }
+    if req_uquota && !(entry.has_mount_option("uquota") || entry.has_mount_option("usrquota")) {
+        return Err("missing required user quota option ('uquota'/'usrquota')".to_string());
+    }
+    if req_gquota && !(entry.has_mount_option("gquota") || entry.has_mount_option("grpquota")) {
+        return Err("missing required group quota option ('gquota'/'grpquota')".to_string());
+    }
     Ok(())
 }
 
@@ -614,24 +798,53 @@ fn run_command_with_timeout(
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, String), String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Safety: setpgid(0, 0) is async-signal-safe and puts the child in its own process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let pid = child.id();
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
-    let stdout_thread = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut out) = stdout_pipe {
             let _ = out.read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let stderr_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut err) = stderr_pipe {
             let _ = err.read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
+
+    let kill_group = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // Safety: negative pid targets the child's dedicated process group created above.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
 
     let start = Instant::now();
     let status = loop {
@@ -639,26 +852,27 @@ fn run_command_with_timeout(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
+                    kill_group(&mut child);
+                    let drain_timeout = Duration::from_millis(250);
+                    let _ = out_rx.recv_timeout(drain_timeout);
+                    let _ = err_rx.recv_timeout(drain_timeout);
                     return Err(format!("command timed out after {}s", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
+                kill_group(&mut child);
+                let drain_timeout = Duration::from_millis(250);
+                let _ = out_rx.recv_timeout(drain_timeout);
+                let _ = err_rx.recv_timeout(drain_timeout);
                 return Err(e.to_string());
             }
         }
     };
 
-    let _ = stdout_thread.join();
-    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    let drain_timeout = Duration::from_millis(500);
+    let _ = out_rx.recv_timeout(drain_timeout);
+    let stderr_bytes = err_rx.recv_timeout(drain_timeout).unwrap_or_default();
     let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
     Ok((status, stderr))
 }
@@ -741,6 +955,47 @@ impl<I: MountTableInspector, D: DeviceInspector> LinuxXfsMountDriver<I, D> {
     }
 }
 
+impl<I: MountTableInspector, D: DeviceInspector> LinuxXfsMountDriver<I, D> {
+    fn rollback_unmount(&self, target_path: &Path) -> Result<(), String> {
+        let umount_bin =
+            resolve_command_binary(self.umount_binary.as_deref(), DEFAULT_UMOUNT_BINARIES)?;
+
+        let mut cmd = Command::new(umount_bin);
+        #[cfg(unix)]
+        let _parent_guard = {
+            use std::os::unix::io::AsRawFd;
+            use std::os::unix::process::CommandExt;
+
+            let (parent_file, leaf) =
+                open_parent_and_verify_leaf_dir(target_path).map_err(|e| e.to_string())?;
+            let parent_fd = parent_file.as_raw_fd();
+            // Safety: fchdir is async-signal-safe; parent_file stays alive until command exits.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fchdir(parent_fd) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.arg("--").arg(format!("./{leaf}"));
+            parent_file
+        };
+        #[cfg(not(unix))]
+        cmd.arg("--").arg(target_path);
+
+        let (status, stderr) = run_command_with_timeout(cmd, self.command_timeout)?;
+        if !status.success() {
+            return Err(if stderr.is_empty() {
+                format!("exit status {status}")
+            } else {
+                stderr
+            });
+        }
+        Ok(())
+    }
+}
+
 impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMountDriver<I, D> {
     fn mount_xfs(
         &self,
@@ -753,6 +1008,12 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
                 got: spec.filesystem,
             });
         }
+        // L7: Consistently reject /run and /var/run for XFS mounts in both mount_xfs and unmount_xfs.
+        validate_mount_target_not_protected(
+            "host_mount_path",
+            &spec.host_mount_path,
+            StorageMountClass::Workspace,
+        )?;
 
         let (canonical_device, expected_mm) = self
             .device_inspector
@@ -763,9 +1024,24 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
         let target_path = Path::new(&target);
         reject_symlink_components(target_path)?;
 
-        // Hold an O_DIRECTORY | O_NOFOLLOW fd open across the mount operation to reduce TOCTOU.
+        // H-R2-1: Open the parent directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC and verify
+        // the leaf is a real directory without holding an open fd on the mount target itself.
         #[cfg(unix)]
-        let _dir_guard = open_dir_nofollow(target_path)?;
+        let (parent_file, leaf) = open_parent_and_verify_leaf_dir(target_path)?;
+
+        // M-R2-2: Reject devices already mounted outside policy.allowed_host_roots (e.g. host `/`).
+        let mounts = self.inspector.read_mounts()?;
+        if let Some(ext_mount) = mounts.iter().find(|m| {
+            m.major_minor == expected_mm
+                && validate_host_path_allowed("mount_point", &m.mount_point, policy).is_err()
+        }) {
+            return Err(XfsMountError::MountConflict {
+                mount_point: ext_mount.mount_point.clone(),
+                existing_source: ext_mount.mount_source.clone(),
+                existing_fs: ext_mount.fs_type.clone(),
+                expected_source: spec.device_path.clone(),
+            });
+        }
 
         if let Some(existing) = self.inspector.find_mount(&target)? {
             if verify_xfs_mount_entry(&existing, expected_mm, spec).is_ok() {
@@ -793,8 +1069,25 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
             .arg("-o")
             .arg(effective_opts.join(","))
             .arg("--")
-            .arg(&canonical_device)
-            .arg(&target);
+            .arg(&canonical_device);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let parent_fd = parent_file.as_raw_fd();
+            // Safety: fchdir is async-signal-safe; parent_file stays alive until command exits.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fchdir(parent_fd) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.arg(format!("./{leaf}"));
+        }
+        #[cfg(not(unix))]
+        cmd.arg(&target);
 
         let (status, stderr) =
             run_command_with_timeout(cmd, self.command_timeout).map_err(|e| {
@@ -803,6 +1096,9 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
                     detail: e,
                 }
             })?;
+        #[cfg(unix)]
+        drop(parent_file);
+
         if !status.success() {
             return Err(XfsMountError::MountCommandFailed {
                 target,
@@ -814,22 +1110,41 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
             });
         }
 
-        // Re-walk target path without following symlinks after mount.
-        reject_symlink_components(target_path)?;
+        // M-R2-1: Post-mount verification with best-effort rollback unmount on any failure.
+        let fail_with_rollback = |reason: String| -> XfsMountError {
+            let detail = match self.rollback_unmount(target_path) {
+                Ok(()) => format!("{reason}; rollback unmount succeeded"),
+                Err(rb_err) => format!("{reason}; rollback unmount failed: {rb_err}"),
+            };
+            XfsMountError::VerificationFailed {
+                target: target.clone(),
+                detail,
+            }
+        };
 
-        match self.inspector.find_mount(&target)? {
-            Some(entry) => match verify_xfs_mount_entry(&entry, expected_mm, spec) {
-                Ok(()) => Ok(MountResult::Mounted(entry)),
-                Err(reason) => Err(XfsMountError::VerificationFailed {
-                    target,
-                    detail: reason,
-                }),
-            },
-            None => Err(XfsMountError::VerificationFailed {
-                target,
-                detail: "mount point not found in mountinfo after mount".to_string(),
-            }),
+        if let Err(err) = reject_symlink_components(target_path) {
+            return Err(fail_with_rollback(err.to_string()));
         }
+        #[cfg(unix)]
+        if let Err(err) = open_parent_and_verify_leaf_dir(target_path) {
+            return Err(fail_with_rollback(err.to_string()));
+        }
+
+        let entry = match self.inspector.find_mount(&target) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                return Err(fail_with_rollback(
+                    "mount point not found in mountinfo after mount".to_string(),
+                ));
+            }
+            Err(err) => return Err(fail_with_rollback(err.to_string())),
+        };
+
+        if let Err(reason) = verify_xfs_mount_entry(&entry, expected_mm, spec) {
+            return Err(fail_with_rollback(reason));
+        }
+
+        Ok(MountResult::Mounted(entry))
     }
 
     fn unmount_xfs(
@@ -847,8 +1162,10 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
         let target_path = Path::new(&target);
         reject_symlink_components(target_path)?;
 
+        // H-R2-1: Open the parent directory (NOT the target mountpoint itself) so non-lazy umount
+        // never fails with self-EBUSY and symlink races are blocked via fchdir + ./<leaf>.
         #[cfg(unix)]
-        let _dir_guard = open_dir_nofollow(target_path)?;
+        let (parent_file, leaf) = open_parent_and_verify_leaf_dir(target_path)?;
 
         match self.inspector.find_mount(&target)? {
             Some(entry) if entry.fs_type == "xfs" => {}
@@ -882,6 +1199,23 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
         if options.force {
             cmd.arg("-f");
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let parent_fd = parent_file.as_raw_fd();
+            // Safety: fchdir is async-signal-safe; parent_file stays alive until command exits.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fchdir(parent_fd) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.arg("--").arg(format!("./{leaf}"));
+        }
+        #[cfg(not(unix))]
         cmd.arg("--").arg(&target);
 
         let (status, stderr) =
@@ -891,6 +1225,9 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
                     detail: e,
                 }
             })?;
+        #[cfg(unix)]
+        drop(parent_file);
+
         if !status.success() {
             return Err(XfsMountError::UnmountCommandFailed {
                 target,
@@ -1518,5 +1855,302 @@ mod tests {
         let marker_raw = fs::read_to_string(&marker_path).unwrap();
         let parsed: EphemeralScratchMarker = serde_json::from_str(&marker_raw).unwrap();
         assert!(parsed.may_disappear_at_any_time);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_mount_rollback_on_post_mount_verification_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().to_string();
+        let ws_dir = dir.path().join("workspace");
+        fs::create_dir(&ws_dir).unwrap();
+        let mount_path = ws_dir.to_string_lossy().to_string();
+        let rollback_log = dir.path().join("rollback.log");
+        let fake_mount = dir.path().join("fake-mount");
+        let fake_umount = dir.path().join("fake-umount");
+        let mountinfo_file = dir.path().join("mountinfo");
+        fs::write(&mountinfo_file, "").unwrap();
+
+        // Mount succeeds but writes a mountinfo entry missing nosuid/nodev.
+        let mount_script = format!(
+            "#!/bin/sh\nprintf '99 1 259:1 / {} rw shared:1 - xfs /dev/nvme0n1p1 rw\\n' > \"{}\"\n",
+            mount_path,
+            mountinfo_file.display()
+        );
+        fs::write(&fake_mount, mount_script).unwrap();
+        fs::set_permissions(&fake_mount, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let umount_script = format!(
+            "#!/bin/sh\nprintf 'ROLLBACK:%s\\n' \"$*\" > \"{}\"\n: > \"{}\"\n",
+            rollback_log.display(),
+            mountinfo_file.display()
+        );
+        fs::write(&fake_umount, umount_script).unwrap();
+        fs::set_permissions(&fake_umount, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let policy = HostMountPolicy::with_allowed_host_roots([root]);
+        let spec = base_spec(mount_path, MountAccessMode::ReadWrite);
+        let driver = LinuxXfsMountDriver::with_inspectors(
+            ProcMountInfoInspector::with_path(&mountinfo_file),
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        )
+        .with_mount_binary(&fake_mount)
+        .with_umount_binary(&fake_umount);
+
+        let err = driver.mount_xfs(&spec, &policy).unwrap_err();
+        match err {
+            XfsMountError::VerificationFailed { detail, .. } => {
+                assert!(detail.contains("nosuid"), "unexpected detail: {detail}");
+                assert!(
+                    detail.contains("rollback unmount succeeded"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("expected VerificationFailed, got {other:?}"),
+        }
+        let rb = fs::read_to_string(&rollback_log).expect("rollback must have been invoked");
+        assert!(
+            rb.contains("ROLLBACK:-- ./workspace"),
+            "unexpected log: {rb}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_unmount_xfs_does_not_hold_open_fd_on_target_mountpoint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().to_string();
+        let ws_dir = dir.path().join("workspace");
+        fs::create_dir(&ws_dir).unwrap();
+        let mount_path = ws_dir.to_string_lossy().to_string();
+        let fd_log = dir.path().join("fds.log");
+        let fake_umount = dir.path().join("fake-umount");
+        let mountinfo_file = dir.path().join("mountinfo");
+        fs::write(
+            &mountinfo_file,
+            format!("99 1 259:1 / {mount_path} rw,nosuid,nodev shared:1 - xfs /dev/nvme0n1p1 rw\n"),
+        )
+        .unwrap();
+
+        // Record parent process open fd targets (via /proc/$PPID/fd) plus cwd and argv.
+        let script = format!(
+            "#!/bin/sh\n{{ printf 'CWD=%s\\n' \"$PWD\"; printf 'ARGS=%s\\n' \"$*\"; for f in /proc/$PPID/fd/*; do readlink \"$f\" 2>/dev/null || true; done; }} > \"{}\"\n: > \"{}\"\n",
+            fd_log.display(),
+            mountinfo_file.display()
+        );
+        fs::write(&fake_umount, script).unwrap();
+        fs::set_permissions(&fake_umount, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let policy = HostMountPolicy::with_allowed_host_roots([root]);
+        let driver = LinuxXfsMountDriver::with_inspectors(
+            ProcMountInfoInspector::with_path(&mountinfo_file),
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        )
+        .with_umount_binary(&fake_umount);
+
+        driver
+            .unmount_xfs(&mount_path, &policy, UnmountOptions::default())
+            .expect("unmount should succeed");
+
+        let log = fs::read_to_string(&fd_log).unwrap();
+        assert!(
+            log.contains("ARGS=-- ./workspace"),
+            "expected relative leaf arg, got: {log}"
+        );
+        let parent_dir = fs::canonicalize(dir.path()).unwrap();
+        let expected_cwd = format!("CWD={}", parent_dir.display());
+        assert!(
+            log.contains(&expected_cwd),
+            "expected {expected_cwd} in: {log}"
+        );
+        assert!(
+            !log.lines().any(|l| l == mount_path),
+            "parent must not hold an open fd on target mountpoint {mount_path}: {log}"
+        );
+    }
+
+    #[test]
+    fn r2_mount_xfs_rejects_device_already_mounted_at_host_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().to_string();
+        let ws_dir = dir.path().join("workspace");
+        fs::create_dir(&ws_dir).unwrap();
+        let mount_path = ws_dir.to_string_lossy().to_string();
+        let policy = HostMountPolicy::with_allowed_host_roots([root]);
+        let spec = base_spec(mount_path, MountAccessMode::ReadWrite);
+
+        let root_mounted = MountInfoEntry {
+            mount_id: 1,
+            parent_id: 0,
+            major_minor: (259, 1),
+            root: "/".to_string(),
+            mount_point: "/".to_string(),
+            mount_options: vec!["rw".to_string()],
+            fs_type: "xfs".to_string(),
+            mount_source: "/dev/nvme0n1p1".to_string(),
+            super_options: vec!["rw".to_string()],
+        };
+        let driver = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector {
+                entries: vec![root_mounted],
+            },
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        );
+        let err = driver.mount_xfs(&spec, &policy).unwrap_err();
+        assert!(
+            matches!(err, XfsMountError::MountConflict { ref mount_point, .. } if mount_point == "/"),
+            "expected MountConflict at '/', got {err:?}"
+        );
+    }
+
+    #[test]
+    fn r2_already_mounted_verifies_noexec_and_quota_aliases_and_rejects_noquota() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().to_string();
+        let ws_dir = dir.path().join("workspace");
+        fs::create_dir(&ws_dir).unwrap();
+        let mount_path = ws_dir.to_string_lossy().to_string();
+        let policy = HostMountPolicy::with_allowed_host_roots([root]);
+
+        let mut spec = base_spec(mount_path.clone(), MountAccessMode::ReadWrite);
+        spec.mount_options.push("noexec".to_string());
+        spec.mount_options.push("pquota".to_string());
+
+        let base_entry = MountInfoEntry {
+            mount_id: 1,
+            parent_id: 0,
+            major_minor: (259, 1),
+            root: "/".to_string(),
+            mount_point: mount_path,
+            mount_options: vec![
+                "rw".to_string(),
+                "nosuid".to_string(),
+                "nodev".to_string(),
+                "noexec".to_string(),
+            ],
+            fs_type: "xfs".to_string(),
+            mount_source: "/dev/nvme0n1p1".to_string(),
+            super_options: vec!["rw".to_string(), "prjquota".to_string()],
+        };
+        let dev = || MockDeviceInspector {
+            canonical: PathBuf::from("/dev/nvme0n1p1"),
+            major_minor: (259, 1),
+        };
+
+        // pquota matches prjquota alias.
+        let driver = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector {
+                entries: vec![base_entry.clone()],
+            },
+            dev(),
+        );
+        assert!(matches!(
+            driver.mount_xfs(&spec, &policy),
+            Ok(MountResult::AlreadyMounted(_))
+        ));
+
+        // Missing noexec rejected.
+        let mut missing_noexec = base_entry.clone();
+        missing_noexec.mount_options.retain(|o| o != "noexec");
+        let driver_no_noexec = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector {
+                entries: vec![missing_noexec],
+            },
+            dev(),
+        );
+        assert!(matches!(
+            driver_no_noexec.mount_xfs(&spec, &policy),
+            Err(XfsMountError::MountConflict { .. })
+        ));
+
+        // noquota rejected when pquota requested.
+        let mut has_noquota = base_entry;
+        has_noquota.super_options = vec!["rw".to_string(), "noquota".to_string()];
+        let driver_noquota = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector {
+                entries: vec![has_noquota],
+            },
+            dev(),
+        );
+        assert!(matches!(
+            driver_noquota.mount_xfs(&spec, &policy),
+            Err(XfsMountError::MountConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn r2_mountinfo_fails_closed_when_matching_target_has_non_utf8_source() {
+        let raw = b"99 1 259:1 / /var/lib/agent-resource/mounts/ws rw,nosuid,nodev shared:1 - xfs /dev/bad\xffsrc rw\n";
+        let err = ProcMountInfoInspector::parse_mountinfo_bytes_for_target(
+            raw,
+            Some("/var/lib/agent-resource/mounts/ws"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, XfsMountError::Io { .. }));
+
+        // Unrelated target is unaffected.
+        let entries = ProcMountInfoInspector::parse_mountinfo_bytes_for_target(
+            raw,
+            Some("/var/lib/agent-resource/mounts/other"),
+        )
+        .expect("unrelated target skips malformed line");
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn r2_mount_xfs_consistently_rejects_run_subtree() {
+        let policy = HostMountPolicy::with_allowed_host_roots(["/run"]);
+        let mut spec = base_spec(
+            "/run/agent-resource/ws".to_string(),
+            MountAccessMode::ReadWrite,
+        );
+        spec.class = StorageMountClass::RelaySocket;
+        let driver = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector { entries: vec![] },
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        );
+        assert!(matches!(
+            driver.mount_xfs(&spec, &policy),
+            Err(XfsMountError::Validation(
+                StorageMountValidationError::ProtectedMountTarget { .. }
+            ))
+        ));
+        assert!(matches!(
+            driver.unmount_xfs("/run/agent-resource/ws", &policy, UnmountOptions::default()),
+            Err(XfsMountError::Validation(
+                StorageMountValidationError::ProtectedMountTarget { .. }
+            ))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_run_command_with_timeout_kills_process_group_without_hanging() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("(sleep 30) & wait");
+        let start = Instant::now();
+        let err = run_command_with_timeout(cmd, Duration::from_millis(200)).unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout hung for {:?}",
+            start.elapsed()
+        );
     }
 }

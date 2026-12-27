@@ -604,14 +604,16 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
     if IpCidr::parse(item).is_some() {
         return Ok(());
     }
-    if let Some((left, right)) = item.split_once('/') {
-        if left.is_empty() || right.is_empty() || right.contains('/') {
+    if item.contains('/') {
+        let segments: Vec<&str> = item.split('/').collect();
+        if segments.len() < 2 || segments.iter().any(|s| s.is_empty()) {
             return Err(format!(
                 "rule '{label}': targets entry {item:?} is malformed"
             ));
         }
         // Reject invalid CIDR strings such as "10.0.0.0/33", "2001:db8::/129",
         // "167772165/32", "0x0a000005/32", or "10.0.x.x/16".
+        let left = segments[0];
         let looks_like_ip = left.parse::<IpAddr>().is_ok()
             || left.bytes().all(|b| b.is_ascii_digit() || b == b'.')
             || is_integer_or_hex_ip(left)
@@ -622,13 +624,17 @@ fn validate_target_rule_entry(label: &str, item: &str) -> Result<(), String> {
                 "rule '{label}': targets entry {item:?} is not a valid IP CIDR"
             ));
         }
-        if left.contains('*') || (right.contains('*') && right != "*") {
-            return Err(format!(
-                "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
-            ));
-        }
-        if right != "*" && IpCidr::parse(right).is_none() {
-            validate_non_cidr_target_part(label, item, right)?;
+        // Only allow "*" as the final segment (e.g. "kind/*", "project/p1/*").
+        for (idx, seg) in segments.iter().enumerate() {
+            let is_last = idx + 1 == segments.len();
+            if seg.contains('*') && !(is_last && *seg == "*") {
+                return Err(format!(
+                    "rule '{label}': targets entry {item:?} uses unsupported partial wildcard"
+                ));
+            }
+            if *seg != "*" && !(segments.len() == 2 && is_last && IpCidr::parse(seg).is_some()) {
+                validate_non_cidr_target_part(label, item, seg)?;
+            }
         }
         return Ok(());
     }
@@ -725,6 +731,14 @@ impl McpAclRule {
             if let (Some(rule_cidr), Some(rc)) = (IpCidr::parse(entry), req_cidr) {
                 return rule_cidr.contains_cidr(&rc);
             }
+            // Composite/hierarchical prefix wildcard: "{prefix}/*" matches any target
+            // starting with "{prefix}/" (e.g. "db-read/*", "project/p1/*").
+            if let Some(prefix) = entry.strip_suffix("/*")
+                && let Some(rest) = v.strip_prefix(prefix)
+                && rest.starts_with('/')
+            {
+                return true;
+            }
             // Composite access target "{kind}/{target}" (or "{kind}/*") is matched by "{kind}/*".
             if let Some((kind, _)) = req_composite
                 && let Some((ek, et)) = entry.split_once('/')
@@ -758,6 +772,28 @@ impl McpAclRule {
         };
         list.iter().any(|entry| {
             if entry == v {
+                return true;
+            }
+            // Hierarchical prefix wildcard Deny "{prefix}/*" blocks any "{prefix}/..." target.
+            if let Some(prefix) = entry.strip_suffix("/*")
+                && let Some(rest) = v.strip_prefix(prefix)
+                && rest.starts_with('/')
+            {
+                return true;
+            }
+            // Hierarchical parent Deny "{prefix}" blocks child targets "{prefix}/...".
+            if req_cidr.is_none()
+                && IpCidr::parse(entry).is_none()
+                && let Some(rest) = v.strip_prefix(entry)
+                && rest.starts_with('/')
+            {
+                return true;
+            }
+            // Targetless prefix request "{prefix}/*" is blocked fail-closed by any Deny under "{prefix}/...".
+            if let Some(req_prefix) = v.strip_suffix("/*")
+                && let Some(rest) = entry.strip_prefix(req_prefix)
+                && rest.starts_with('/')
+            {
                 return true;
             }
             if let (Some(rule_cidr), Some(rc)) = (IpCidr::parse(entry), req_cidr) {
@@ -795,10 +831,15 @@ impl McpAclRule {
                         return true;
                     }
                 } else {
-                    // Bare target-scoped Deny (e.g. "prod-db"):
+                    // Bare target-scoped Deny (e.g. "prod-db" or "prod"):
                     // - blocks targetless "{kind}/*" fail-closed
-                    // - blocks "{kind}/{target}" if entry matches target or kind.
-                    if req_target == "*" || entry == req_target || entry == req_kind {
+                    // - blocks "{kind}/{target}" if entry matches target, kind,
+                    //   or any path segment in a hierarchical target (e.g. "project/prod/thread/x").
+                    if req_target == "*"
+                        || entry == req_target
+                        || entry == req_kind
+                        || v.split('/').any(|seg| seg == entry)
+                    {
                         return true;
                     }
                 }
@@ -2439,6 +2480,78 @@ mod tests {
             drop(p);
         }
         assert!(rl.is_limited_key("auth:ip:198.51.100.2").is_ok());
+    }
+
+    #[test]
+    fn scope_deny_matches_bare_segment_and_prefix() {
+        let allow = McpAclRule {
+            id: Some("allow-scopes".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::InternalService],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["scope_status".to_string(), "scope_seal".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        let deny_bare = McpAclRule {
+            id: Some("deny-prod".to_string()),
+            effect: McpAclEffect::Deny,
+            targets: vec!["prod".to_string()],
+            ..allow.clone()
+        };
+        let policy = McpAclPolicy::try_new(vec![allow.clone(), deny_bare]).unwrap();
+        let principal = McpPrincipal {
+            token_id: "tok-1".to_string(),
+            trust_zone: TrustZone::InternalService,
+            org: "acme".to_string(),
+            workspace: "ws".to_string(),
+            pod: None,
+            agent: "svc".to_string(),
+        };
+        assert!(
+            !policy
+                .evaluate(&principal, "scope_status", Some("project/prod"))
+                .is_allow()
+        );
+        assert!(
+            !policy
+                .evaluate(&principal, "scope_status", Some("project/prod/thread/t1"))
+                .is_allow()
+        );
+        assert!(
+            !policy
+                .evaluate(
+                    &principal,
+                    "scope_seal",
+                    Some("project/prod/thread/t1/task/m1")
+                )
+                .is_allow()
+        );
+        assert!(
+            policy
+                .evaluate(&principal, "scope_status", Some("project/prod-2/thread/t1"))
+                .is_allow()
+        );
+
+        let deny_prefix = McpAclRule {
+            id: Some("deny-project-prod".to_string()),
+            effect: McpAclEffect::Deny,
+            targets: vec!["project/prod".to_string()],
+            ..allow.clone()
+        };
+        let policy_prefix = McpAclPolicy::try_new(vec![allow, deny_prefix]).unwrap();
+        assert!(
+            !policy_prefix
+                .evaluate(&principal, "scope_status", Some("project/prod/thread/t1"))
+                .is_allow()
+        );
+        assert!(
+            policy_prefix
+                .evaluate(&principal, "scope_status", Some("project/dev/thread/t1"))
+                .is_allow()
+        );
     }
 
     #[test]
