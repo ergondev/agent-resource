@@ -49,7 +49,8 @@ use chrono::Utc;
 use super::{
     BrokerConfig, BrokerExtensions, BrokerState, DEFAULT_ACCESS_ANNOTATION, DEFAULT_ACCESS_LABEL,
     DEFAULT_APPROVAL_WINDOW, HostMemoryProvider, PodRaiseLog, broker_router,
-    broker_router_with_extensions, default_host_pressure_provider, format_pod_raise_log,
+    broker_router_with_extensions, default_host_pressure_provider, default_host_resource_provider,
+    format_pod_raise_log,
 };
 
 struct StubSecretGate;
@@ -252,6 +253,12 @@ fn minimal_broker_state(kube_base: &str, kube_tok: &std::path::Path) -> BrokerSt
         auto_raise: AutoRaisePolicy::default(),
         soft_overhead: SoftOverheadPolicy::default(),
         host_pressure: default_host_pressure_provider("node-a".to_string()),
+        host_resource: default_host_resource_provider(default_host_pressure_provider(
+            "node-a".to_string(),
+        )),
+        resource_seals: Arc::new(
+            agent_resource_broker::resource_seal::ResourceSealBroker::in_memory(),
+        ),
         extra_metrics: None,
         mcp: None,
         expiry_reaper_metrics: Arc::new(super::ExpiryReaperMetrics::default()),
@@ -7200,5 +7207,1447 @@ mod mcp_security_regressions {
             assert!(k1.contains("tok-alpha"));
             assert!(k2.contains("tok-beta"));
         }
+    }
+
+    #[tokio::test]
+    async fn resource_sealing_rest_and_mcp_end_to_end() {
+        use super::super::BrokerMcpExecutor;
+        use agent_resource_broker::mcp_acl::{
+            InMemoryAuditSink, McpAclEffect, McpAclPolicy, McpAclRule, McpPrincipal,
+            McpRateLimiter, StaticBearerAuthenticator, TrustZone,
+        };
+        use agent_resource_broker::mcp_server::McpServerState;
+        use agent_resource_core::resource_seal::HostResourceSnapshot;
+
+        const GIB: u64 = 1 << 30;
+
+        let dir = tempfile::tempdir().unwrap();
+        let kube_tok = dir.path().join("kube-token");
+        fs::write(&kube_tok, "broker-sa-token").unwrap();
+
+        let calm_snap = HostResourceSnapshot {
+            memory: HostMemorySnapshot {
+                total_bytes: 128 * GIB,
+                available_bytes: 96 * GIB,
+                swap_total_bytes: 16 * GIB,
+                swap_free_bytes: 16 * GIB,
+                psi_some: Pressure::default(),
+                psi_full: Pressure::default(),
+                psi_available: true,
+            },
+            cpu_total_milli: 32_000,
+            cpu_available_milli: 28_000,
+            cpu_psi_some: Pressure::default(),
+            cpu_psi_full: Pressure::default(),
+            cpu_psi_available: true,
+            storage_total_bytes: 1000 * GIB,
+            storage_available_bytes: 800 * GIB,
+            storage_total_inodes: 10_000_000,
+            storage_available_inodes: 9_000_000,
+            io_psi_some: Pressure::default(),
+            io_psi_full: Pressure::default(),
+            io_psi_available: true,
+        };
+
+        let pod_annotations = Arc::new(Mutex::new(HashMap::from([(
+            "agent-resource/project".to_string(),
+            "alpha".to_string(),
+        )])));
+        let kube = start_mock_kube(pod_annotations).await;
+
+        let stressed = Arc::new(AtomicBool::new(false));
+        let stressed_for_host = stressed.clone();
+
+        let mut state = minimal_broker_state(&kube, &kube_tok);
+        state.host_resource = Arc::new(move |_node: &str| {
+            let mut s = calm_snap;
+            if stressed_for_host.load(std::sync::atomic::Ordering::SeqCst) {
+                s.io_psi_full.avg60 = 25.0;
+            }
+            Some(s)
+        });
+
+        let principal = McpPrincipal {
+            token_id: "tok-scope-1".to_string(),
+            trust_zone: TrustZone::InternalService,
+            org: "acme".to_string(),
+            workspace: "ws-1".to_string(),
+            pod: None,
+            agent: "orchestrator".to_string(),
+        };
+        let auth = StaticBearerAuthenticator::new()
+            .with_token("scope-secret-token", principal)
+            .unwrap();
+        let acl = McpAclPolicy::try_new(vec![
+            McpAclRule {
+                id: Some("allow-alpha-scopes".to_string()),
+                effect: McpAclEffect::Allow,
+                trust_zones: vec![TrustZone::InternalService],
+                orgs: vec!["acme".to_string()],
+                workspaces: vec!["ws-1".to_string()],
+                pods: vec!["*".to_string()],
+                agents: vec!["orchestrator".to_string()],
+                tools: vec![
+                    "scope_status".to_string(),
+                    "scope_seal".to_string(),
+                    "scope_extend".to_string(),
+                ],
+                targets: vec!["project/alpha".to_string(), "project/alpha/*".to_string()],
+            },
+            McpAclRule {
+                id: Some("deny-restricted-thread".to_string()),
+                effect: McpAclEffect::Deny,
+                trust_zones: vec![TrustZone::InternalService],
+                orgs: vec!["*".to_string()],
+                workspaces: vec!["*".to_string()],
+                pods: vec!["*".to_string()],
+                agents: vec!["*".to_string()],
+                tools: vec!["*".to_string()],
+                targets: vec!["project/alpha/thread/restricted".to_string()],
+            },
+        ])
+        .unwrap();
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let shared = Arc::new(state.clone());
+        let mcp_state = McpServerState::new(
+            Arc::new(auth),
+            Arc::new(acl),
+            Arc::new(BrokerMcpExecutor::new(shared)),
+        )
+        .with_allow_any_host(true)
+        .with_rate_limiter(McpRateLimiter::new(100, std::time::Duration::from_secs(60)))
+        .with_mutating_rate_limiter(McpRateLimiter::new(100, std::time::Duration::from_secs(60)))
+        .with_audit_sink(audit.clone());
+        state.mcp = Some(mcp_state);
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, broker_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 0. Anonymous REST requests MUST fail closed with 401 Unauthorized.
+        assert_eq!(
+            client
+                .get(format!("{base}/scopes"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/scopes/project/alpha"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/scopes/seal"))
+                .json(&json!({
+                    "scope": "project/alpha",
+                    "ceiling": { "cpu_milli": 8000 },
+                    "reason": "anon"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/scopes/extend"))
+                .json(&json!({
+                    "scope": "project/alpha/thread/thread-1",
+                    "requested": { "cpu_milli": 1000 },
+                    "reason": "anon"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 1. Authenticated MCP (operator): Seal project/alpha with multi-dimensional ceiling.
+        // H-C: project-level mutation requires an operator/privileged principal, not a pod.
+        let pod_seal_resp = client
+            .post(format!("{base}/scopes/seal"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/alpha",
+                "sealed": true,
+                "ceiling": {
+                    "cpu_milli": 8000,
+                    "memory_max_bytes": 16 * GIB,
+                    "storage_bytes": 40 * GIB,
+                    "io_write_bps": 200u64 << 20
+                },
+                "reason": "project ceiling"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pod_seal_resp.status(), StatusCode::FORBIDDEN);
+
+        let seal_resp = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("scope-secret-token")
+            .header("content-type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "scope_seal",
+                    "arguments": {
+                        "scope": "project/alpha",
+                        "sealed": true,
+                        "ceiling": {
+                            "cpu_milli": 8000,
+                            "memory_max_bytes": 16 * GIB,
+                            "storage_bytes": 40 * GIB,
+                            "io_write_bps": 200u64 << 20
+                        },
+                        "reason": "project ceiling"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seal_resp.status(), StatusCode::OK);
+        let seal_rpc: Value = seal_resp.json().await.unwrap();
+        assert_eq!(seal_rpc["result"]["structuredContent"]["ok"], true);
+
+        // 2. Authenticated REST: Set thread budget within project ceiling -> 200.
+        let thread_resp = client
+            .post(format!("{base}/scopes/budget"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/alpha/thread/thread-1",
+                "budget": {
+                    "cpu_milli": 4000,
+                    "memory_max_bytes": 8 * GIB,
+                    "storage_bytes": 20 * GIB,
+                    "io_write_bps": 100u64 << 20
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(thread_resp.status(), StatusCode::OK);
+
+        // 3. Authenticated REST: Child MicroTask budget exceeding project ceiling -> 403 parent_seal_exceeded.
+        let bad_task = client
+            .post(format!("{base}/scopes/budget"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/alpha/thread/thread-1/task/k1",
+                "budget": {
+                    "storage_bytes": 50 * GIB
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_task.status(), StatusCode::FORBIDDEN);
+        let bad_task_json: Value = bad_task.json().await.unwrap();
+        assert_eq!(bad_task_json["code"], "parent_seal_exceeded");
+
+        // 4. Authenticated REST: Extension under elevated I/O PSI -> 409 host_io_psi_pressure.
+        stressed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let psi_denied = client
+            .post(format!("{base}/scopes/extend"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/alpha/thread/thread-1",
+                "requested": { "storage_bytes": 30 * GIB },
+                "reason": "extra scratch"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(psi_denied.status(), StatusCode::CONFLICT);
+        let psi_json: Value = psi_denied.json().await.unwrap();
+        assert_eq!(psi_json["code"], "host_io_psi_pressure");
+        stressed.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // 5. Authenticated REST: Extension on calm node within project ceiling -> 200 AutoGranted.
+        let ext_ok = client
+            .post(format!("{base}/scopes/extend"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/alpha/thread/thread-1",
+                "requested": { "storage_bytes": 30 * GIB },
+                "reason": "extra scratch"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ext_ok.status(), StatusCode::OK);
+
+        // 6. Authenticated REST: GET /scopes?scope=project/alpha lists both project and thread,
+        // and GET /scopes/{*id} fetches the individual record.
+        let list_resp = client
+            .get(format!(
+                "{base}/scopes?scope=project/alpha&limit=10&offset=0"
+            ))
+            .bearer_auth("pod-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: Value = list_resp.json().await.unwrap();
+        assert_eq!(list_json["scopes"].as_array().unwrap().len(), 2);
+        assert_eq!(list_json["total"], 2);
+
+        let get_resp = client
+            .get(format!("{base}/scopes/project/alpha/thread/thread-1"))
+            .bearer_auth("pod-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+
+        // Sibling pod (pod-token-2, thread-2) cannot access thread-1 scope -> 403 scope_forbidden.
+        let cross_pod = client
+            .get(format!("{base}/scopes/project/alpha/thread/thread-1"))
+            .bearer_auth("pod-token-2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_pod.status(), StatusCode::FORBIDDEN);
+
+        // 7. MCP: scope_seal on thread/thread-1 succeeds.
+        let mcp_seal = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("scope-secret-token")
+            .header("content-type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "scope_seal",
+                    "arguments": {
+                        "scope": "project/alpha/thread/thread-1",
+                        "sealed": true,
+                        "ceiling": {
+                            "cpu_milli": 4000,
+                            "memory_max_bytes": 8 * GIB,
+                            "storage_bytes": 30 * GIB
+                        },
+                        "reason": "seal thread"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_seal.status(), StatusCode::OK);
+        let mcp_seal_json: Value = mcp_seal.json().await.unwrap();
+        assert_eq!(mcp_seal_json["result"]["isError"], false);
+
+        // MCP: scope_extend on denied child thread/restricted/task/k1 fails closed by ACL (-32003).
+        let mcp_acl_deny = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("scope-secret-token")
+            .header("content-type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "scope_extend",
+                    "arguments": {
+                        "scope": "project/alpha/thread/restricted/task/k1",
+                        "requested": { "cpu_milli": 1000 },
+                        "reason": "should be denied by ACL"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let mcp_acl_deny_json: Value = mcp_acl_deny.json().await.unwrap();
+        assert_eq!(mcp_acl_deny_json["error"]["code"], -32003);
+
+        // MCP: scope_status on project/alpha returns records.
+        let mcp_status = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("scope-secret-token")
+            .header("content-type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "scope_status",
+                    "arguments": { "scope": "project/alpha" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let mcp_status_json: Value = mcp_status.json().await.unwrap();
+        assert_eq!(mcp_status_json["result"]["isError"], false);
+        assert_eq!(
+            mcp_status_json["result"]["structuredContent"]["scopes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Verify bearer token never leaked into audit logs.
+        for ev in audit.events() {
+            let serialized = serde_json::to_string(&ev).unwrap();
+            assert!(!serialized.contains("scope-secret-token"));
+        }
+    }
+}
+
+mod secpoc_regressions {
+    use super::super::BrokerMcpExecutor;
+    use super::*;
+    use agent_resource_broker::mcp_acl::*;
+    use agent_resource_broker::mcp_server::McpServerState;
+    use agent_resource_core::approval_contract::{ApprovedParameters, DecisionStatus};
+
+    async fn serve(
+        mut state: BrokerState,
+        zone: TrustZone,
+        pod: Option<&str>,
+        targets: Vec<&str>,
+        deny: Option<&str>,
+    ) -> String {
+        let p = McpPrincipal {
+            token_id: "t".into(),
+            trust_zone: zone,
+            org: "acme".into(),
+            workspace: "w".into(),
+            pod: pod.map(String::from),
+            agent: "a".into(),
+        };
+        let auth = StaticBearerAuthenticator::new()
+            .with_token("tok-secret-123", p)
+            .unwrap();
+        let rule = |effect, targets: Vec<String>| McpAclRule {
+            id: None,
+            effect,
+            trust_zones: vec![zone],
+            orgs: vec!["*".into()],
+            workspaces: vec!["*".into()],
+            pods: vec!["*".into()],
+            agents: vec!["*".into()],
+            tools: vec!["*".into()],
+            targets,
+        };
+        let mut rules = vec![rule(
+            McpAclEffect::Allow,
+            targets.iter().map(|s| s.to_string()).collect(),
+        )];
+        if let Some(d) = deny {
+            rules.push(rule(McpAclEffect::Deny, vec![d.to_string()]));
+        }
+        let acl = McpAclPolicy::try_new(rules).unwrap();
+        let shared = Arc::new(state.clone());
+        state.mcp = Some(
+            McpServerState::new(
+                Arc::new(auth),
+                Arc::new(acl),
+                Arc::new(BrokerMcpExecutor::new(shared)),
+            )
+            .with_allow_any_host(true),
+        );
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, broker_router(state)).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn st() -> BrokerState {
+        minimal_broker_state("http://127.0.0.1:1", std::path::Path::new("/nonexistent"))
+    }
+
+    async fn rest_anon(base: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let r = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json().await.unwrap())
+    }
+
+    async fn tool(base: &str, name: &str, args: Value) -> Value {
+        reqwest::Client::new()
+            .post(format!("{base}/mcp"))
+            .bearer_auth("tok-secret-123")
+            .header("content-type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn c1_rest_requires_auth_and_rejects_self_asserted_owner_approved() {
+        let b = serve(st(), TrustZone::InternalService, None, vec!["*"], None).await;
+        assert_eq!(
+            rest_anon(
+                &b,
+                "/scopes/seal",
+                json!({"scope":"project/victim","ceiling":{"cpu_milli":1000},"reason":"cap"})
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            rest_anon(
+                &b,
+                "/scopes/extend",
+                json!({"scope":"project/victim","requested":{"cpu_milli":64000},"reason":"x","owner_approved":true})
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            reqwest::get(format!("{b}/scopes")).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            reqwest::get(format!("{b}/scopes/project/victim"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Even with a valid authenticated pod, `owner_approved` and `sealed_by` are rejected
+        // by deny_unknown_fields on the wire types.
+        let dir = tempfile::tempdir().unwrap();
+        let kube_tok = dir.path().join("kube-token");
+        fs::write(&kube_tok, "broker-sa-token").unwrap();
+        let ann = Arc::new(Mutex::new(HashMap::from([(
+            "agent-resource/project".to_string(),
+            "victim".to_string(),
+        )])));
+        let kube = start_mock_kube(ann).await;
+        let auth_b = serve(
+            minimal_broker_state(&kube, &kube_tok),
+            TrustZone::InternalService,
+            None,
+            vec!["*"],
+            None,
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let bad_seal = client
+            .post(format!("{auth_b}/scopes/seal"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/victim",
+                "ceiling": {"cpu_milli": 1000},
+                "reason": "cap",
+                "sealed_by": "spoofed-owner"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_seal.status(), StatusCode::BAD_REQUEST);
+
+        let bad_extend = client
+            .post(format!("{auth_b}/scopes/extend"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/victim/thread/thread-1",
+                "requested": {"cpu_milli": 1000},
+                "reason": "x",
+                "owner_approved": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_extend.status(), StatusCode::BAD_REQUEST);
+
+        // L4: control characters in REST reason are rejected.
+        let ctrl_seal = client
+            .post(format!("{auth_b}/scopes/seal"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/victim/thread/thread-1",
+                "ceiling": {"cpu_milli": 1000},
+                "reason": "bad\nreason"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ctrl_seal.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn c2_c3_mcp_rejects_forged_approval_and_unapproved_unseal() {
+        let mut state = st();
+        let calm_snap = agent_resource_core::resource_seal::HostResourceSnapshot {
+            memory: HostMemorySnapshot {
+                total_bytes: 128 << 30,
+                available_bytes: 96 << 30,
+                swap_total_bytes: 16 << 30,
+                swap_free_bytes: 16 << 30,
+                psi_some: Pressure::default(),
+                psi_full: Pressure::default(),
+                psi_available: true,
+            },
+            cpu_total_milli: 128_000,
+            cpu_available_milli: 120_000,
+            cpu_psi_some: Pressure::default(),
+            cpu_psi_full: Pressure::default(),
+            cpu_psi_available: true,
+            storage_total_bytes: 1000 << 30,
+            storage_available_bytes: 800 << 30,
+            storage_total_inodes: 10_000_000,
+            storage_available_inodes: 9_000_000,
+            io_psi_some: Pressure::default(),
+            io_psi_full: Pressure::default(),
+            io_psi_available: true,
+        };
+        state.host_resource = Arc::new(move |_| Some(calm_snap));
+        let b = serve(
+            state,
+            TrustZone::ExternalAgent,
+            None,
+            vec!["project/a", "project/a/*"],
+            None,
+        )
+        .await;
+        let sealed = tool(
+            &b,
+            "scope_seal",
+            json!({"scope":"project/a","ceiling":{"cpu_milli":1000},"reason":"cap"}),
+        )
+        .await;
+        assert_eq!(sealed["result"]["isError"], false);
+
+        // Exceeding seal without approval fails closed (`approval_unsupported` when no backend configured).
+        let no = tool(
+            &b,
+            "scope_extend",
+            json!({"scope":"project/a","requested":{"cpu_milli":64000},"reason":"x"}),
+        )
+        .await;
+        assert_eq!(no["result"]["isError"], true);
+        assert_eq!(
+            no["result"]["structuredContent"]["code"],
+            "approval_unsupported"
+        );
+
+        // Forged approval_id MUST fail closed (never fail open when no backend configured).
+        let forged = tool(
+            &b,
+            "scope_extend",
+            json!({"scope":"project/a","requested":{"cpu_milli":64000},"reason":"x","approval_id":"made-up"}),
+        )
+        .await;
+        assert_eq!(forged["result"]["isError"], true);
+        assert_eq!(
+            forged["result"]["structuredContent"]["code"],
+            "approval_unsupported"
+        );
+
+        // Unsealing without owner approval MUST fail closed.
+        let unseal = tool(
+            &b,
+            "scope_seal",
+            json!({"scope":"project/a","sealed":false,"ceiling":{},"reason":"x"}),
+        )
+        .await;
+        assert_eq!(unseal["result"]["isError"], true);
+        assert_eq!(
+            unseal["result"]["structuredContent"]["code"],
+            "approval_unsupported"
+        );
+    }
+
+    #[tokio::test]
+    async fn c2_c3_structured_approval_succeeds_once_and_blocks_replay() {
+        let backend = Arc::new(InMemoryApprovalBackend::default());
+        let mut state = st();
+        state.approval_backend = Some(backend.clone());
+        state.host_resource = Arc::new(|_| Some(calm_snap()));
+        let b = serve(
+            state,
+            TrustZone::InternalService,
+            None,
+            vec!["project/a", "project/a/*"],
+            None,
+        )
+        .await;
+
+        // 1. Seal project/a.
+        let s = tool(
+            &b,
+            "scope_seal",
+            json!({"scope":"project/a","ceiling":{"cpu_milli":1000},"reason":"cap"}),
+        )
+        .await;
+        assert_eq!(s["result"]["isError"], false);
+
+        // 2. Request unseal -> returns approval_required with approval_id + request_hash.
+        let req_resp = tool(
+            &b,
+            "scope_seal",
+            json!({"scope":"project/a","sealed":false,"ceiling":{"cpu_milli":1000},"reason":"owner unlock"}),
+        )
+        .await;
+        assert_eq!(req_resp["result"]["isError"], true);
+        assert_eq!(
+            req_resp["result"]["structuredContent"]["code"],
+            "approval_required"
+        );
+        let appr_id = req_resp["result"]["structuredContent"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let req_hash = req_resp["result"]["structuredContent"]["approval_request"]["request_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 3. Owner approves the request in backend.
+        backend
+            .record_decision(make_owner_decision(
+                &appr_id,
+                &req_hash,
+                DecisionStatus::Approved,
+                ApprovedParameters::default(),
+            ))
+            .await;
+
+        // 4. First use with approval_id succeeds.
+        let ok = tool(
+            &b,
+            "scope_seal",
+            json!({"scope":"project/a","sealed":false,"ceiling":{"cpu_milli":1000},"reason":"owner unlock","approval_id":appr_id}),
+        )
+        .await;
+        assert_eq!(ok["result"]["isError"], false);
+        assert_eq!(
+            ok["result"]["structuredContent"]["record"]["seal"]["sealed"],
+            false
+        );
+
+        // 5. Re-seal, then replay the same approval_id -> rejected (binding current_seal
+        // causes approval_mismatch, or approval_spent if hash matched).
+        let reseal = tool(
+            &b,
+            "scope_seal",
+            json!({"scope":"project/a","sealed":true,"ceiling":{"cpu_milli":1000},"reason":"reseal"}),
+        )
+        .await;
+        assert_eq!(reseal["result"]["isError"], false);
+        let replay = tool(
+            &b,
+            "scope_seal",
+            json!({"scope":"project/a","sealed":false,"ceiling":{"cpu_milli":1000},"reason":"owner unlock","approval_id":appr_id}),
+        )
+        .await;
+        assert_eq!(replay["result"]["isError"], true);
+        let replay_code = replay["result"]["structuredContent"]["code"]
+            .as_str()
+            .unwrap();
+        assert!(
+            replay_code == "approval_mismatch" || replay_code == "approval_spent",
+            "unexpected replay code: {replay_code}"
+        );
+    }
+
+    #[tokio::test]
+    async fn h1_h4_mcp_unverified_pod_and_missing_telemetry_fail_closed() {
+        // Kubernetes API is unreachable: require_verified_pod MUST fail closed.
+        let b = serve(
+            st(),
+            TrustZone::InClusterPod,
+            Some("pod-1"),
+            vec!["project/a/*"],
+            None,
+        )
+        .await;
+        let ex = tool(
+            &b,
+            "scope_extend",
+            json!({"scope":"project/a/thread/someone-else","requested":{"cpu_milli":4000,"io_write_bps":u64::MAX},"reason":"x"}),
+        )
+        .await;
+        assert_eq!(ex["result"]["isError"], true);
+
+        let st_resp = tool(
+            &b,
+            "scope_status",
+            json!({"scope":"project/a/thread/someone-else"}),
+        )
+        .await;
+        assert_eq!(st_resp["result"]["isError"], true);
+
+        let seal_resp = tool(
+            &b,
+            "scope_seal",
+            json!({"scope":"project/a/thread/someone-else","ceiling":{"cpu_milli":1000},"reason":"x"}),
+        )
+        .await;
+        assert_eq!(seal_resp["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn m2_status_filters_denied_children() {
+        let state = st();
+        let host = calm_snap();
+        // Seed the denied child directly in the store.
+        state
+            .resource_seals
+            .set_budget_with_host(
+                agent_resource_core::resource_seal::ResourceScope::thread("a", "secret"),
+                agent_resource_core::resource_seal::ResourceBudget {
+                    cpu_milli: Some(100),
+                    ..Default::default()
+                },
+                &host,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        state
+            .resource_seals
+            .set_budget_with_host(
+                agent_resource_core::resource_seal::ResourceScope::thread("a", "public"),
+                agent_resource_core::resource_seal::ResourceBudget {
+                    cpu_milli: Some(100),
+                    ..Default::default()
+                },
+                &host,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+
+        let b = serve(
+            state,
+            TrustZone::InternalService,
+            None,
+            vec!["project/a", "project/a/*"],
+            Some("project/a/thread/secret"),
+        )
+        .await;
+
+        let direct = tool(
+            &b,
+            "scope_status",
+            json!({"scope":"project/a/thread/secret"}),
+        )
+        .await;
+        assert_eq!(direct["error"]["code"], -32003);
+
+        let via = tool(&b, "scope_status", json!({"scope":"project/a"})).await;
+        assert_eq!(via["result"]["isError"], false);
+        let serialized = via.to_string();
+        assert!(!serialized.contains("secret"));
+        assert!(serialized.contains("public"));
+    }
+
+    fn calm_snap() -> agent_resource_core::resource_seal::HostResourceSnapshot {
+        agent_resource_core::resource_seal::HostResourceSnapshot {
+            memory: agent_resource_core::memory_policy::HostMemorySnapshot {
+                total_bytes: 128 << 30,
+                available_bytes: 96 << 30,
+                swap_total_bytes: 16 << 30,
+                swap_free_bytes: 16 << 30,
+                psi_some: agent_resource_core::cgroup::Pressure::default(),
+                psi_full: agent_resource_core::cgroup::Pressure::default(),
+                psi_available: true,
+            },
+            cpu_total_milli: 32_000,
+            cpu_available_milli: 28_000,
+            cpu_psi_available: true,
+            storage_total_bytes: 1000 << 30,
+            storage_available_bytes: 800 << 30,
+            storage_total_inodes: 10_000_000,
+            storage_available_inodes: 9_000_000,
+            io_psi_available: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_routes_unlabelled_pod_denied_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("t");
+        fs::write(&tok, "x").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::new()))).await;
+        let state = minimal_broker_state(&kube, &tok);
+        let b = serve_broker(state).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{b}/scopes/budget"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/victim/thread/thread-1/task/k0",
+                "budget": {"cpu_milli": 10}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn r2_routes_rest_budget_enforces_extend_controls_and_503_on_missing_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("t");
+        fs::write(&tok, "x").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::from([(
+            "agent-resource/project".to_string(),
+            "alpha".to_string(),
+        )]))))
+        .await;
+        let mut state = minimal_broker_state(&kube, &tok);
+        state.host_resource = Arc::new(|_| None);
+        let b = serve_broker(state).await;
+        let want = json!({"cpu_milli": 512000, "memory_max_bytes": 1u64 << 50});
+        let r1 = reqwest::Client::new()
+            .post(format!("{b}/scopes/extend"))
+            .bearer_auth("pod-token")
+            .json(&json!({"scope":"project/alpha/thread/thread-1","requested":want,"reason":"x"}))
+            .send()
+            .await
+            .unwrap();
+        let r2 = reqwest::Client::new()
+            .post(format!("{b}/scopes/budget"))
+            .bearer_auth("pod-token")
+            .json(&json!({"scope":"project/alpha/thread/thread-1","budget":want}))
+            .send()
+            .await
+            .unwrap();
+        // L-C: missing host telemetry maps to 503 Service Unavailable.
+        assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r2.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn r2_routes_pod_cannot_mutate_project_or_parent_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("t");
+        fs::write(&tok, "x").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::from([(
+            "agent-resource/project".to_string(),
+            "alpha".to_string(),
+        )]))))
+        .await;
+        let state = minimal_broker_state(&kube, &tok);
+        let id = state.pods.identify("pod-token").await.unwrap();
+        let lin = vec!["thread-1".to_string(), "parent".to_string()];
+        // Mutating parent thread is denied.
+        assert!(
+            super::super::authorize_pod_for_scope(
+                &id,
+                &lin,
+                &agent_resource_core::resource_seal::ResourceScope::thread("alpha", "parent"),
+                true
+            )
+            .is_err()
+        );
+        // Reading parent thread is still allowed.
+        assert!(
+            super::super::authorize_pod_for_scope(
+                &id,
+                &lin,
+                &agent_resource_core::resource_seal::ResourceScope::thread("alpha", "parent"),
+                false
+            )
+            .is_ok()
+        );
+        // Mutating project scope via REST is denied.
+        let b = serve_broker(state).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{b}/scopes/seal"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "scope": "project/alpha",
+                "ceiling": {"memory_max_bytes": 1},
+                "reason": "x"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn r2_routes_sealed_relaxation_approval_dedupes_and_redeems() {
+        let backend = Arc::new(InMemoryApprovalBackend::default());
+        let mut state =
+            minimal_broker_state("http://127.0.0.1:1", std::path::Path::new("/nonexistent"));
+        state.approval_backend = Some(backend.clone());
+        state.host_resource = Arc::new(|_| Some(calm_snap()));
+        let auth = StaticBearerAuthenticator::new()
+            .with_token(
+                "tok-secret-123",
+                McpPrincipal {
+                    token_id: "t".into(),
+                    trust_zone: TrustZone::InternalService,
+                    org: "acme".into(),
+                    workspace: "w".into(),
+                    pod: None,
+                    agent: "a".into(),
+                },
+            )
+            .unwrap();
+        let acl = McpAclPolicy::try_new(vec![McpAclRule {
+            id: None,
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::InternalService],
+            orgs: vec!["*".into()],
+            workspaces: vec!["*".into()],
+            pods: vec!["*".into()],
+            agents: vec!["*".into()],
+            tools: vec!["*".into()],
+            targets: vec!["*".into()],
+        }])
+        .unwrap();
+        let shared = Arc::new(state.clone());
+        state.mcp = Some(
+            McpServerState::new(
+                Arc::new(auth),
+                Arc::new(acl),
+                Arc::new(super::super::BrokerMcpExecutor::new(shared)),
+            )
+            .with_allow_any_host(true),
+        );
+        let b = serve_broker(state).await;
+        let call = |a: Value| {
+            let b = b.clone();
+            async move {
+                reqwest::Client::new()
+                    .post(format!("{b}/mcp"))
+                    .bearer_auth("tok-secret-123")
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "scope_seal", "arguments": a}
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()["result"]["structuredContent"]
+                    .clone()
+            }
+        };
+        assert_eq!(
+            call(json!({"scope":"project/a","ceiling":{"cpu_milli":1000},"reason":"cap"})).await["ok"],
+            true
+        );
+        let raise = json!({"scope":"project/a","ceiling":{"cpu_milli":2000},"reason":"raise"});
+        let r1 = call(raise.clone()).await;
+        let r2 = call(raise.clone()).await;
+        let i1 = r1["approval_id"].as_str().unwrap().to_string();
+        let i2 = r2["approval_id"].as_str().unwrap().to_string();
+        assert_eq!(i1, i2, "identical seal relaxation requests must dedupe");
+        backend
+            .record_decision(make_owner_decision(
+                &i1,
+                r1["approval_request"]["request_hash"].as_str().unwrap(),
+                DecisionStatus::Approved,
+                ApprovedParameters::default(),
+            ))
+            .await;
+        let mut redeem = raise;
+        redeem["approval_id"] = json!(i1);
+        let r3 = call(redeem).await;
+        assert_eq!(r3["ok"], true, "approved seal relaxation must redeem: {r3}");
+        assert_eq!(r3["record"]["seal"]["ceiling"]["cpu_milli"], 2000);
+    }
+
+    async fn serve_broker(state: BrokerState) -> String {
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, broker_router(state)).await;
+        });
+        format!("http://{addr}")
+    }
+
+    async fn serve_r3_pod(host_ok: Arc<AtomicBool>) -> (String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("t");
+        fs::write(&tok, "x").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::from([(
+            "agent-resource/project".to_string(),
+            "alpha".to_string(),
+        )]))))
+        .await;
+        let mut state = minimal_broker_state(&kube, &tok);
+        state.host_resource = Arc::new(move |_| {
+            if !host_ok.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            Some(calm_snap())
+        });
+        (serve_broker(state).await, dir)
+    }
+
+    async fn post_as_pod(b: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let r = reqwest::Client::new()
+            .post(format!("{b}{path}"))
+            .bearer_auth("pod-token")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn r3_budget_omission_cannot_remove_cap() {
+        let ok = Arc::new(AtomicBool::new(true));
+        let (b, _d) = serve_r3_pod(ok.clone()).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope":t,"budget":{"cpu_milli":1000,"memory_max_bytes":1u64<<30}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        ok.store(false, std::sync::atomic::Ordering::SeqCst);
+        let r_omit = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope":t,"budget":{"cpu_milli":1000}}),
+        )
+        .await;
+        assert_ne!(r_omit.0, StatusCode::OK, "cap must not be removed");
+        let r_empty = post_as_pod(&b, "/scopes/budget", json!({"scope":t,"budget":{}})).await;
+        assert_ne!(
+            r_empty.0,
+            StatusCode::OK,
+            "empty budget must not remove caps"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_budget_omission_cannot_jump_to_ceiling() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope":t,"budget":{"cpu_milli":1000,"memory_max_bytes":1u64<<30}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope":t,"ceiling":{"cpu_milli":20000,"memory_max_bytes":64u64<<30},"reason":"x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r_explicit = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope":t,"budget":{"cpu_milli":20000,"memory_max_bytes":64u64<<30}}),
+        )
+        .await;
+        assert_ne!(r_explicit.0, StatusCode::OK);
+        let r_empty = post_as_pod(&b, "/scopes/budget", json!({"scope":t,"budget":{}})).await;
+        assert_ne!(
+            r_empty.0,
+            StatusCode::OK,
+            "empty budget must not jump to ceiling"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_initial_seal_does_not_bypass_step_limit() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let big = json!({"cpu_milli":20000,"memory_max_bytes":64u64<<30});
+        let r_budget = post_as_pod(&b, "/scopes/budget", json!({"scope":t,"budget":big})).await;
+        assert_ne!(r_budget.0, StatusCode::OK);
+        let r_seal = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope":t,"ceiling":big,"reason":"x"}),
+        )
+        .await;
+        // Seal sets a ceiling only and MUST NOT auto-grant the large live budget.
+        assert_eq!(r_seal.0, StatusCode::OK);
+        assert_eq!(
+            r_seal.1["record"]["budget"],
+            json!({}),
+            "initial seal must not auto-grant a live budget bypassing step limits"
+        );
+        // Subsequent /scopes/budget with the same big request must still be refused.
+        let r_after = post_as_pod(&b, "/scopes/budget", json!({"scope":t,"budget":big})).await;
+        assert_ne!(r_after.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn r3_operator_project_seal_works_with_stock_provider() {
+        use super::super::BrokerMcpExecutor;
+        use agent_resource_broker::mcp_acl::*;
+        use agent_resource_broker::mcp_server::*;
+        let state =
+            minimal_broker_state("http://127.0.0.1:1", std::path::Path::new("/nonexistent"));
+        let ex = BrokerMcpExecutor::new(Arc::new(state));
+        let ctx = McpCallContext::new(
+            McpPrincipal {
+                token_id: "t".into(),
+                trust_zone: TrustZone::InternalService,
+                org: "o".into(),
+                workspace: "w".into(),
+                pod: None,
+                agent: "a".into(),
+            },
+            None,
+        );
+        for (scope, ceiling) in [
+            ("project/alpha-mem", json!({"memory_max_bytes": 1u64<<30})),
+            ("project/alpha-cpu", json!({"cpu_milli": 1000})),
+            ("project/alpha-storage", json!({"storage_bytes": 1u64<<30})),
+        ] {
+            let call = McpToolCall::parse(
+                "scope_seal",
+                json!({"scope":scope,"ceiling":ceiling,"reason":"cap"}),
+            )
+            .unwrap();
+            let out = ex.execute(&ctx, call).await;
+            assert!(
+                !out.is_error,
+                "operator project seal {scope} {ceiling} must succeed on stock provider: {out:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_empty_budget_after_seal_does_not_grant_ceiling() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let big = json!({"cpu_milli": 20000, "memory_max_bytes": 64u64 << 30});
+        let r = post_as_pod(&b, "/scopes/budget", json!({"scope": t, "budget": big})).await;
+        assert_ne!(
+            r.0,
+            StatusCode::OK,
+            "direct over-limit /scopes/budget must be rejected: {r:?}"
+        );
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": big, "reason": "x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        assert_eq!(r.1["record"]["budget"], json!({}));
+        let r = post_as_pod(&b, "/scopes/budget", json!({"scope": t, "budget": {}})).await;
+        assert_ne!(
+            r.1["record"]["budget"], big,
+            "empty /scopes/budget must not grant the sealed ceiling: {r:?}"
+        );
+        assert_eq!(r.1["record"]["budget"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn r4_tighten_one_dim_does_not_inherit_other_ceiling() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 1000}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": {"cpu_milli": 1000, "memory_max_bytes": 64u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/extend",
+            json!({"scope": t, "requested": {"memory_max_bytes": 64u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        assert_ne!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 999}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        assert_eq!(r.1["record"]["budget"]["cpu_milli"], json!(999));
+        assert_ne!(
+            r.1["record"]["budget"]["memory_max_bytes"],
+            json!(64u64 << 30),
+            "tightening cpu must not inherit sealed memory ceiling into budget: {r:?}"
+        );
+        assert!(r.1["record"]["budget"]["memory_max_bytes"].is_null());
+    }
+
+    #[tokio::test]
+    async fn r4_stock_seal_reports_unenforced_dimensions() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": {"cpu_milli": 1000, "memory_max_bytes": 1u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        assert_ne!(
+            r.1["record"]["enforcement_status"],
+            json!("applied"),
+            "stock NoopResourceSealEnforcer must not report applied for a sealed scope: {r:?}"
+        );
+        assert_eq!(
+            r.1["record"]["enforcement_status"],
+            json!("partially_applied")
+        );
+        assert_eq!(
+            r.1["record"]["unenforced_dimensions"],
+            json!(["cpu_milli", "memory_max_bytes"])
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_rest_approval_card_matches_applied_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("t");
+        fs::write(&tok, "x").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::from([(
+            "agent-resource/project".to_string(),
+            "alpha".to_string(),
+        )]))))
+        .await;
+        let backend = Arc::new(InMemoryApprovalBackend::default());
+        let mut state = minimal_broker_state(&kube, &tok);
+        state.approval_backend = Some(backend.clone());
+        state.host_resource = Arc::new(|_| Some(calm_snap()));
+        let b = serve_broker(state).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 1000}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": {"cpu_milli": 8000, "memory_max_bytes": 32u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let mut ask =
+            json!({"scope": t, "requested": {"cpu_milli": 1100}, "reason": "small cpu bump"});
+        let r1 = post_as_pod(&b, "/scopes/extend", ask.clone()).await;
+        // Wait: if small cpu bump is auto-granted without approval, bump beyond step limit to trigger approval card.
+        if r1.0 == StatusCode::ACCEPTED || r1.1["approval_id"].is_string() {
+            let id = r1.1["approval_id"].as_str().unwrap().to_string();
+            backend
+                .record_decision(make_owner_decision(
+                    &id,
+                    r1.1["approval_request"]["request_hash"].as_str().unwrap(),
+                    DecisionStatus::Approved,
+                    ApprovedParameters::default(),
+                ))
+                .await;
+            ask["approval_id"] = json!(id);
+            let r2 = post_as_pod(&b, "/scopes/extend", ask).await;
+            assert_eq!(r2.0, StatusCode::OK);
+            assert_eq!(
+                r2.1["record"]["budget"],
+                r1.1["approval_request"]["target"]["target_budget"]
+            );
+            assert!(r2.1["record"]["budget"]["memory_max_bytes"].is_null());
+        } else {
+            assert_eq!(r1.0, StatusCode::OK);
+            assert_eq!(r1.1["record"]["budget"], json!({"cpu_milli": 1100}));
+        }
+        // Explicitly test a large CPU bump that requires owner approval and verify card == applied grant.
+        let mut big_ask =
+            json!({"scope": t, "requested": {"cpu_milli": 7000}, "reason": "large cpu bump"});
+        let r_card = post_as_pod(&b, "/scopes/extend", big_ask.clone()).await;
+        let id = r_card.1["approval_id"].as_str().unwrap().to_string();
+        backend
+            .record_decision(make_owner_decision(
+                &id,
+                r_card.1["approval_request"]["request_hash"]
+                    .as_str()
+                    .unwrap(),
+                DecisionStatus::Approved,
+                ApprovedParameters::default(),
+            ))
+            .await;
+        big_ask["approval_id"] = json!(id);
+        let r_applied = post_as_pod(&b, "/scopes/extend", big_ask).await;
+        assert_eq!(r_applied.0, StatusCode::OK);
+        assert_eq!(
+            r_applied.1["record"]["budget"],
+            r_card.1["approval_request"]["target"]["target_budget"]
+        );
+        assert!(r_applied.1["record"]["budget"]["memory_max_bytes"].is_null());
+    }
+
+    #[tokio::test]
+    async fn r5_rest_budget_cpu_raise_does_not_inherit_memory() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 1000}}),
+        )
+        .await;
+        post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope": t, "ceiling": {"cpu_milli": 8000, "memory_max_bytes": 8u64 << 30}, "reason": "x"}),
+        )
+        .await;
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope": t, "budget": {"cpu_milli": 1001}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        assert_eq!(r.1["record"]["budget"], json!({"cpu_milli": 1001}));
     }
 }

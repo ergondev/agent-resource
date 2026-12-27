@@ -13,10 +13,10 @@ use sha2::{Digest, Sha256};
 
 use crate::storage_mount::{
     HostMountPolicy, STORAGE_MOUNT_CONTRACT_VERSION, StorageMountValidationError,
-    XfsSnapshotBackend, XfsSnapshotManifestV1, is_valid_storage_id, normalize_absolute_path,
-    validate_host_path_allowed,
+    XfsSnapshotBackend, XfsSnapshotManifestV1, is_equal_or_under, is_valid_storage_id,
+    normalize_absolute_path, validate_host_path_allowed,
 };
-use crate::xfs_mount::{XfsMountError, reject_symlink_components};
+use crate::xfs_mount::{XfsMountError, reject_symlink_components, run_command_with_timeout};
 
 /// Default upper bound for keeping an XFS filesystem frozen during a live snapshot.
 pub const DEFAULT_MAX_FREEZE_DURATION: Duration = Duration::from_secs(30);
@@ -124,7 +124,7 @@ pub fn validate_freeze_duration(duration: Duration) -> Result<Duration, XfsSnaps
 
 /// Per-file integrity entry emitted for snapshot verification and cross-node transfer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct SnapshotFileEntry {
     pub path: String,
     pub sha256: String,
@@ -199,17 +199,18 @@ impl XfsFreezeDriver for LinuxXfsFreezeDriver {
     fn freeze(&self, mount_path: &str, timeout: Duration) -> Result<(), XfsSnapshotError> {
         validate_freeze_duration(timeout)?;
         let args = Self::freeze_args(mount_path);
-        let output = Command::new("xfs_freeze")
-            .args(&args)
-            .output()
-            .map_err(|e| XfsSnapshotError::FreezeFailed {
+        let mut cmd = Command::new("xfs_freeze");
+        cmd.args(&args);
+        let (status, stderr) = run_command_with_timeout(cmd, timeout).map_err(|detail| {
+            XfsSnapshotError::FreezeFailed {
                 mount_path: mount_path.to_string(),
-                detail: e.to_string(),
-            })?;
-        if !output.status.success() {
+                detail,
+            }
+        })?;
+        if !status.success() {
             return Err(XfsSnapshotError::FreezeFailed {
                 mount_path: mount_path.to_string(),
-                detail: command_failure_detail(&output),
+                detail: status_failure_detail(status, &stderr),
             });
         }
         Ok(())
@@ -217,17 +218,19 @@ impl XfsFreezeDriver for LinuxXfsFreezeDriver {
 
     fn unfreeze(&self, mount_path: &str) -> Result<(), XfsSnapshotError> {
         let args = Self::unfreeze_args(mount_path);
-        let output = Command::new("xfs_freeze")
-            .args(&args)
-            .output()
-            .map_err(|e| XfsSnapshotError::CommandFailed {
-                command: "xfs_freeze".to_string(),
-                detail: e.to_string(),
+        let mut cmd = Command::new("xfs_freeze");
+        cmd.args(&args);
+        let (status, stderr) =
+            run_command_with_timeout(cmd, DEFAULT_MAX_FREEZE_DURATION).map_err(|detail| {
+                XfsSnapshotError::CommandFailed {
+                    command: "xfs_freeze".to_string(),
+                    detail,
+                }
             })?;
-        if !output.status.success() {
+        if !status.success() {
             return Err(XfsSnapshotError::CommandFailed {
                 command: "xfs_freeze".to_string(),
-                detail: command_failure_detail(&output),
+                detail: status_failure_detail(status, &stderr),
             });
         }
         Ok(())
@@ -287,6 +290,16 @@ where
 /// Pluggable execution abstraction for copying snapshot data via reflink.
 pub trait ReflinkCopyExecutor: Send + Sync {
     fn copy_reflink(&self, source: &Path, dest: &Path) -> Result<(), XfsSnapshotError>;
+
+    /// Copies snapshot data via reflink with a bounded execution timeout.
+    fn copy_reflink_with_timeout(
+        &self,
+        source: &Path,
+        dest: &Path,
+        _timeout: Duration,
+    ) -> Result<(), XfsSnapshotError> {
+        self.copy_reflink(source, dest)
+    }
 }
 
 /// Default Linux `cp -a --reflink=always -- <source> <dest>` executor (zero shell).
@@ -307,17 +320,28 @@ impl LinuxReflinkCopyExecutor {
 
 impl ReflinkCopyExecutor for LinuxReflinkCopyExecutor {
     fn copy_reflink(&self, source: &Path, dest: &Path) -> Result<(), XfsSnapshotError> {
+        self.copy_reflink_with_timeout(source, dest, DEFAULT_MAX_FREEZE_DURATION)
+    }
+
+    fn copy_reflink_with_timeout(
+        &self,
+        source: &Path,
+        dest: &Path,
+        timeout: Duration,
+    ) -> Result<(), XfsSnapshotError> {
         let args = Self::build_args(source, dest);
-        let output = Command::new("cp").args(&args).output().map_err(|e| {
+        let mut cmd = Command::new("cp");
+        cmd.args(&args);
+        let (status, stderr) = run_command_with_timeout(cmd, timeout).map_err(|detail| {
             XfsSnapshotError::CommandFailed {
                 command: "cp".to_string(),
-                detail: e.to_string(),
+                detail,
             }
         })?;
-        if !output.status.success() {
+        if !status.success() {
             return Err(XfsSnapshotError::CommandFailed {
                 command: "cp".to_string(),
-                detail: command_failure_detail(&output),
+                detail: status_failure_detail(status, &stderr),
             });
         }
         Ok(())
@@ -332,6 +356,17 @@ pub trait LvmSnapshotExecutor: Send + Sync {
         origin_lv: &str,
         snapshot_lv: &str,
     ) -> Result<(), XfsSnapshotError>;
+
+    /// Creates an LVM thin snapshot with a bounded execution timeout.
+    fn create_thin_snapshot_with_timeout(
+        &self,
+        vg_name: &str,
+        origin_lv: &str,
+        snapshot_lv: &str,
+        _timeout: Duration,
+    ) -> Result<(), XfsSnapshotError> {
+        self.create_thin_snapshot(vg_name, origin_lv, snapshot_lv)
+    }
 }
 
 /// Default Linux `lvcreate` executor (zero shell).
@@ -366,17 +401,34 @@ impl LvmSnapshotExecutor for LinuxLvmSnapshotExecutor {
         origin_lv: &str,
         snapshot_lv: &str,
     ) -> Result<(), XfsSnapshotError> {
+        self.create_thin_snapshot_with_timeout(
+            vg_name,
+            origin_lv,
+            snapshot_lv,
+            DEFAULT_MAX_FREEZE_DURATION,
+        )
+    }
+
+    fn create_thin_snapshot_with_timeout(
+        &self,
+        vg_name: &str,
+        origin_lv: &str,
+        snapshot_lv: &str,
+        timeout: Duration,
+    ) -> Result<(), XfsSnapshotError> {
         let args = Self::build_args(vg_name, origin_lv, snapshot_lv)?;
-        let output = Command::new("lvcreate").args(&args).output().map_err(|e| {
+        let mut cmd = Command::new("lvcreate");
+        cmd.args(&args);
+        let (status, stderr) = run_command_with_timeout(cmd, timeout).map_err(|detail| {
             XfsSnapshotError::CommandFailed {
                 command: "lvcreate".to_string(),
-                detail: e.to_string(),
+                detail,
             }
         })?;
-        if !output.status.success() {
+        if !status.success() {
             return Err(XfsSnapshotError::CommandFailed {
                 command: "lvcreate".to_string(),
-                detail: command_failure_detail(&output),
+                detail: status_failure_detail(status, &stderr),
             });
         }
         Ok(())
@@ -481,7 +533,13 @@ impl<F: XfsFreezeDriver, C: ReflinkCopyExecutor> XfsSnapshotDriver
             &self.freezer,
             &source_mount,
             req.max_freeze_duration,
-            || self.copier.copy_reflink(source_path, &tmp_dir),
+            || {
+                self.copier.copy_reflink_with_timeout(
+                    source_path,
+                    &tmp_dir,
+                    req.max_freeze_duration,
+                )
+            },
         );
         if let Err(err) = copy_res {
             let _ = fs::remove_dir_all(&tmp_dir);
@@ -517,6 +575,10 @@ impl<F: XfsFreezeDriver, C: ReflinkCopyExecutor> XfsSnapshotDriver
             size_bytes,
             clean_freeze: true,
         };
+        if let Err(err) = manifest.validate(policy) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err.into());
+        }
 
         if let Err(err) = write_manifest_files(&tmp_dir, &manifest, &file_entries) {
             let _ = fs::remove_dir_all(&tmp_dir);
@@ -638,13 +700,21 @@ impl<F: XfsFreezeDriver, L: LvmSnapshotExecutor> XfsSnapshotDriver for LvmThinSn
                 &source_mount,
                 req.max_freeze_duration,
                 || {
-                    self.lvm
-                        .create_thin_snapshot(&self.vg_name, &self.origin_lv, snapshot_id)
+                    self.lvm.create_thin_snapshot_with_timeout(
+                        &self.vg_name,
+                        &self.origin_lv,
+                        snapshot_id,
+                        req.max_freeze_duration,
+                    )
                 },
             )?;
         } else {
-            self.lvm
-                .create_thin_snapshot(&self.vg_name, &self.origin_lv, snapshot_id)?;
+            self.lvm.create_thin_snapshot_with_timeout(
+                &self.vg_name,
+                &self.origin_lv,
+                snapshot_id,
+                req.max_freeze_duration,
+            )?;
         }
 
         fs::create_dir_all(&tmp_dir).map_err(|e| XfsSnapshotError::Io {
@@ -665,6 +735,10 @@ impl<F: XfsFreezeDriver, L: LvmSnapshotExecutor> XfsSnapshotDriver for LvmThinSn
             size_bytes: 0,
             clean_freeze: self.freeze_before_snapshot,
         };
+        if let Err(err) = manifest.validate(policy) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err.into());
+        }
 
         if let Err(err) = write_manifest_files(&tmp_dir, &manifest, &[]) {
             let _ = fs::remove_dir_all(&tmp_dir);
@@ -776,9 +850,10 @@ impl<D: XfsSnapshotDriver> SnapshotManager<D> {
             })?;
             let manifest: XfsSnapshotManifestV1 =
                 serde_json::from_str(&raw).map_err(|e| XfsSnapshotError::ManifestError {
-                    path: manifest_path,
+                    path: manifest_path.clone(),
                     detail: e.to_string(),
                 })?;
+            manifest.validate(&self.policy)?;
             manifests.push(manifest);
         }
 
@@ -1029,6 +1104,14 @@ fn validate_snapshot_request(
     validate_freeze_duration(req.max_freeze_duration)?;
     let source = validate_host_path_allowed("source_mount_path", &req.source_mount_path, policy)?;
     let root = validate_host_path_allowed("snapshot_root", &req.snapshot_root, policy)?;
+    if is_equal_or_under(&root, &source) || is_equal_or_under(&source, &root) {
+        return Err(XfsSnapshotError::Validation(
+            StorageMountValidationError::CollidingMountPath {
+                field: "snapshot_root",
+                path: root,
+            },
+        ));
+    }
     Ok((source, root))
 }
 
@@ -1101,12 +1184,12 @@ fn atomic_write_file(target: &Path, data: &[u8]) -> Result<(), XfsSnapshotError>
     Ok(())
 }
 
-fn command_failure_detail(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if stderr.is_empty() {
-        format!("exit status {}", output.status)
+fn status_failure_detail(status: std::process::ExitStatus, stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        format!("exit status {status}")
     } else {
-        stderr
+        trimmed.to_string()
     }
 }
 
@@ -1525,5 +1608,44 @@ mod tests {
                 .join(SNAPSHOT_MANIFEST_FILENAME)
                 .exists()
         );
+    }
+
+    #[test]
+    fn rejects_overlapping_snapshot_root_and_source_mount_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("mount");
+        let nested = src.join("snaps");
+        fs::create_dir_all(&nested).unwrap();
+
+        let policy =
+            HostMountPolicy::with_allowed_host_roots([tmp.path().to_string_lossy().to_string()]);
+        let driver = XfsReflinkSnapshotDriver::with_drivers(
+            MockFreezeDriver::default(),
+            MockReflinkCopier {
+                fail: false,
+                sleep: None,
+            },
+        );
+        let mgr = SnapshotManager::new(driver, policy);
+
+        for (source, root) in [
+            (src.as_path(), src.as_path()),
+            (src.as_path(), nested.as_path()),
+            (nested.as_path(), src.as_path()),
+        ] {
+            let req =
+                SnapshotRequest::new("ws-main", source.to_string_lossy(), root.to_string_lossy());
+            assert!(
+                matches!(
+                    mgr.create_snapshot(&req),
+                    Err(XfsSnapshotError::Validation(
+                        StorageMountValidationError::CollidingMountPath { .. }
+                    ))
+                ),
+                "expected overlap rejection for source={} root={}",
+                source.display(),
+                root.display()
+            );
+        }
     }
 }
