@@ -22,9 +22,9 @@ use agent_resource_broker::access::{
     parse_access_metrics_strict,
 };
 use agent_resource_broker::approval_backend::{
-    ApprovalBackend, CallbackCacheError, CallbackDecisionCache, CallbackReplayCache,
-    DEFAULT_CALLBACK_MAX_SKEW, HttpApprovalBackend, SubmissionReceipt, SubmittedRequestStore,
-    callback_replay_key, verify_callback_signature,
+    ApprovalBackend, ApprovalBackendError, CallbackCacheError, CallbackDecisionCache,
+    CallbackReplayCache, DEFAULT_CALLBACK_MAX_SKEW, DEFAULT_OWNER_DENY_TTL, HttpApprovalBackend,
+    SubmissionReceipt, SubmittedRequestStore, callback_replay_key, verify_callback_signature,
 };
 use agent_resource_broker::approval_failover::{
     ApprovalFailover, ApprovalMirror, NoopApprovalMirror,
@@ -94,8 +94,10 @@ use agent_resource_core::units::parse_size;
 
 use crate::approval_reader::shutdown_signal;
 use crate::{
-    DEFAULT_EXPIRY_REAP_INTERVAL, DEFAULT_GRACEFUL_DRAIN_TIMEOUT, parse_env_bool,
-    parse_env_duration, serve_with_graceful_drain, validate_http_url, wait_for_shutdown,
+    DEFAULT_DRAIN_GRACE_PERIOD, DEFAULT_EXPIRY_REAP_INTERVAL, DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+    MAX_EXPIRY_REAP_INTERVAL, parse_env_bool, parse_env_duration,
+    serve_with_graceful_drain_and_grace, validate_http_url, validate_http_url_with_loopback,
+    wait_for_shutdown,
 };
 
 pub const DEFAULT_APPROVAL_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -209,6 +211,47 @@ pub async fn run_expiry_reap_once(
     metrics.runs_total.fetch_add(1, Ordering::Relaxed);
     let mut report = ExpiryReapReport::default();
 
+    if let Some(egress_broker) = lan_egress {
+        match egress_broker.sweep_report(now).await {
+            Ok((n, errs)) => {
+                report.lan_egress_reaped = n;
+                if n > 0 {
+                    metrics
+                        .lan_egress_reaped_total
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                }
+                if errs > 0 {
+                    report.errors += errs;
+                    metrics
+                        .errors_total
+                        .fetch_add(errs as u64, Ordering::Relaxed);
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "ts": now.to_rfc3339(),
+                            "event": "expiry_reap_error",
+                            "store": "lan_egress",
+                            "failed_operations": errs,
+                        })
+                    );
+                }
+            }
+            Err(e) => {
+                report.errors += 1;
+                metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ts": now.to_rfc3339(),
+                        "event": "expiry_reap_error",
+                        "store": "lan_egress",
+                        "error": e,
+                    })
+                );
+            }
+        }
+    }
+
     match thread_grants.sweep(now).await {
         Ok(n) => {
             report.thread_grants_reaped = n;
@@ -243,32 +286,6 @@ pub async fn run_expiry_reap_once(
         }
     }
 
-    if let Some(egress_broker) = lan_egress {
-        match egress_broker.sweep(now).await {
-            Ok(n) => {
-                report.lan_egress_reaped = n;
-                if n > 0 {
-                    metrics
-                        .lan_egress_reaped_total
-                        .fetch_add(n as u64, Ordering::Relaxed);
-                }
-            }
-            Err(e) => {
-                report.errors += 1;
-                metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
-                        "ts": now.to_rfc3339(),
-                        "event": "expiry_reap_error",
-                        "store": "lan_egress",
-                        "error": e,
-                    })
-                );
-            }
-        }
-    }
-
     if report.thread_grants_reaped > 0 || report.ssh_reaped > 0 || report.lan_egress_reaped > 0 {
         eprintln!(
             "{}",
@@ -295,8 +312,9 @@ pub fn spawn_expiry_reaper(
     metrics: Arc<ExpiryReaperMetrics>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
+    let clamped_interval = interval.clamp(Duration::from_millis(1), MAX_EXPIRY_REAP_INTERVAL);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
+        let mut tick = tokio::time::interval(clamped_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume the immediate first tick so reaping starts after the first interval.
         tick.tick().await;
@@ -321,23 +339,15 @@ pub fn spawn_expiry_reaper(
 }
 
 /// Runs startup self-tests against all configured approval readers, structured approval backends,
-/// and callback HMAC secret files so misconfigurations fail fast before binding the server.
+/// and callback HMAC secret files so local misconfigurations fail fast before binding the server.
+///
+/// Transient network reachability failures on an individual reader or backend are logged and
+/// tolerated when another healthy approval source is available.
 pub async fn run_approval_self_test(
     approvals: Option<&ApprovalFailover>,
     backend: Option<&dyn ApprovalBackend>,
     callback_hmac_secret_file: Option<&Path>,
 ) -> Result<(), String> {
-    if let Some(failover) = approvals {
-        failover
-            .self_test()
-            .await
-            .map_err(|e| format!("approval reader self-test failed: {e}"))?;
-    }
-    if let Some(b) = backend {
-        b.self_test()
-            .await
-            .map_err(|e| format!("approval backend self-test failed: {e}"))?;
-    }
     if let Some(secret_path) = callback_hmac_secret_file {
         let raw = std::fs::read_to_string(secret_path).map_err(|e| {
             format!(
@@ -351,6 +361,29 @@ pub async fn run_approval_self_test(
                 secret_path.display()
             ));
         }
+    }
+    let mut failover_healthy = false;
+    if let Some(failover) = approvals {
+        failover
+            .self_test()
+            .await
+            .map_err(|e| format!("approval reader self-test failed: {e}"))?;
+        failover_healthy = true;
+    }
+    if let Some(b) = backend
+        && let Err(err) = b.self_test().await
+    {
+        if matches!(err, ApprovalBackendError::Unconfigured(_)) || !failover_healthy {
+            return Err(format!("approval backend self-test failed: {err}"));
+        }
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "level": "warn",
+                "event": "approval_backend_self_test_degraded",
+                "error": err.to_string(),
+            })
+        );
     }
     Ok(())
 }
@@ -6353,7 +6386,9 @@ pub struct BrokerConfig {
     pub approval_backend_allow_insecure_http: bool,
     pub approval_callback_hmac_secret_file: Option<PathBuf>,
     pub approval_self_test_required: bool,
+    pub owner_deny_retention_ttl: Duration,
     pub expiry_reap_interval: Duration,
+    pub drain_grace_period: Duration,
     pub drain_timeout: Duration,
 }
 
@@ -6381,13 +6416,29 @@ impl BrokerConfig {
         };
         let expiry_reap_interval = match get("EXPIRY_REAP_INTERVAL") {
             Some(raw) if !raw.trim().is_empty() => {
-                parse_env_duration(&raw, "EXPIRY_REAP_INTERVAL")?
+                let d = parse_env_duration(&raw, "EXPIRY_REAP_INTERVAL")?;
+                if d > MAX_EXPIRY_REAP_INTERVAL {
+                    return Err(format!(
+                        "EXPIRY_REAP_INTERVAL ({d:?}) exceeds maximum allowed ({MAX_EXPIRY_REAP_INTERVAL:?})"
+                    ));
+                }
+                d
             }
             _ => DEFAULT_EXPIRY_REAP_INTERVAL,
+        };
+        let drain_grace_period = match get("DRAIN_GRACE_PERIOD") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_GRACE_PERIOD")?,
+            _ => DEFAULT_DRAIN_GRACE_PERIOD,
         };
         let drain_timeout = match get("DRAIN_TIMEOUT") {
             Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_TIMEOUT")?,
             _ => DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        };
+        let owner_deny_retention_ttl = match get("OWNER_DENY_RETENTION_TTL") {
+            Some(raw) if !raw.trim().is_empty() => {
+                parse_env_duration(&raw, "OWNER_DENY_RETENTION_TTL")?
+            }
+            _ => DEFAULT_OWNER_DENY_TTL,
         };
 
         let ledger_namespace = get("POD_NAMESPACE")
@@ -6520,10 +6571,11 @@ impl BrokerConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            Some(raw) => Some(validate_http_url(
+            Some(raw) => Some(validate_http_url_with_loopback(
                 &raw,
                 "APPROVAL_BACKEND_URL",
                 approval_backend_allow_insecure_http,
+                true,
             )?),
             None => None,
         };
@@ -6574,7 +6626,9 @@ impl BrokerConfig {
             approval_backend_allow_insecure_http,
             approval_callback_hmac_secret_file,
             approval_self_test_required,
+            owner_deny_retention_ttl,
             expiry_reap_interval,
+            drain_grace_period,
             drain_timeout,
         })
     }
@@ -6727,13 +6781,31 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         .approval_callback_hmac_secret_file
         .or(cfg.approval_callback_hmac_secret_file);
 
-    if cfg.approval_self_test_required {
-        run_approval_self_test(
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let expiry_reaper_metrics = Arc::new(ExpiryReaperMetrics::default());
+    // Start the expiry reaper BEFORE any network self-test so expired grants
+    // (including LAN egress NetworkPolicies) are always revoked even if an
+    // approval reader or backend probe is slow or degraded.
+    let expiry_reaper_handle = spawn_expiry_reaper(
+        cfg.expiry_reap_interval,
+        thread_grants.clone(),
+        ssh.clone(),
+        lan_egress.clone(),
+        expiry_reaper_metrics.clone(),
+        shutdown_rx.clone(),
+    );
+
+    if cfg.approval_self_test_required
+        && let Err(err) = run_approval_self_test(
             approvals.as_deref(),
             approval_backend.as_deref(),
             approval_callback_hmac_secret_file.as_deref(),
         )
-        .await?;
+        .await
+    {
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), expiry_reaper_handle).await;
+        return Err(err);
     }
 
     let host_pressure: HostPressureFn = match ext.host_memory_provider {
@@ -6746,7 +6818,6 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         .unwrap_or_else(|| Arc::new(PodTelemetry::new()));
 
     let draining = Arc::new(AtomicBool::new(false));
-    let expiry_reaper_metrics = Arc::new(ExpiryReaperMetrics::default());
     let mut state = BrokerState {
         pods,
         ledger: ledger.clone(),
@@ -6755,7 +6826,8 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         approvals,
         approval_backend,
         approval_callback_hmac_secret_file,
-        approval_callback_cache: CallbackDecisionCache::default(),
+        approval_callback_cache: CallbackDecisionCache::default()
+            .with_deny_ttl(cfg.owner_deny_retention_ttl),
         approval_callback_replay: CallbackReplayCache::default(),
         submitted_requests: SubmittedRequestStore::default(),
         secret_gate: ext.secret_gate,
@@ -6793,17 +6865,6 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         _ => None,
     };
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-
-    let expiry_reaper_handle = spawn_expiry_reaper(
-        cfg.expiry_reap_interval,
-        thread_grants,
-        ssh,
-        lan_egress,
-        expiry_reaper_metrics,
-        shutdown_rx.clone(),
-    );
-
     let sweep_ledger = ledger.clone();
     let mut ledger_shutdown_rx = shutdown_rx.clone();
     let ledger_sweep_handle = tokio::spawn(async move {
@@ -6835,24 +6896,34 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
     let serve_result = if let Some(pod_ln) = pod_listener {
         let pod_app = app.clone();
         let (r1, r2) = tokio::join!(
-            serve_with_graceful_drain(
+            serve_with_graceful_drain_and_grace(
                 listener,
                 app,
                 draining.clone(),
                 shutdown_rx.clone(),
+                cfg.drain_grace_period,
                 cfg.drain_timeout,
             ),
-            serve_with_graceful_drain(
+            serve_with_graceful_drain_and_grace(
                 pod_ln,
                 pod_app,
                 draining.clone(),
                 shutdown_rx,
+                cfg.drain_grace_period,
                 cfg.drain_timeout,
             ),
         );
         r1.and(r2)
     } else {
-        serve_with_graceful_drain(listener, app, draining, shutdown_rx, cfg.drain_timeout).await
+        serve_with_graceful_drain_and_grace(
+            listener,
+            app,
+            draining,
+            shutdown_rx,
+            cfg.drain_grace_period,
+            cfg.drain_timeout,
+        )
+        .await
     };
 
     // Ensure background loops terminate cleanly even if server exited early.
@@ -6998,10 +7069,39 @@ mod tests {
         );
         assert!(BrokerConfig::from_env(env_map(&[("POD_ACCESS_METRICS", "{bad json")])).is_err());
 
+        // Loopback HTTP URLs must succeed without APPROVAL_BACKEND_ALLOW_INSECURE_HTTP.
+        for loopback in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let cfg = BrokerConfig::from_env(env_map(&[("APPROVAL_BACKEND_URL", loopback)]))
+                .unwrap_or_else(|e| panic!("loopback URL {loopback} must succeed: {e}"));
+            assert_eq!(cfg.approval_backend_url.as_deref(), Some(loopback));
+        }
+
+        // Non-loopback HTTP URL without opt-in must fail AND redact embedded credentials.
+        let url_err = BrokerConfig::from_env(env_map(&[(
+            "APPROVAL_BACKEND_URL",
+            "http://svc:hunter2@approvals.example.com:8080",
+        )]))
+        .expect_err("non-loopback HTTP without opt-in must fail");
+        assert!(
+            !url_err.contains("hunter2") && !url_err.contains("svc"),
+            "URL validation error must redact embedded credentials: {url_err}"
+        );
+
+        // Unbounded EXPIRY_REAP_INTERVAL (> 1h) must be rejected.
+        let reap_err = BrokerConfig::from_env(env_map(&[("EXPIRY_REAP_INTERVAL", "2h")]))
+            .expect_err("EXPIRY_REAP_INTERVAL > 1h must fail");
+        assert!(reap_err.contains("EXPIRY_REAP_INTERVAL"));
+
         // Defaults for new knobs.
         let def = BrokerConfig::from_env(env_map(&[])).expect("default config");
         assert_eq!(def.expiry_reap_interval, DEFAULT_EXPIRY_REAP_INTERVAL);
+        assert_eq!(def.drain_grace_period, DEFAULT_DRAIN_GRACE_PERIOD);
         assert_eq!(def.drain_timeout, DEFAULT_GRACEFUL_DRAIN_TIMEOUT);
+        assert_eq!(def.owner_deny_retention_ttl, DEFAULT_OWNER_DENY_TTL);
         assert!(def.approval_self_test_required);
     }
 
@@ -7186,11 +7286,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let srv_draining = draining.clone();
-        let srv = tokio::spawn(serve_with_graceful_drain(
+        let srv = tokio::spawn(serve_with_graceful_drain_and_grace(
             listener,
             app,
             srv_draining,
             shutdown_rx,
+            Duration::from_millis(300),
             Duration::from_secs(5),
         ));
 
@@ -7227,6 +7328,22 @@ mod tests {
         .await
         .expect("draining flag must flip immediately on shutdown");
 
+        // Fresh HTTP probe to /readyz during the drain grace period must actively receive 503.
+        let fresh_client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let readyz_during_drain = fresh_client
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .expect("new /readyz probe during drain grace period must be accepted");
+        assert_eq!(
+            readyz_during_drain.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "/readyz must return 503 Service Unavailable during drain grace period"
+        );
+
         // In-flight request completes with 200 OK.
         let slow_resp = slow_req.await.unwrap();
         assert_eq!(slow_resp.status(), StatusCode::OK);
@@ -7238,5 +7355,105 @@ mod tests {
             .expect("server must exit after draining")
             .expect("join")
             .expect("serve ok");
+    }
+
+    #[tokio::test]
+    async fn approval_failover_self_test_tolerates_single_degraded_reader_and_records_metric() {
+        let app = Router::new().route("/healthz", get(|| async { StatusCode::OK }));
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let dead_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_ln.local_addr().unwrap();
+        drop(dead_ln);
+
+        let mut readers = HashMap::new();
+        readers.insert(
+            "node-up".to_string(),
+            format!("http://{healthy_addr}/approvals"),
+        );
+        readers.insert(
+            "node-down".to_string(),
+            format!("http://{dead_addr}/approvals"),
+        );
+        let failover = ApprovalFailover::new(None, readers, reqwest::Client::new());
+        assert!(
+            failover.self_test().await.is_ok(),
+            "at least one healthy reader must allow startup to continue"
+        );
+        let metrics = failover.render_metrics().await;
+        assert!(
+            metrics
+                .contains(r#"agent_approval_reader_self_test_failures_total{node="node-down"} 1"#),
+            "degraded reader must be recorded in metrics, got:\n{metrics}"
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_reaper_counts_failed_lan_egress_deletes_in_metrics() {
+        use agent_resource_broker::thread_grants::MemThreadGrantStore;
+
+        let now = Utc::now();
+        let expired_ts = (now - TimeDelta::minutes(5)).to_rfc3339();
+        let np_list = serde_json::json!({
+            "items": [{
+                "metadata": {
+                    "name": "agent-egress-grant-expired-1",
+                    "annotations": {
+                        "agents.ergon.dev/egress-expires-at": expired_ts,
+                        "agents.ergon.dev/egress-pod": "pod-1",
+                        "agents.ergon.dev/egress-pod-uid": "uid-1"
+                    }
+                }
+            }]
+        });
+        let np_list_clone = np_list.clone();
+        let fake_k8s = Router::new()
+            .route(
+                "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies",
+                get(move || {
+                    let body = np_list_clone.clone();
+                    async move { Json(body) }
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/{ns}/pods",
+                get(|| async { Json(serde_json::json!({ "items": [] })) }),
+            )
+            .route(
+                "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/{name}",
+                axum::routing::delete(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, fake_k8s).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("token");
+        std::fs::write(&tok, "fake-k8s-token").unwrap();
+        let api = Arc::new(KubeApi::new(
+            format!("http://{addr}"),
+            tok,
+            reqwest::Client::new(),
+        ));
+        let egress = LanEgressBroker::new(api, "agents", LanEgressConfig::default());
+        let store = MemThreadGrantStore::default();
+        let metrics = ExpiryReaperMetrics::default();
+
+        let report = run_expiry_reap_once(&store, None, Some(&egress), &metrics, now).await;
+        assert_eq!(report.lan_egress_reaped, 0);
+        assert!(
+            report.errors >= 1,
+            "failed NetworkPolicy delete must be counted in report.errors"
+        );
+        assert!(
+            metrics.errors_total.load(Ordering::Relaxed) >= 1,
+            "failed NetworkPolicy delete must increment ExpiryReaperMetrics::errors_total"
+        );
     }
 }

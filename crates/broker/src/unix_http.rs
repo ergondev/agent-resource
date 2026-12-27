@@ -119,11 +119,19 @@ pub async fn serve_unix_router_with_drain_timeout(
             accepted = listener.accept() => {
                 let (stream, _) = accepted.map_err(|e| format!("unix accept: {e}"))?;
                 let svc = TowerToHyperService::new(router.clone().into_service());
+                let mut conn_shutdown = shutdown.clone();
                 connections.spawn(async move {
                     let io = TokioIo::new(stream);
-                    let _ = HyperBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, svc)
-                        .await;
+                    let builder = HyperBuilder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection(io, svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = &mut conn => {}
+                        _ = async { let _ = conn_shutdown.wait_for(|v| *v).await; } => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
                 });
             }
         }
@@ -360,5 +368,46 @@ mod tests {
         drop(lock1);
         let (_listener2, _lock2) =
             bind_unix_socket_with_lock(&sock, Duration::from_secs(1)).expect("bind after release");
+    }
+
+    #[tokio::test]
+    async fn unix_http_idle_keepalive_closes_promptly_on_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run").join("keepalive.sock");
+        let listener = bind_unix_socket(&sock).unwrap();
+        let router = Router::new().route("/healthz", get(|| async { "ok\n" }));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(serve_unix_router_with_drain_timeout(
+            listener,
+            router,
+            rx,
+            Duration::from_secs(5),
+        ));
+
+        // Open a persistent HTTP/1.1 keep-alive connection and leave it idle after one request.
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        stream
+            .write_all(
+                b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n]).contains("200 OK"),
+            "initial request must succeed"
+        );
+
+        let start = std::time::Instant::now();
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), srv)
+            .await
+            .expect("idle keep-alive connection must not block shutdown until drain_timeout")
+            .expect("join")
+            .expect("serve ok");
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

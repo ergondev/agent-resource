@@ -193,6 +193,7 @@ pub struct ApprovalFailover {
     pub http: reqwest::Client,
     pub max_mirror_lag: Duration,
     fallback_counts: Mutex<HashMap<String, u64>>,
+    self_test_failures: Mutex<HashMap<String, u64>>,
 }
 
 impl ApprovalFailover {
@@ -208,6 +209,7 @@ impl ApprovalFailover {
             http,
             max_mirror_lag: DEFAULT_MIRROR_MAX_LAG,
             fallback_counts: Mutex::new(HashMap::new()),
+            self_test_failures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -221,6 +223,11 @@ impl ApprovalFailover {
         *guard
             .entry(format!("{node}|{}", reason.as_str()))
             .or_insert(0) += 1;
+    }
+
+    async fn record_self_test_failure(&self, node: &str) {
+        let mut guard = self.self_test_failures.lock().await;
+        *guard.entry(node.to_string()).or_insert(0) += 1;
     }
 
     /// Reads the projected approval reader bearer token from disk if configured.
@@ -248,10 +255,17 @@ impl ApprovalFailover {
 
     /// Startup self-test verifying configured reader credentials and probing each
     /// configured approval reader's `/healthz` endpoint.
+    ///
+    /// Local misconfigurations (missing/empty/invalid token file or malformed reader URL)
+    /// always fail fast. Network reachability probes log and record a metric for each
+    /// unreachable reader rather than aborting startup when at least one source (either a
+    /// healthy reader or a configured primary mirror) is available.
     pub async fn self_test(&self) -> Result<(), String> {
         let token = self.read_reader_token().await?;
         let mut nodes: Vec<&String> = self.readers.keys().collect();
         nodes.sort();
+        // Validate every reader URL locally first so malformed config always fails fast.
+        let mut parsed_readers = Vec::with_capacity(nodes.len());
         for node in nodes {
             let base = &self.readers[node];
             let mut parsed = url::Url::parse(base).map_err(|e| {
@@ -259,22 +273,62 @@ impl ApprovalFailover {
             })?;
             parsed.set_path("/healthz");
             parsed.set_query(None);
+            parsed_readers.push((node, parsed));
+        }
+
+        let mut healthy_readers = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for (node, parsed) in &parsed_readers {
             let mut req = self.http.get(parsed.as_str());
             if let Some(ref tok) = token {
                 req = req.bearer_auth(tok);
             }
-            let resp = req.send().await.map_err(|e| {
-                format!(
-                    "approval reader self-test for node {node:?} ({}): {e}",
-                    parsed.as_str()
-                )
-            })?;
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "approval reader self-test for node {node:?} ({}) returned HTTP {}",
-                    parsed.as_str(),
-                    resp.status().as_u16()
-                ));
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    healthy_readers += 1;
+                }
+                Ok(resp) => {
+                    let msg = format!(
+                        "approval reader self-test for node {node:?} ({}) returned HTTP {}",
+                        parsed.as_str(),
+                        resp.status().as_u16()
+                    );
+                    self.record_self_test_failure(node).await;
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "approval_reader_self_test_degraded",
+                            "node": node,
+                            "status": resp.status().as_u16(),
+                            "error": msg,
+                        })
+                    );
+                    failures.push(msg);
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "approval reader self-test for node {node:?} ({}): {e}",
+                        parsed.as_str()
+                    );
+                    self.record_self_test_failure(node).await;
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "approval_reader_self_test_degraded",
+                            "node": node,
+                            "error": msg,
+                        })
+                    );
+                    failures.push(msg);
+                }
+            }
+        }
+
+        if !failures.is_empty() && healthy_readers == 0 {
+            // If a mirror is configured, allow startup in degraded mode (metrics + warning already logged).
+            // If no mirror and zero healthy readers, report the first failure.
+            if self.mirror.is_none() {
+                return Err(failures.join("; "));
             }
         }
         Ok(())
@@ -382,6 +436,19 @@ impl ApprovalFailover {
                 let n = guard[key];
                 out.push_str(&format!(
                     "agent_approval_failover_total{{node={node:?},reason={reason:?}}} {n}\n"
+                ));
+            }
+        }
+        let st_guard = self.self_test_failures.lock().await;
+        if !st_guard.is_empty() {
+            out.push_str("# HELP agent_approval_reader_self_test_failures_total Approval reader startup self-test probe failures by node.\n");
+            out.push_str("# TYPE agent_approval_reader_self_test_failures_total counter\n");
+            let mut st_nodes: Vec<&String> = st_guard.keys().collect();
+            st_nodes.sort();
+            for node in st_nodes {
+                let n = st_guard[node];
+                out.push_str(&format!(
+                    "agent_approval_reader_self_test_failures_total{{node={node:?}}} {n}\n"
                 ));
             }
         }

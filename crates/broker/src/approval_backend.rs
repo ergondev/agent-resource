@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,8 +30,15 @@ pub const DEFAULT_CALLBACK_CACHE_CAPACITY: usize = 2048;
 pub const MIN_OWNER_DENY_RETENTION: usize = 1000;
 /// Default maximum number of cached `Declined` decisions in `CallbackDecisionCache`.
 pub const DEFAULT_OWNER_DENY_CACHE_CAPACITY: usize = 1024;
-/// Default TTL for cached callback decisions in `CallbackDecisionCache` (30 minutes).
+/// Default maximum number of cached `Declined` decisions retained per thread before
+/// per-thread eviction kicks in, preventing a single noisy thread from evicting
+/// another thread's declines.
+pub const DEFAULT_MAX_DENIES_PER_THREAD: usize = 64;
+/// Default TTL for cached non-decline (`Approved`) callback decisions (30 minutes).
 pub const DEFAULT_CALLBACK_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Default retention TTL for cached `Declined` owner decisions (7 days, matching
+/// `THREAD_GRANT_WINDOW` so an owner decline outlives any grant it revokes).
+pub const DEFAULT_OWNER_DENY_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Default maximum number of tracked callback replay tokens.
 pub const DEFAULT_CALLBACK_REPLAY_CAPACITY: usize = 4096;
 /// Default maximum number of stored submitted approval requests.
@@ -443,14 +451,14 @@ impl HttpApprovalBackend {
     async fn read_bearer_token(&self) -> Result<Option<String>, ApprovalBackendError> {
         if let Some(ref path) = self.token_file {
             let raw = tokio::fs::read_to_string(path).await.map_err(|e| {
-                ApprovalBackendError::Http(format!(
+                ApprovalBackendError::Unconfigured(format!(
                     "read approval backend token {}: {e}",
                     path.display()
                 ))
             })?;
             let trimmed = raw.trim().to_string();
             if trimmed.is_empty() {
-                return Err(ApprovalBackendError::Http(format!(
+                return Err(ApprovalBackendError::Unconfigured(format!(
                     "approval backend token file {} is empty",
                     path.display()
                 )));
@@ -714,21 +722,52 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
     }
 
     async fn self_test(&self) -> Result<(), ApprovalBackendError> {
-        let url = format!("{}/healthz", self.base_url);
-        let builder = self.apply_auth(self.http.get(&url)).await?;
+        // Local credential check always fails fast (missing/unreadable/empty token file).
+        let _ = self.read_bearer_token().await?;
+
+        let health_url = format!("{}/healthz", self.base_url);
+        let builder = self.apply_auth(self.http.get(&health_url)).await?;
         let resp = builder
             .send()
             .await
-            .map_err(|e| ApprovalBackendError::Http(format!("GET {url}: {e}")))?;
+            .map_err(|e| ApprovalBackendError::Http(format!("GET {health_url}: {e}")))?;
         let status = resp.status();
         let bytes = self.read_bounded_body(resp).await?;
-        if !status.is_success() {
+        if status.is_success() {
+            return Ok(());
+        }
+        // Some compliant approval backends only implement the documented contract routes
+        // (`/v1/approvals/*`) and return 404 on `/healthz`. Probe `/v1/approvals/lineage`
+        // as a fallback before failing.
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let mut lineage_url =
+                url::Url::parse(&format!("{}/v1/approvals/lineage", self.base_url))
+                    .map_err(|e| ApprovalBackendError::Http(format!("invalid base url: {e}")))?;
+            lineage_url
+                .query_pairs_mut()
+                .append_pair("threads", "self-test")
+                .append_pair("since", &Utc::now().to_rfc3339())
+                .append_pair("deny_only", "true");
+            let l_url = lineage_url.to_string();
+            let l_builder = self.apply_auth(self.http.get(&l_url)).await?;
+            let l_resp = l_builder
+                .send()
+                .await
+                .map_err(|e| ApprovalBackendError::Http(format!("GET {l_url}: {e}")))?;
+            let l_status = l_resp.status();
+            let l_bytes = self.read_bounded_body(l_resp).await?;
+            if l_status.is_success() {
+                return Ok(());
+            }
             return Err(ApprovalBackendError::Rejected {
-                status: status.as_u16(),
-                message: String::from_utf8_lossy(&bytes).into_owned(),
+                status: l_status.as_u16(),
+                message: String::from_utf8_lossy(&l_bytes).into_owned(),
             });
         }
-        Ok(())
+        Err(ApprovalBackendError::Rejected {
+            status: status.as_u16(),
+            message: String::from_utf8_lossy(&bytes).into_owned(),
+        })
     }
 }
 
@@ -751,14 +790,19 @@ struct CachedCallbackEntry {
 
 /// Bounded in-memory cache of decisions received via `POST /v1/approvals/callback`.
 ///
-/// Enforces monotonic `decided_at`, terminal/final declines, entry expiry, and a dedicated
+/// Enforces monotonic `decided_at`, terminal/final declines, entry expiry, a dedicated
 /// partition for `Declined` decisions retaining at least [`MIN_OWNER_DENY_RETENTION`] (1,000)
-/// cards so high approval volume can never evict owner declines.
+/// cards with a dedicated [`DEFAULT_OWNER_DENY_TTL`] (7-day) retention window and per-thread
+/// fairness so neither high approval volume nor a noisy sibling thread can evict another
+/// thread's owner decline.
 #[derive(Debug, Clone)]
 pub struct CallbackDecisionCache {
     capacity: usize,
     deny_capacity: usize,
+    max_denies_per_thread: Option<usize>,
     ttl: Duration,
+    deny_ttl: Duration,
+    deny_evictions_total: Arc<AtomicU64>,
     inner: Arc<Mutex<CallbackCacheInner>>,
 }
 
@@ -781,7 +825,10 @@ impl CallbackDecisionCache {
         Self {
             capacity: capacity.max(1),
             deny_capacity: DEFAULT_OWNER_DENY_CACHE_CAPACITY.max(MIN_OWNER_DENY_RETENTION),
+            max_denies_per_thread: None,
             ttl: DEFAULT_CALLBACK_CACHE_TTL,
+            deny_ttl: DEFAULT_OWNER_DENY_TTL,
+            deny_evictions_total: Arc::new(AtomicU64::new(0)),
             inner: Arc::new(Mutex::new(CallbackCacheInner::default())),
         }
     }
@@ -793,9 +840,29 @@ impl CallbackDecisionCache {
         self
     }
 
+    /// Configures an optional hard maximum number of declines retained per thread before
+    /// per-thread eviction drops the oldest decline from that same thread.
+    pub fn with_max_denies_per_thread(mut self, max_per_thread: usize) -> Self {
+        self.max_denies_per_thread = Some(max_per_thread.max(1));
+        self
+    }
+
+    /// Configures the TTL for cached `Approved` callback decisions.
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
         self
+    }
+
+    /// Configures the dedicated retention TTL for cached `Declined` owner decisions.
+    pub fn with_deny_ttl(mut self, deny_ttl: Duration) -> Self {
+        self.deny_ttl = deny_ttl;
+        self
+    }
+
+    /// Returns the cumulative number of `Declined` entries evicted due to capacity or
+    /// per-thread fairness limits.
+    pub fn deny_evictions_total(&self) -> u64 {
+        self.deny_evictions_total.load(Ordering::Relaxed)
     }
 
     fn prune_expired(st: &mut CallbackCacheInner, now: DateTime<Utc>) {
@@ -804,6 +871,92 @@ impl CallbackDecisionCache {
             .retain(|id| st.approvals_map.contains_key(id));
         st.denies_map.retain(|_, entry| entry.expires_at > now);
         st.denies_order.retain(|id| st.denies_map.contains_key(id));
+    }
+
+    fn evict_decline_if_needed(
+        &self,
+        st: &mut CallbackCacheInner,
+        incoming_thread: Option<&str>,
+        now: DateTime<Utc>,
+    ) {
+        // 1. Optional hard per-thread cap: prevent a single noisy thread from consuming the pool.
+        if let (Some(tid), Some(max_per_thread)) = (incoming_thread, self.max_denies_per_thread) {
+            let mut thread_count = st
+                .denies_map
+                .values()
+                .filter(|e| e.decision.thread_id.as_deref() == Some(tid))
+                .count();
+            while thread_count >= max_per_thread {
+                let victim_pos = st.denies_order.iter().position(|id| {
+                    st.denies_map
+                        .get(id)
+                        .and_then(|e| e.decision.thread_id.as_deref())
+                        == Some(tid)
+                });
+                let Some(pos) = victim_pos else {
+                    break;
+                };
+                if let Some(evicted_id) = st.denies_order.remove(pos) {
+                    st.denies_map.remove(&evicted_id);
+                    thread_count -= 1;
+                    let total = self.deny_evictions_total.fetch_add(1, Ordering::Relaxed) + 1;
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "ts": now.to_rfc3339(),
+                            "level": "warn",
+                            "event": "owner_deny_evicted",
+                            "reason": "per_thread_cap",
+                            "approval_id": evicted_id,
+                            "thread_id": tid,
+                            "deny_evictions_total": total,
+                        })
+                    );
+                }
+            }
+        }
+
+        // 2. Global capacity cap: evict the oldest decline from the thread with the most
+        // declines (breaking ties by oldest insertion order) so one noisy thread cannot
+        // evict another thread's sole decline.
+        while st.denies_order.len() >= self.deny_capacity {
+            let mut counts: HashMap<Option<&str>, usize> = HashMap::new();
+            for entry in st.denies_map.values() {
+                *counts
+                    .entry(entry.decision.thread_id.as_deref())
+                    .or_insert(0) += 1;
+            }
+            let max_count = counts.values().copied().max().unwrap_or(0);
+            let victim_pos = st.denies_order.iter().position(|id| {
+                let tid = st
+                    .denies_map
+                    .get(id)
+                    .and_then(|e| e.decision.thread_id.as_deref());
+                counts.get(&tid).copied().unwrap_or(0) == max_count
+            });
+            let pos = victim_pos.unwrap_or(0);
+            if let Some(evicted_id) = st.denies_order.remove(pos) {
+                let evicted_tid = st
+                    .denies_map
+                    .remove(&evicted_id)
+                    .and_then(|e| e.decision.thread_id);
+                let total = self.deny_evictions_total.fetch_add(1, Ordering::Relaxed) + 1;
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ts": now.to_rfc3339(),
+                        "level": "warn",
+                        "event": "owner_deny_evicted",
+                        "reason": "global_capacity",
+                        "approval_id": evicted_id,
+                        "thread_id": evicted_tid,
+                        "deny_evictions_total": total,
+                    })
+                );
+            } else {
+                break;
+            }
+        }
     }
 
     pub async fn insert(
@@ -821,14 +974,18 @@ impl CallbackDecisionCache {
         if !is_valid_approval_id(&decision.approval_id) {
             return Err(CallbackCacheError::InvalidApprovalId);
         }
-        let ttl_delta = TimeDelta::from_std(self.ttl).unwrap_or_else(|_| TimeDelta::minutes(30));
+        let is_decline = decision.decision == DecisionStatus::Declined;
+        let ttl_delta = if is_decline {
+            TimeDelta::from_std(self.deny_ttl).unwrap_or_else(|_| TimeDelta::days(7))
+        } else {
+            TimeDelta::from_std(self.ttl).unwrap_or_else(|_| TimeDelta::minutes(30))
+        };
         let expires_at = now + ttl_delta;
 
         let mut st = self.inner.lock().await;
         Self::prune_expired(&mut st, now);
 
         let id = decision.approval_id.clone();
-        let is_decline = decision.decision == DecisionStatus::Declined;
 
         if let Some(existing) = st.denies_map.get(&id) {
             if !is_decline {
@@ -854,11 +1011,8 @@ impl CallbackDecisionCache {
             if is_decline {
                 st.approvals_map.remove(&id);
                 st.approvals_order.retain(|k| k != &id);
-                while st.denies_order.len() >= self.deny_capacity {
-                    if let Some(oldest) = st.denies_order.pop_front() {
-                        st.denies_map.remove(&oldest);
-                    }
-                }
+                let tid = decision.thread_id.clone();
+                self.evict_decline_if_needed(&mut st, tid.as_deref(), now);
                 st.denies_order.push_back(id.clone());
                 st.denies_map.insert(
                     id,
@@ -880,11 +1034,8 @@ impl CallbackDecisionCache {
         }
 
         if is_decline {
-            while st.denies_order.len() >= self.deny_capacity {
-                if let Some(oldest) = st.denies_order.pop_front() {
-                    st.denies_map.remove(&oldest);
-                }
-            }
+            let tid = decision.thread_id.clone();
+            self.evict_decline_if_needed(&mut st, tid.as_deref(), now);
             st.denies_order.push_back(id.clone());
             st.denies_map.insert(
                 id,
@@ -1440,7 +1591,9 @@ mod tests {
 
     #[tokio::test]
     async fn callback_cache_rejects_stale_updates_makes_declines_final_and_expires() {
-        let cache = CallbackDecisionCache::new(16).with_ttl(Duration::from_secs(60));
+        let cache = CallbackDecisionCache::new(16)
+            .with_ttl(Duration::from_secs(60))
+            .with_deny_ttl(Duration::from_secs(60));
         let now = Utc::now();
         let mk = |status: DecisionStatus, at: DateTime<Utc>| StructuredApprovalDecision {
             schema_version: APPROVAL_CONTRACT_VERSION,
@@ -1919,5 +2072,125 @@ mod tests {
         healthy.store(true, std::sync::atomic::Ordering::SeqCst);
         std::fs::remove_file(&tok_path).unwrap();
         assert!(backend.self_test().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn http_approval_backend_self_test_falls_back_to_lineage_on_healthz_404() {
+        let app = Router::new().route(
+            "/v1/approvals/lineage",
+            get(|| async { axum::Json(serde_json::json!({ "decisions": [] })) }),
+        );
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let backend = HttpApprovalBackend::new(format!("http://{addr}"), None).unwrap();
+        assert!(
+            backend.self_test().await.is_ok(),
+            "404 on /healthz must fall back to documented /v1/approvals/lineage route"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_cache_declines_survive_past_30m_while_approvals_expire() {
+        let cache = CallbackDecisionCache::default();
+        let t0 = Utc::now();
+
+        let decline = StructuredApprovalDecision {
+            schema_version: APPROVAL_CONTRACT_VERSION,
+            approval_id: "appr-decline-7d".to_string(),
+            request_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+                .to_string(),
+            decision: DecisionStatus::Declined,
+            decided_by: "owner-1".to_string(),
+            actor_kind: DecisionActorKind::Owner,
+            decided_at: t0,
+            settled: true,
+            granted: ApprovedParameters::default(),
+            reason: Some("revoked".to_string()),
+            action: Some(ApprovalActionKind::PodRaise),
+            thread_id: Some("thread-victim".to_string()),
+        };
+        let approval = StructuredApprovalDecision {
+            approval_id: "appr-allow-30m".to_string(),
+            decision: DecisionStatus::Approved,
+            ..decline.clone()
+        };
+        cache.insert_at(decline, t0).await.unwrap();
+        cache.insert_at(approval, t0).await.unwrap();
+
+        let t_31m = t0 + TimeDelta::minutes(31);
+        assert!(
+            cache.get_at("appr-allow-30m", t_31m).await.is_none(),
+            "Approved entry should expire after 30m"
+        );
+        assert!(
+            cache.get_at("appr-decline-7d", t_31m).await.is_some(),
+            "Declined entry must survive past 30m"
+        );
+
+        let t_6d = t0 + TimeDelta::days(6);
+        assert!(
+            cache.get_at("appr-decline-7d", t_6d).await.is_some(),
+            "Declined entry must survive across 7-day grant window"
+        );
+        let t_8d = t0 + TimeDelta::days(8);
+        assert!(
+            cache.get_at("appr-decline-7d", t_8d).await.is_none(),
+            "Declined entry should expire after 7d deny TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_cache_cross_thread_fairness_protects_victim_decline() {
+        let cache = CallbackDecisionCache::default();
+        let now = Utc::now();
+
+        let victim = StructuredApprovalDecision {
+            schema_version: APPROVAL_CONTRACT_VERSION,
+            approval_id: "appr-victim-deny".to_string(),
+            request_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000002"
+                .to_string(),
+            decision: DecisionStatus::Declined,
+            decided_by: "owner-1".to_string(),
+            actor_kind: DecisionActorKind::Owner,
+            decided_at: now,
+            settled: true,
+            granted: ApprovedParameters::default(),
+            reason: None,
+            action: Some(ApprovalActionKind::PodRaise),
+            thread_id: Some("thread-victim".to_string()),
+        };
+        cache.insert_at(victim, now).await.unwrap();
+
+        // Flood with 1,200 declines from a noisy sibling thread.
+        for i in 0..1_200usize {
+            let noisy = StructuredApprovalDecision {
+                schema_version: APPROVAL_CONTRACT_VERSION,
+                approval_id: format!("appr-noisy-{i:04}"),
+                request_hash: format!("sha256:b{i:063x}"),
+                decision: DecisionStatus::Declined,
+                decided_by: "owner-1".to_string(),
+                actor_kind: DecisionActorKind::Owner,
+                decided_at: now + TimeDelta::milliseconds(i as i64 + 1),
+                settled: true,
+                granted: ApprovedParameters::default(),
+                reason: None,
+                action: Some(ApprovalActionKind::PodRaise),
+                thread_id: Some("thread-noisy".to_string()),
+            };
+            cache.insert_at(noisy, now).await.unwrap();
+        }
+
+        assert!(
+            cache.get_at("appr-victim-deny", now).await.is_some(),
+            "noisy sibling thread must never evict victim thread's decline"
+        );
+        assert!(
+            cache.deny_evictions_total() > 0,
+            "eviction counter must increment when declines are evicted"
+        );
     }
 }

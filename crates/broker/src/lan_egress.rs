@@ -1057,7 +1057,10 @@ impl LanEgressBroker {
 
     /// Sweeps expired `agent-egress-grant-*` NetworkPolicies and grants whose owning pod no longer
     /// exists (or has terminated). Updates active grant gauge and sweep counters.
-    pub async fn sweep(&self, now: DateTime<Utc>) -> Result<usize, String> {
+    ///
+    /// Returns `(deleted, errors)` so callers (such as the periodic expiry reaper) can count
+    /// failed NetworkPolicy deletions and pod-list failures in their own error metrics.
+    pub async fn sweep_report(&self, now: DateTime<Utc>) -> Result<(usize, usize), String> {
         let items = match self.list_managed(None).await {
             Ok(items) => items,
             Err(e) => {
@@ -1066,6 +1069,8 @@ impl LanEgressBroker {
                 return Err(format!("list managed networkpolicies: {e}"));
             }
         };
+
+        let mut errors = 0usize;
 
         // List live non-terminal pods in the configured namespace to detect orphaned grants.
         // If pod listing fails, still sweep expired grants, but do not delete non-expired grants.
@@ -1092,6 +1097,7 @@ impl LanEgressBroker {
                     .collect(),
             ),
             Err(_) => {
+                errors += 1;
                 let mut m = self.metrics.lock().await;
                 m.sweep_errors += 1;
                 None
@@ -1140,6 +1146,7 @@ impl LanEgressBroker {
                     }
                     Err(e) if e.is_status(404) => {}
                     Err(_) => {
+                        errors += 1;
                         let mut m = self.metrics.lock().await;
                         m.sweep_errors += 1;
                     }
@@ -1153,7 +1160,13 @@ impl LanEgressBroker {
             let mut m = self.metrics.lock().await;
             m.active_grants = active;
         }
-        Ok(deleted)
+        Ok((deleted, errors))
+    }
+
+    /// Sweeps expired `agent-egress-grant-*` NetworkPolicies and grants whose owning pod no longer
+    /// exists (or has terminated), returning the count of deleted NetworkPolicies.
+    pub async fn sweep(&self, now: DateTime<Utc>) -> Result<usize, String> {
+        self.sweep_report(now).await.map(|(deleted, _)| deleted)
     }
 
     pub async fn render_metrics(&self) -> String {

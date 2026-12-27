@@ -39,8 +39,8 @@ use crate::raise::{
     HOST_MAX_CPU_QUOTA_PCT, HostRaiseRequest, apply_host_raise, plan_host_raise_with_current,
 };
 use crate::{
-    DEFAULT_GRACEFUL_DRAIN_TIMEOUT, parse_env_bool, parse_env_duration, serve_with_graceful_drain,
-    validate_http_url, wait_for_shutdown,
+    DEFAULT_DRAIN_GRACE_PERIOD, DEFAULT_GRACEFUL_DRAIN_TIMEOUT, parse_env_bool, parse_env_duration,
+    serve_with_graceful_drain_and_grace, validate_http_url_with_loopback, wait_for_shutdown,
 };
 
 const HOST_AGENT_MAX_BODY: usize = 64 << 10;
@@ -127,6 +127,7 @@ pub struct HostAgentConfig {
     pub approval_self_test_required: bool,
     pub ledger_path: PathBuf,
     pub drain_timeout: Duration,
+    pub drain_grace_period: Duration,
 }
 
 impl HostAgentConfig {
@@ -162,10 +163,11 @@ impl HostAgentConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            Some(raw) => Some(validate_http_url(
+            Some(raw) => Some(validate_http_url_with_loopback(
                 &raw,
                 "APPROVAL_BACKEND_URL",
                 approval_backend_allow_insecure_http,
+                true,
             )?),
             None => None,
         };
@@ -180,6 +182,10 @@ impl HostAgentConfig {
         let drain_timeout = match get("DRAIN_TIMEOUT") {
             Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_TIMEOUT")?,
             _ => DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        };
+        let drain_grace_period = match get("DRAIN_GRACE_PERIOD") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_GRACE_PERIOD")?,
+            _ => DEFAULT_DRAIN_GRACE_PERIOD,
         };
         let ledger_path = get("AGENT_RESOURCE_HOST_LEDGER_PATH")
             .map(|s| s.trim().to_string())
@@ -211,6 +217,7 @@ impl HostAgentConfig {
             approval_self_test_required,
             ledger_path,
             drain_timeout,
+            drain_grace_period,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -826,9 +833,16 @@ pub async fn run_host_agent_with_config(cfg: HostAgentConfig) -> Result<(), Stri
         drain_flag.store(true, Ordering::SeqCst);
         let _ = tx_signal.send(true);
     });
-    let res = serve_with_graceful_drain(listener, app, draining, shutdown_rx, cfg.drain_timeout)
-        .await
-        .map_err(|e| format!("serve host agent: {e}"));
+    let res = serve_with_graceful_drain_and_grace(
+        listener,
+        app,
+        draining,
+        shutdown_rx,
+        cfg.drain_grace_period,
+        cfg.drain_timeout,
+    )
+    .await
+    .map_err(|e| format!("serve host agent: {e}"));
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(cfg.drain_timeout, sweep_handle).await;
     res
@@ -1419,6 +1433,40 @@ mod tests {
         assert_eq!(
             replay.json::<serde_json::Value>().await.unwrap()["code"],
             "approval_spent"
+        );
+    }
+
+    #[test]
+    fn host_agent_config_accepts_loopback_http_and_rejects_non_loopback() {
+        let env_map = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let cfg = HostAgentConfig::from_env(env_map(&[("APPROVAL_BACKEND_URL", url)]))
+                .unwrap_or_else(|e| panic!("loopback URL {url} must succeed: {e}"));
+            assert_eq!(cfg.approval_backend_url.as_deref(), Some(url));
+        }
+        let err = HostAgentConfig::from_env(env_map(&[(
+            "APPROVAL_BACKEND_URL",
+            "http://svc:hunter2@approvals.example.com:8080",
+        )]))
+        .expect_err("non-loopback HTTP without opt-in must fail");
+        assert!(
+            !err.contains("hunter2") && !err.contains("svc"),
+            "error message must redact embedded credentials: {err}"
         );
     }
 }

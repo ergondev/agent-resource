@@ -654,20 +654,46 @@ pub fn reader_metrics_router(metrics: ApprovalMetrics, draining: Arc<AtomicBool>
     )
 }
 
-/// Serves an axum `Router` over mTLS, attaching peer leaf cert DER as `PeerCertDer` extension.
+/// Serves an axum `Router` over mTLS, attaching peer leaf cert DER as `PeerCertDer` extension,
+/// and draining active connections up to [`DEFAULT_GRACEFUL_DRAIN_TIMEOUT`] on shutdown.
 pub async fn serve_mtls(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     app: Router,
     draining: Arc<AtomicBool>,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
+    serve_mtls_with_drain_timeout(
+        listener,
+        acceptor,
+        app,
+        draining,
+        shutdown,
+        DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
+/// Serves an axum `Router` over mTLS, attaching peer leaf cert DER as `PeerCertDer` extension,
+/// and draining active connections bounded by `drain_timeout` on shutdown.
+pub async fn serve_mtls_with_drain_timeout(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: Router,
+    draining: Arc<AtomicBool>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    drain_timeout: Duration,
+) -> Result<(), String> {
+    let (conn_shutdown_tx, conn_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut connections: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                draining.store(true, Ordering::Relaxed);
+                draining.store(true, Ordering::SeqCst);
+                let _ = conn_shutdown_tx.send(true);
                 break;
             }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, _addr) = match accepted {
                     Ok(pair) => pair,
@@ -675,7 +701,8 @@ pub async fn serve_mtls(
                 };
                 let acceptor = acceptor.clone();
                 let app = app.clone();
-                tokio::spawn(async move {
+                let mut conn_shutdown = conn_shutdown_rx.clone();
+                connections.spawn(async move {
                     let tls_stream = match acceptor.accept(stream).await {
                         Ok(s) => s,
                         Err(_) => return,
@@ -697,12 +724,26 @@ pub async fn serve_mtls(
                         }
                     });
                     let io = TokioIo::new(tls_stream);
-                    let _ = HyperBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, TowerToHyperService::new(svc))
-                        .await;
+                    let builder = HyperBuilder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection(io, TowerToHyperService::new(svc));
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = &mut conn => {}
+                        _ = async { let _ = conn_shutdown.wait_for(|v| *v).await; } => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
                 });
             }
         }
+    }
+    if !connections.is_empty() {
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        connections.abort_all();
     }
     Ok(())
 }
@@ -848,7 +889,8 @@ pub async fn run_approval_reader_with_extensions(
         let listener = TcpListener::bind(cfg.listen_addr)
             .await
             .map_err(|e| e.to_string())?;
-        serve_mtls(listener, acceptor, guarded, draining, rx).await
+        serve_mtls_with_drain_timeout(listener, acceptor, guarded, draining, rx, cfg.drain_timeout)
+            .await
     } else {
         let api = KubeApi::in_cluster().map_err(|e| e.to_string())?;
         let metrics = ApprovalMetrics::new();

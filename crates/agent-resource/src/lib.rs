@@ -36,8 +36,16 @@ use crate::server::run_host_agent;
 /// Default bounded graceful drain timeout for HTTP and Unix-socket servers on `SIGTERM`/`SIGINT`.
 pub const DEFAULT_GRACEFUL_DRAIN_TIMEOUT: Duration = DEFAULT_UNIX_DRAIN_TIMEOUT;
 
+/// Default pre-stop / readiness-propagation grace window during which `/readyz` returns `503`
+/// while the listener continues accepting probe connections before closing the listener.
+pub const DEFAULT_DRAIN_GRACE_PERIOD: Duration = Duration::from_millis(500);
+
 /// Default periodic expiry-reap interval for broker background grant sweeping.
 pub const DEFAULT_EXPIRY_REAP_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Maximum allowed periodic expiry-reap interval (1 hour) so misconfigured huge intervals
+/// cannot disable background grant revocation or panic `tokio::time::interval`.
+pub const MAX_EXPIRY_REAP_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Fail-fast boolean parser for environment variables.
 ///
@@ -102,25 +110,81 @@ pub fn parse_env_duration(raw: &str, var_name: &str) -> Result<Duration, String>
     Ok(dur)
 }
 
-/// Fail-fast HTTP(S) URL validator for environment variables.
-pub fn validate_http_url(raw: &str, var_name: &str, allow_http: bool) -> Result<String, String> {
+/// Returns `true` if `url` targets a loopback host (`localhost`, `127.0.0.0/8`, or `::1`).
+pub fn is_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Redacts embedded userinfo (`user:pass@`) from a URL string for safe error/log messages.
+pub fn redact_url_for_error(raw: &str) -> String {
     let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        return parsed.to_string();
+    }
+    // Fallback for unparseable URLs: strip any `<scheme>://<userinfo>@` prefix.
+    if let Some(scheme_end) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_end];
+        let rest = &trimmed[scheme_end + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!("{scheme}://<redacted>@{}", &rest[at_pos + 1..]);
+        }
+        return format!("{scheme}://{authority}");
+    }
+    "<invalid-url>".to_string()
+}
+
+/// Fail-fast HTTP(S) URL validator for environment variables.
+///
+/// Accepts `https://` unconditionally, and `http://` when `allow_http` is `true` or
+/// `allow_loopback_http` is `true` and the host is a loopback address (`127.0.0.1`,
+/// `localhost`, `[::1]`). Error messages redact any embedded userinfo credentials.
+pub fn validate_http_url_with_loopback(
+    raw: &str,
+    var_name: &str,
+    allow_http: bool,
+    allow_loopback_http: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let redacted = redact_url_for_error(trimmed);
     let parsed = url::Url::parse(trimmed)
-        .map_err(|e| format!("invalid URL for {var_name} {trimmed:?}: {e}"))?;
+        .map_err(|e| format!("invalid URL for {var_name} ({redacted}): {e}"))?;
     let scheme = parsed.scheme();
-    let scheme_ok = scheme == "https" || (allow_http && scheme == "http");
+    let loopback_ok = allow_loopback_http && is_loopback_url(&parsed);
+    let scheme_ok = scheme == "https" || ((allow_http || loopback_ok) && scheme == "http");
     if !scheme_ok {
         return Err(format!(
-            "invalid URL scheme for {var_name} {trimmed:?}: expected {}",
-            if allow_http { "http or https" } else { "https" }
+            "invalid URL scheme for {var_name} ({redacted}): expected {}",
+            if allow_http {
+                "http or https"
+            } else if allow_loopback_http {
+                "https (or http on loopback)"
+            } else {
+                "https"
+            }
         ));
     }
     if parsed.host_str().is_none() {
         return Err(format!(
-            "invalid URL for {var_name} {trimmed:?}: missing host"
+            "invalid URL for {var_name} ({redacted}): missing host"
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Fail-fast HTTP(S) URL validator for environment variables.
+pub fn validate_http_url(raw: &str, var_name: &str, allow_http: bool) -> Result<String, String> {
+    validate_http_url_with_loopback(raw, var_name, allow_http, false)
 }
 
 /// Waits until `rx` observes `true` (or its sender closes), returning `()` so it is `Send`
@@ -129,16 +193,39 @@ pub async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
 }
 
-/// Serves an Axum `Router` with immediate readiness flip and bounded graceful drain.
+/// Serves an Axum `Router` with immediate readiness flip, a readiness-propagation grace window
+/// ([`DEFAULT_DRAIN_GRACE_PERIOD`]), and bounded graceful drain.
 ///
 /// When `shutdown_rx` becomes `true`, `draining` is flipped to `true` (`Ordering::SeqCst`)
-/// immediately so `/readyz` returns `503 Service Unavailable`, `axum::serve` stops accepting
-/// new connections, and in-flight requests are given up to `drain_timeout` to complete cleanly.
+/// immediately so `/readyz` actively returns `503 Service Unavailable` to new probes during the
+/// grace window while load balancers drain endpoints; then `axum::serve` stops accepting new
+/// connections and gives in-flight requests up to `drain_timeout` to complete cleanly.
 pub async fn serve_with_graceful_drain(
     listener: TcpListener,
     app: Router,
     draining: Arc<AtomicBool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> Result<(), String> {
+    serve_with_graceful_drain_and_grace(
+        listener,
+        app,
+        draining,
+        shutdown_rx,
+        DEFAULT_DRAIN_GRACE_PERIOD,
+        drain_timeout,
+    )
+    .await
+}
+
+/// Serves an Axum `Router` with immediate readiness flip, a configurable pre-stop /
+/// readiness-propagation grace period (`drain_grace_period`), and bounded graceful drain.
+pub async fn serve_with_graceful_drain_and_grace(
+    listener: TcpListener,
+    app: Router,
+    draining: Arc<AtomicBool>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_grace_period: Duration,
     drain_timeout: Duration,
 ) -> Result<(), String> {
     let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
@@ -159,12 +246,23 @@ pub async fn serve_with_graceful_drain(
         }
         _ = wait_for_shutdown(&mut shutdown_rx) => {
             draining.store(true, Ordering::SeqCst);
-            let _ = graceful_tx.send(());
             true
         }
     };
 
     if shutdown_triggered {
+        // Keep accepting connections (including fresh `/readyz` probes, which now return 503)
+        // during the readiness-propagation grace window before stopping the accept loop.
+        if !drain_grace_period.is_zero() {
+            let grace = tokio::time::sleep(drain_grace_period);
+            tokio::select! {
+                res = &mut srv => {
+                    return res.map_err(|e| format!("serve drain error: {e}"));
+                }
+                _ = grace => {}
+            }
+        }
+        let _ = graceful_tx.send(());
         match tokio::time::timeout(drain_timeout, srv).await {
             Ok(res) => res.map_err(|e| format!("serve drain error: {e}"))?,
             Err(_) => {

@@ -478,7 +478,8 @@ pub struct McpAclRule {
     pub targets: Vec<String>,
 }
 
-fn is_integer_or_hex_ip(s: &str) -> bool {
+fn is_integer_or_hex_ip(raw: &str) -> bool {
+    let s = raw.strip_suffix('.').unwrap_or(raw);
     if s.is_empty() {
         return false;
     }
@@ -491,7 +492,26 @@ fn is_integer_or_hex_ip(s: &str) -> bool {
     false
 }
 
-fn is_malformed_dotted_ipv4(s: &str) -> bool {
+fn is_numeric_hex_or_x_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'x' || b == b'X')
+}
+
+fn is_malformed_dotted_ipv4(raw: &str) -> bool {
+    let s = raw.strip_suffix('.').unwrap_or(raw);
     if !s.contains('.') || s.parse::<Ipv4Addr>().is_ok() {
         return false;
     }
@@ -499,6 +519,9 @@ fn is_malformed_dotted_ipv4(s: &str) -> bool {
         return true;
     }
     let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() >= 2 && parts.iter().all(|p| is_numeric_hex_or_x_label(p)) {
+        return true;
+    }
     if parts.len() == 4 {
         // Reject IPv4-like patterns such as "10.0.0.x" where the first 3 dotted labels
         // are numeric octets.
@@ -506,15 +529,6 @@ fn is_malformed_dotted_ipv4(s: &str) -> bool {
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
         {
-            return true;
-        }
-        // Reject 4-part dotted entries composed only of digits and 'x'/'X'
-        // (e.g. "10.0.x.x", "10.x.x.x").
-        if parts.iter().all(|p| {
-            !p.is_empty()
-                && p.bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'x' || b == b'X')
-        }) {
             return true;
         }
     }
@@ -2441,6 +2455,14 @@ mod tests {
             "10.x.x.x",
             "10.X.0.X",
             "db-read/10.0.x.x",
+            "0x0a.0.0.5",
+            "0x0a.0x00.0x00.0x05",
+            "0xa.5",
+            "10.x",
+            "10.0.x",
+            "0x0a000005.",
+            "db-read/0x0a.0.0.5",
+            "db-read/0x0a000005.",
         ] {
             let deny = McpAclRule {
                 id: Some("bad-deny".to_string()),
