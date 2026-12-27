@@ -110,13 +110,17 @@ pub enum XfsMountError {
 pub trait MountTableInspector: Send + Sync {
     fn read_mounts(&self) -> Result<Vec<MountInfoEntry>, XfsMountError>;
 
-    /// Reads the host mount table, failing closed if a malformed or non-UTF-8 entry
-    /// matches `expected_mm`.
+    /// Reads the host mount table entries matching `expected_mm`, failing closed if a malformed
+    /// or non-UTF-8 entry matches `expected_mm`.
     fn read_mounts_for_device(
         &self,
-        _expected_mm: (u32, u32),
+        expected_mm: (u32, u32),
     ) -> Result<Vec<MountInfoEntry>, XfsMountError> {
-        self.read_mounts()
+        let mounts = self.read_mounts()?;
+        Ok(mounts
+            .into_iter()
+            .filter(|m| m.major_minor == expected_mm)
+            .collect())
     }
 
     fn find_mount(&self, mount_point: &str) -> Result<Option<MountInfoEntry>, XfsMountError> {
@@ -126,17 +130,6 @@ pub trait MountTableInspector: Send + Sync {
             .into_iter()
             .rev()
             .find(|m| normalize_absolute_path(&m.mount_point) == target))
-    }
-
-    fn read_mounts_for_device(
-        &self,
-        major_minor: (u32, u32),
-    ) -> Result<Vec<MountInfoEntry>, XfsMountError> {
-        let mounts = self.read_mounts()?;
-        Ok(mounts
-            .into_iter()
-            .filter(|m| m.major_minor == major_minor)
-            .collect())
     }
 }
 
@@ -380,7 +373,12 @@ impl MountTableInspector for ProcMountInfoInspector {
             path: self.path.clone(),
             detail: e.to_string(),
         })?;
-        Self::parse_mountinfo_bytes_for_target_or_device(&content, None, Some(expected_mm))
+        let mounts =
+            Self::parse_mountinfo_bytes_for_target_or_device(&content, None, Some(expected_mm))?;
+        Ok(mounts
+            .into_iter()
+            .filter(|m| m.major_minor == expected_mm)
+            .collect())
     }
 
     fn find_mount(&self, mount_point: &str) -> Result<Option<MountInfoEntry>, XfsMountError> {
