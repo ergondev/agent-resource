@@ -34,11 +34,11 @@
     },
     "Identifier": {
       "title": "Identifier",
-      "description": "Strict ASCII identifier matching ^[A-Za-z0-9._-]{1,128}$ with no trailing newline.",
+      "description": "Strict ASCII identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ with no leading dot/punctuation or trailing newline.",
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^[A-Za-z0-9._-]{1,128}$",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
       "not": {
         "pattern": "[^A-Za-z0-9._-]"
       }

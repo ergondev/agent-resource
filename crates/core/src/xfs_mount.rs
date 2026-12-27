@@ -503,7 +503,7 @@ pub fn reject_symlink_components(path: &Path) -> Result<(), XfsMountError> {
 /// Opens `path` as a directory by walking each component from `/` with
 /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
 #[cfg(unix)]
-fn open_dir_nofollow(path: &Path) -> Result<fs::File, XfsMountError> {
+pub(crate) fn open_dir_nofollow(path: &Path) -> Result<fs::File, XfsMountError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -811,7 +811,7 @@ fn verify_xfs_mount_entry(
     Ok(())
 }
 
-fn resolve_command_binary(
+pub(crate) fn resolve_command_binary(
     override_path: Option<&Path>,
     candidates: &[&str],
 ) -> Result<PathBuf, String> {
@@ -839,11 +839,17 @@ fn resolve_command_binary(
 /// Maximum bytes captured from a child command's stdout/stderr pipe.
 const MAX_COMMAND_OUTPUT_BYTES: u64 = 1024 * 1024;
 
+/// Maximum grace window to poll `try_wait` after sending `SIGKILL` to a timed-out child.
+/// Bounds reaping so a child stuck in `TASK_UNINTERRUPTIBLE` (`D`-state) never hangs callers.
+const SIGKILL_REAP_GRACE: Duration = Duration::from_millis(500);
+
 pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, String), String> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -889,7 +895,15 @@ pub(crate) fn run_command_with_timeout(
             }
         }
         let _ = child.kill();
-        let _ = child.wait();
+        // Bounded reap: never call unbounded child.wait() because an unkillable D-state child
+        // would hang forever and block critical cleanup (e.g. filesystem unfreeze).
+        let reap_deadline = Instant::now() + SIGKILL_REAP_GRACE;
+        while Instant::now() < reap_deadline {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     };
 
     let start = Instant::now();
@@ -1317,7 +1331,7 @@ pub struct EphemeralScratchMarker {
     pub volatile_notice: String,
 }
 
-fn random_hex_nonce() -> Result<String, XfsMountError> {
+pub(crate) fn random_hex_nonce() -> Result<String, XfsMountError> {
     let mut bytes = [0u8; 16];
     let mut f = fs::File::open("/dev/urandom").map_err(|e| XfsMountError::Io {
         path: PathBuf::from("/dev/urandom"),

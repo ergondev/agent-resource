@@ -333,13 +333,15 @@ pub enum StorageMountValidationError {
     InvalidField { field: &'static str, detail: String },
 }
 
-/// Returns `true` iff `id` matches `^[A-Za-z0-9._-]{1,128}$`.
+/// Returns `true` iff `id` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
 pub fn is_valid_storage_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_STORAGE_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_STORAGE_ID_LEN
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.')
 }
 
 /// Returns `true` iff `name` matches ASCII-only `^[A-Za-z0-9._-]{1,128}$` (excluding `.` and `..`).
@@ -897,17 +899,6 @@ impl StorageMountManifestV1 {
             }
             seen_host_paths.push(norm_host);
             let norm_container = normalize_absolute_path(&mount.container_mount_path);
-            if mount.class != StorageMountClass::ScratchEphemeral
-                && (is_equal_or_under(&norm_container, &norm_scratch_container)
-                    || is_equal_or_under(&norm_scratch_container, &norm_container))
-            {
-                return Err(StorageMountValidationError::ScratchContractViolation {
-                    detail: format!(
-                        "non-ephemeral mount {:?} container_mount_path {:?} overlaps scratch mount_path {:?}",
-                        mount.id, norm_container, norm_scratch_container
-                    ),
-                });
-            }
             if seen_container_paths.iter().any(|existing| {
                 is_equal_or_under(&norm_container, existing)
                     || is_equal_or_under(existing, &norm_container)
@@ -915,6 +906,28 @@ impl StorageMountManifestV1 {
                 return Err(StorageMountValidationError::CollidingMountPath {
                     field: "container_mount_path",
                     path: norm_container,
+                });
+            }
+            if mount.class == StorageMountClass::ScratchEphemeral {
+                for target in &self.scratch.durable_targets {
+                    let norm_target = normalize_absolute_path(target);
+                    if is_equal_or_under(&norm_target, &norm_container) {
+                        return Err(StorageMountValidationError::ScratchContractViolation {
+                            detail: format!(
+                                "durable_targets entry {norm_target:?} must not be at or under scratch_ephemeral mount {:?} ({norm_container:?})",
+                                mount.id
+                            ),
+                        });
+                    }
+                }
+            } else if is_equal_or_under(&norm_container, &norm_scratch_container)
+                || is_equal_or_under(&norm_scratch_container, &norm_container)
+            {
+                return Err(StorageMountValidationError::ScratchContractViolation {
+                    detail: format!(
+                        "non-ephemeral mount {:?} container_mount_path {:?} overlaps scratch mount_path {:?}",
+                        mount.id, norm_container, norm_scratch_container
+                    ),
                 });
             }
             seen_container_paths.push(norm_container);
@@ -1623,6 +1636,78 @@ mod tests {
                     Err(StorageMountValidationError::ScratchContractViolation { .. })
                 ),
                 "expected rejection for durable_targets entry {bad_target:?}"
+            );
+        }
+
+        // L3: Also reject durable_targets at or under any additional ScratchEphemeral mount.
+        let mut m = valid.clone();
+        m.mounts.push(HostXfsMountSpec {
+            id: "scratch-fast-nvme".to_string(),
+            device_path: "/dev/disk/by-id/nvme-fast-scratch".to_string(),
+            host_mount_path: "/var/lib/agent-resource/mounts/fast".to_string(),
+            container_mount_path: "/fast".to_string(),
+            class: StorageMountClass::ScratchEphemeral,
+            access: MountAccessMode::ReadWrite,
+            filesystem: MountFilesystem::Tmpfs,
+            mount_options: vec!["noatime".to_string(), "size=2g".to_string()],
+            ephemeral: true,
+            allow_live_snapshot: false,
+            allow_auto_repair: false,
+            project_quota_id: None,
+        });
+        for bad_target in ["/fast", "/fast/out"] {
+            m.scratch.durable_targets = vec![bad_target.to_string()];
+            assert!(
+                matches!(
+                    m.validate(&policy),
+                    Err(StorageMountValidationError::ScratchContractViolation { .. })
+                ),
+                "expected rejection for durable_targets entry {bad_target:?} under /fast ScratchEphemeral mount"
+            );
+        }
+    }
+
+    #[test]
+    fn m5_rejects_leading_dot_and_leading_punctuation_identifiers() {
+        for bad_id in [".", "..", ".hidden", "-leading", "_leading", ""] {
+            assert!(
+                !is_valid_storage_id(bad_id),
+                "expected is_valid_storage_id to reject {bad_id:?}"
+            );
+        }
+        for good_id in ["a", "0", "ws-main", "vol_1.2", "Snap01.v2"] {
+            assert!(
+                is_valid_storage_id(good_id),
+                "expected is_valid_storage_id to accept {good_id:?}"
+            );
+        }
+
+        let policy = HostMountPolicy::default();
+        for bad_vol in [".", "..", ".hidden"] {
+            let mut snap = sample_snapshot();
+            snap.volume_id = bad_vol.to_string();
+            assert!(matches!(
+                snap.validate(&policy),
+                Err(StorageMountValidationError::InvalidIdentifier {
+                    field: "volume_id",
+                    ..
+                })
+            ));
+        }
+
+        let schema: serde_json::Value =
+            serde_json::from_str(storage_mount_v1_schema_json()).expect("schema JSON must parse");
+        let validator = jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .expect("schema must compile as Draft 2020-12");
+
+        for bad_id in [".", "..", ".hidden", "-dash"] {
+            let mut doc = serde_json::to_value(sample_snapshot()).unwrap();
+            doc["volume_id"] = json!(bad_id);
+            assert!(
+                !validator.is_valid(&doc),
+                "expected schema to reject volume_id {bad_id:?}"
             );
         }
     }
