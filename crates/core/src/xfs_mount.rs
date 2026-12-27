@@ -843,10 +843,42 @@ const MAX_COMMAND_OUTPUT_BYTES: u64 = 1024 * 1024;
 /// Bounds reaping so a child stuck in `TASK_UNINTERRUPTIBLE` (`D`-state) never hangs callers.
 const SIGKILL_REAP_GRACE: Duration = Duration::from_millis(500);
 
+/// Captured output from a bounded child command execution.
+#[derive(Debug, Clone)]
+pub(crate) struct CommandRunOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Failure modes from [`run_command_with_timeout_captured`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommandRunError {
+    TimedOut(Duration),
+    Failed(String),
+}
+
+impl std::fmt::Display for CommandRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut(timeout) => write!(f, "command timed out after {}s", timeout.as_secs()),
+            Self::Failed(detail) => f.write_str(detail),
+        }
+    }
+}
+
 pub(crate) fn run_command_with_timeout(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, String), String> {
+    let out = run_command_with_timeout_captured(cmd, timeout).map_err(|e| e.to_string())?;
+    Ok((out.status, out.stderr))
+}
+
+pub(crate) fn run_command_with_timeout_captured(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<CommandRunOutput, CommandRunError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -863,7 +895,9 @@ pub(crate) fn run_command_with_timeout(
             });
         }
     }
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CommandRunError::Failed(e.to_string()))?;
     let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -916,7 +950,7 @@ pub(crate) fn run_command_with_timeout(
                     let drain_timeout = Duration::from_millis(250);
                     let _ = out_rx.recv_timeout(drain_timeout);
                     let _ = err_rx.recv_timeout(drain_timeout);
-                    return Err(format!("command timed out after {}s", timeout.as_secs()));
+                    return Err(CommandRunError::TimedOut(timeout));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -925,16 +959,21 @@ pub(crate) fn run_command_with_timeout(
                 let drain_timeout = Duration::from_millis(250);
                 let _ = out_rx.recv_timeout(drain_timeout);
                 let _ = err_rx.recv_timeout(drain_timeout);
-                return Err(e.to_string());
+                return Err(CommandRunError::Failed(e.to_string()));
             }
         }
     };
 
     let drain_timeout = Duration::from_millis(500);
-    let _ = out_rx.recv_timeout(drain_timeout);
+    let stdout_bytes = out_rx.recv_timeout(drain_timeout).unwrap_or_default();
     let stderr_bytes = err_rx.recv_timeout(drain_timeout).unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-    Ok((status, stderr))
+    Ok(CommandRunOutput {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Linux XFS mount driver invoking explicit absolute `mount`/`umount` binaries (zero shell).
