@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use agent_resource_core::resource_seal::{ResourceBudget, ResourceScope};
+use agent_resource_core::resource_seal::{
+    MAX_SCOPE_REASON_LEN, ResourceBudget, ResourceScope, validate_scope_text,
+};
 
 use crate::mcp_acl::{
     IpCidr, JsonStderrAuditSink, MAX_AUDIT_FIELD_LEN, McpAclDecision, McpAclPolicy, McpAuditEvent,
@@ -543,10 +545,19 @@ impl McpToolCall {
                     McpToolParseError::InvalidParams(format!("invalid scope for scope_seal: {e}"))
                 })?;
                 args.scope = parsed.path();
+                if args.sealed && args.ceiling.is_empty() {
+                    return Err(McpToolParseError::InvalidParams(
+                        "sealed scope_seal 'ceiling' must specify at least one dimension"
+                            .to_string(),
+                    ));
+                }
                 args.ceiling.validate().map_err(|e| {
                     McpToolParseError::InvalidParams(format!("invalid ceiling for scope_seal: {e}"))
                 })?;
                 args.reason = normalize_required_field("reason", args.reason)?;
+                validate_scope_text("reason", &args.reason, MAX_SCOPE_REASON_LEN).map_err(|e| {
+                    McpToolParseError::InvalidParams(format!("invalid reason for scope_seal: {e}"))
+                })?;
                 args.approval_id = normalize_optional_str(args.approval_id);
                 args.request_id = normalize_optional_str(args.request_id);
                 Ok(Self::ScopeSeal(args))
@@ -570,6 +581,11 @@ impl McpToolCall {
                     ))
                 })?;
                 args.reason = normalize_required_field("reason", args.reason)?;
+                validate_scope_text("reason", &args.reason, MAX_SCOPE_REASON_LEN).map_err(|e| {
+                    McpToolParseError::InvalidParams(format!(
+                        "invalid reason for scope_extend: {e}"
+                    ))
+                })?;
                 args.approval_id = normalize_optional_str(args.approval_id);
                 args.request_id = normalize_optional_str(args.request_id);
                 Ok(Self::ScopeExtend(args))
@@ -675,6 +691,7 @@ impl McpToolCall {
 pub struct McpCallContext {
     pub principal: McpPrincipal,
     bearer_token: Option<String>,
+    acl: Option<Arc<McpAclPolicy>>,
 }
 
 impl fmt::Debug for McpCallContext {
@@ -685,6 +702,7 @@ impl fmt::Debug for McpCallContext {
                 "bearer_token",
                 &self.bearer_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("has_acl", &self.acl.is_some())
             .finish()
     }
 }
@@ -694,11 +712,21 @@ impl McpCallContext {
         Self {
             principal,
             bearer_token,
+            acl: None,
         }
+    }
+
+    pub fn with_acl(mut self, acl: Arc<McpAclPolicy>) -> Self {
+        self.acl = Some(acl);
+        self
     }
 
     pub fn bearer_token(&self) -> Option<&str> {
         self.bearer_token.as_deref()
+    }
+
+    pub fn acl(&self) -> Option<&McpAclPolicy> {
+        self.acl.as_deref()
     }
 }
 
@@ -1687,7 +1715,7 @@ async fn authenticate_and_rate_limit(
     } else {
         None
     };
-    Ok(McpCallContext::new(principal, bearer_token))
+    Ok(McpCallContext::new(principal, bearer_token).with_acl(st.acl.clone()))
 }
 
 async fn handle_mcp_post(

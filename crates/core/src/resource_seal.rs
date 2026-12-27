@@ -25,8 +25,22 @@ pub const DEFAULT_MIN_FREE_INODES_RATIO: f64 = 0.10;
 pub const DEFAULT_MIN_FREE_CPU_RATIO: f64 = 0.15;
 /// Default maximum single automatic storage step increase (20 GiB).
 pub const DEFAULT_AUTO_RAISE_MAX_STORAGE_STEP_BYTES: u64 = 20 << 30;
+/// Default maximum single automatic inode step increase.
+pub const DEFAULT_AUTO_RAISE_MAX_INODES_STEP: u64 = 100_000;
 /// Default maximum single automatic CPU step increase (4000 millicores = 4 cores).
 pub const DEFAULT_AUTO_RAISE_MAX_CPU_STEP_MILLI: u64 = 4_000;
+/// Default maximum single automatic swap step increase (4 GiB).
+pub const DEFAULT_AUTO_RAISE_MAX_SWAP_STEP_BYTES: u64 = 4 << 30;
+/// Default maximum single automatic I/O read/write bandwidth step increase (100 MiB/s).
+pub const DEFAULT_AUTO_RAISE_MAX_IO_BPS_STEP: u64 = 100 << 20;
+/// Default maximum single automatic I/O read/write IOPS step increase.
+pub const DEFAULT_AUTO_RAISE_MAX_IO_IOPS_STEP: u64 = 2_000;
+/// Minimum permitted `cpu_milli` value (10m = 1000us quota per 100ms period in cgroup v2).
+pub const MIN_CPU_MILLI: u64 = 10;
+/// Maximum length for seal/extension reason strings.
+pub const MAX_SCOPE_REASON_LEN: usize = 512;
+/// Maximum length for `sealed_by` actor strings.
+pub const MAX_SCOPE_ACTOR_LEN: usize = 256;
 
 /// Hierarchical execution scope for multi-dimensional resource budgeting and sealing.
 ///
@@ -84,8 +98,21 @@ fn validate_scope_ident(field: &str, value: &str) -> Result<(), ResourceSealErro
             detail: format!("exceeds maximum length of {MAX_SCOPE_IDENT_LEN}"),
         });
     }
-    if !value
-        .bytes()
+    if value == "." || value == ".." {
+        return Err(ResourceSealError::InvalidScope {
+            field: field.to_string(),
+            detail: "path traversal segments '.' and '..' are forbidden".to_string(),
+        });
+    }
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(ResourceSealError::InvalidScope {
+            field: field.to_string(),
+            detail: "must start with an ASCII alphanumeric character [A-Za-z0-9]".to_string(),
+        });
+    }
+    if !bytes
+        .iter()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(ResourceSealError::InvalidScope {
@@ -94,6 +121,34 @@ fn validate_scope_ident(field: &str, value: &str) -> Result<(), ResourceSealErro
         });
     }
     Ok(())
+}
+
+/// Validates a free-text scope reason or actor string (non-empty, length-capped, no control chars).
+pub fn validate_scope_text(
+    field: &str,
+    value: &str,
+    max_len: usize,
+) -> Result<String, ResourceSealError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ResourceSealError::InvalidBudget {
+            field: field.to_string(),
+            detail: "must not be empty".to_string(),
+        });
+    }
+    if trimmed.len() > max_len {
+        return Err(ResourceSealError::InvalidBudget {
+            field: field.to_string(),
+            detail: format!("exceeds maximum length of {max_len}"),
+        });
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ResourceSealError::InvalidBudget {
+            field: field.to_string(),
+            detail: "must not contain control characters".to_string(),
+        });
+    }
+    Ok(trimmed.to_string())
 }
 
 impl ResourceScope {
@@ -290,6 +345,76 @@ pub struct PressureCap {
 }
 
 impl PressureCap {
+    pub fn is_empty(&self) -> bool {
+        self.some_avg10.is_none()
+            && self.some_avg60.is_none()
+            && self.some_avg300.is_none()
+            && self.full_avg10.is_none()
+            && self.full_avg60.is_none()
+            && self.full_avg300.is_none()
+    }
+
+    pub fn merged_with(&self, requested: &Self) -> Self {
+        Self {
+            some_avg10: requested.some_avg10.or(self.some_avg10),
+            some_avg60: requested.some_avg60.or(self.some_avg60),
+            some_avg300: requested.some_avg300.or(self.some_avg300),
+            full_avg10: requested.full_avg10.or(self.full_avg10),
+            full_avg60: requested.full_avg60.or(self.full_avg60),
+            full_avg300: requested.full_avg300.or(self.full_avg300),
+        }
+    }
+
+    pub fn inherit_missing_from(&self, fallback: &Self) -> Self {
+        Self {
+            some_avg10: self.some_avg10.or(fallback.some_avg10),
+            some_avg60: self.some_avg60.or(fallback.some_avg60),
+            some_avg300: self.some_avg300.or(fallback.some_avg300),
+            full_avg10: self.full_avg10.or(fallback.full_avg10),
+            full_avg60: self.full_avg60.or(fallback.full_avg60),
+            full_avg300: self.full_avg300.or(fallback.full_avg300),
+        }
+    }
+
+    pub fn tighter_of(&self, other: &Self) -> Self {
+        let min_opt = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        Self {
+            some_avg10: min_opt(self.some_avg10, other.some_avg10),
+            some_avg60: min_opt(self.some_avg60, other.some_avg60),
+            some_avg300: min_opt(self.some_avg300, other.some_avg300),
+            full_avg10: min_opt(self.full_avg10, other.full_avg10),
+            full_avg60: min_opt(self.full_avg60, other.full_avg60),
+            full_avg300: min_opt(self.full_avg300, other.full_avg300),
+        }
+    }
+
+    pub fn relaxed_or_removed_vs(&self, previous: &Self, prefix: &str) -> Option<String> {
+        for (name, prev, cur) in [
+            ("some_avg10", previous.some_avg10, self.some_avg10),
+            ("some_avg60", previous.some_avg60, self.some_avg60),
+            ("some_avg300", previous.some_avg300, self.some_avg300),
+            ("full_avg10", previous.full_avg10, self.full_avg10),
+            ("full_avg60", previous.full_avg60, self.full_avg60),
+            ("full_avg300", previous.full_avg300, self.full_avg300),
+        ] {
+            if let Some(p) = prev {
+                match cur {
+                    None => return Some(format!("{prefix}.{name} removed (was {p:.2}%)")),
+                    Some(c) if c > p => {
+                        return Some(format!("{prefix}.{name} relaxed from {p:.2}% to {c:.2}%"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
     pub fn validate(&self, prefix: &str) -> Result<(), ResourceSealError> {
         for (name, val) in [
             ("some_avg10", self.some_avg10),
@@ -418,6 +543,77 @@ impl PressureThresholds {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.cpu.as_ref().is_none_or(PressureCap::is_empty)
+            && self.memory.as_ref().is_none_or(PressureCap::is_empty)
+            && self.io.as_ref().is_none_or(PressureCap::is_empty)
+    }
+
+    pub fn merged_with(&self, requested: &Self) -> Self {
+        let merge_opt = |a: Option<PressureCap>, b: Option<PressureCap>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.merged_with(&y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        Self {
+            cpu: merge_opt(self.cpu, requested.cpu),
+            memory: merge_opt(self.memory, requested.memory),
+            io: merge_opt(self.io, requested.io),
+        }
+    }
+
+    pub fn inherit_missing_from(&self, fallback: &Self) -> Self {
+        let inherit_opt = |a: Option<PressureCap>, b: Option<PressureCap>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.inherit_missing_from(&y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        Self {
+            cpu: inherit_opt(self.cpu, fallback.cpu),
+            memory: inherit_opt(self.memory, fallback.memory),
+            io: inherit_opt(self.io, fallback.io),
+        }
+    }
+
+    pub fn tighter_of(&self, other: &Self) -> Self {
+        let tight_opt = |a: Option<PressureCap>, b: Option<PressureCap>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.tighter_of(&y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        Self {
+            cpu: tight_opt(self.cpu, other.cpu),
+            memory: tight_opt(self.memory, other.memory),
+            io: tight_opt(self.io, other.io),
+        }
+    }
+
+    pub fn relaxed_or_removed_vs(&self, previous: &Self) -> Option<String> {
+        for (name, prev, cur) in [
+            ("pressure.cpu", previous.cpu, self.cpu),
+            ("pressure.memory", previous.memory, self.memory),
+            ("pressure.io", previous.io, self.io),
+        ] {
+            if let Some(p) = prev {
+                if p.is_empty() {
+                    continue;
+                }
+                match cur {
+                    None => return Some(format!("{name} removed")),
+                    Some(c) => {
+                        if let Some(detail) = c.relaxed_or_removed_vs(&p, name) {
+                            return Some(detail);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn validate(&self) -> Result<(), ResourceSealError> {
         if let Some(ref cpu) = self.cpu {
             cpu.validate("pressure.cpu")?;
@@ -505,15 +701,20 @@ impl ResourceBudget {
             && self.io_write_bps.is_none()
             && self.io_read_iops.is_none()
             && self.io_write_iops.is_none()
-            && self.pressure.is_none()
+            && self
+                .pressure
+                .as_ref()
+                .is_none_or(PressureThresholds::is_empty)
     }
 
     /// Validates internal invariants across all configured dimensions.
     pub fn validate(&self) -> Result<(), ResourceSealError> {
-        if let Some(0) = self.cpu_milli {
+        if let Some(milli) = self.cpu_milli
+            && milli < MIN_CPU_MILLI
+        {
             return Err(ResourceSealError::InvalidBudget {
                 field: "cpu_milli".to_string(),
-                detail: "must be greater than zero".to_string(),
+                detail: format!("must be at least {MIN_CPU_MILLI} millicores, got {milli}"),
             });
         }
         if let Some(w) = self.cpu_weight
@@ -566,7 +767,16 @@ impl ResourceBudget {
     }
 
     /// Merges a partial requested budget onto `self`, keeping existing values for `None` fields.
+    ///
+    /// `pressure` is merged field-by-field so supplying a partial or empty `PressureThresholds`
+    /// never strips existing pressure caps.
     pub fn merged_with(&self, requested: &Self) -> Self {
+        let pressure = match (&self.pressure, &requested.pressure) {
+            (Some(base), Some(req)) => Some(base.merged_with(req)),
+            (Some(base), None) => Some(*base),
+            (None, Some(req)) => Some(*req),
+            (None, None) => None,
+        };
         Self {
             cpu_milli: requested.cpu_milli.or(self.cpu_milli),
             cpu_weight: requested.cpu_weight.or(self.cpu_weight),
@@ -579,8 +789,183 @@ impl ResourceBudget {
             io_write_bps: requested.io_write_bps.or(self.io_write_bps),
             io_read_iops: requested.io_read_iops.or(self.io_read_iops),
             io_write_iops: requested.io_write_iops.or(self.io_write_iops),
-            pressure: requested.pressure.or(self.pressure),
+            pressure,
         }
+    }
+
+    /// Combines two ceilings by taking the tightest (`min`) limit on every dimension.
+    pub fn tighter_of(&self, other: &Self) -> Self {
+        let min_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        let pressure = match (&self.pressure, &other.pressure) {
+            (Some(a), Some(b)) => Some(a.tighter_of(b)),
+            (Some(a), None) => Some(*a),
+            (None, Some(b)) => Some(*b),
+            (None, None) => None,
+        };
+        let mut out = Self {
+            cpu_milli: min_u64(self.cpu_milli, other.cpu_milli),
+            cpu_weight: min_u64(self.cpu_weight, other.cpu_weight),
+            memory_high_bytes: min_u64(self.memory_high_bytes, other.memory_high_bytes),
+            memory_max_bytes: min_u64(self.memory_max_bytes, other.memory_max_bytes),
+            swap_max_bytes: min_u64(self.swap_max_bytes, other.swap_max_bytes),
+            storage_bytes: min_u64(self.storage_bytes, other.storage_bytes),
+            storage_inodes: min_u64(self.storage_inodes, other.storage_inodes),
+            io_read_bps: min_u64(self.io_read_bps, other.io_read_bps),
+            io_write_bps: min_u64(self.io_write_bps, other.io_write_bps),
+            io_read_iops: min_u64(self.io_read_iops, other.io_read_iops),
+            io_write_iops: min_u64(self.io_write_iops, other.io_write_iops),
+            pressure,
+        };
+        if let (Some(high), Some(max)) = (out.memory_high_bytes, out.memory_max_bytes)
+            && high > max
+        {
+            out.memory_high_bytes = Some(max);
+        }
+        out
+    }
+
+    /// Resolves an effective budget by inheriting the tightest value from `ceilings`
+    /// for every omitted (`None`) dimension (including field-by-field `pressure` caps).
+    pub fn resolve_effective(&self, ceilings: &[&Self]) -> Self {
+        let mut tight = Self::default();
+        for c in ceilings {
+            tight = tight.tighter_of(c);
+        }
+        let pressure = match (&self.pressure, &tight.pressure) {
+            (Some(s), Some(t)) => Some(s.inherit_missing_from(t)),
+            (Some(s), None) => Some(*s),
+            (None, Some(t)) => Some(*t),
+            (None, None) => None,
+        };
+        let mut out = Self {
+            cpu_milli: self.cpu_milli.or(tight.cpu_milli),
+            cpu_weight: self.cpu_weight.or(tight.cpu_weight),
+            memory_high_bytes: self.memory_high_bytes.or(tight.memory_high_bytes),
+            memory_max_bytes: self.memory_max_bytes.or(tight.memory_max_bytes),
+            swap_max_bytes: self.swap_max_bytes.or(tight.swap_max_bytes),
+            storage_bytes: self.storage_bytes.or(tight.storage_bytes),
+            storage_inodes: self.storage_inodes.or(tight.storage_inodes),
+            io_read_bps: self.io_read_bps.or(tight.io_read_bps),
+            io_write_bps: self.io_write_bps.or(tight.io_write_bps),
+            io_read_iops: self.io_read_iops.or(tight.io_read_iops),
+            io_write_iops: self.io_write_iops.or(tight.io_write_iops),
+            pressure,
+        };
+        if let (Some(high), Some(max)) = (out.memory_high_bytes, out.memory_max_bytes)
+            && high > max
+        {
+            out.memory_high_bytes = Some(max);
+        }
+        out
+    }
+
+    /// Clamps every configured dimension of `self` to stay within `ceiling` and inherits
+    /// any dimension present in `ceiling` that is omitted in `self`.
+    pub fn clamp_to_ceiling(&self, ceiling: &Self) -> Self {
+        self.tighter_of(ceiling)
+    }
+
+    /// Returns a description if `self` relaxes or removes any dimension that was set in `previous`.
+    pub fn relaxed_or_removed_vs(&self, previous: &Self) -> Option<String> {
+        for (name, prev, cur) in [
+            ("cpu_milli", previous.cpu_milli, self.cpu_milli),
+            ("cpu_weight", previous.cpu_weight, self.cpu_weight),
+            (
+                "memory_high_bytes",
+                previous.memory_high_bytes,
+                self.memory_high_bytes,
+            ),
+            (
+                "memory_max_bytes",
+                previous.memory_max_bytes,
+                self.memory_max_bytes,
+            ),
+            (
+                "swap_max_bytes",
+                previous.swap_max_bytes,
+                self.swap_max_bytes,
+            ),
+            ("storage_bytes", previous.storage_bytes, self.storage_bytes),
+            (
+                "storage_inodes",
+                previous.storage_inodes,
+                self.storage_inodes,
+            ),
+            ("io_read_bps", previous.io_read_bps, self.io_read_bps),
+            ("io_write_bps", previous.io_write_bps, self.io_write_bps),
+            ("io_read_iops", previous.io_read_iops, self.io_read_iops),
+            ("io_write_iops", previous.io_write_iops, self.io_write_iops),
+        ] {
+            if let Some(p) = prev {
+                match cur {
+                    None => return Some(format!("{name} removed (was {p})")),
+                    Some(c) if c > p => {
+                        return Some(format!("{name} raised from {p} to {c}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(ref prev_p) = previous.pressure
+            && !prev_p.is_empty()
+        {
+            match &self.pressure {
+                None => return Some("pressure removed".to_string()),
+                Some(cur_p) => {
+                    if let Some(detail) = cur_p.relaxed_or_removed_vs(prev_p) {
+                        return Some(detail);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Lists all dimension names currently configured in this budget.
+    pub fn configured_dimensions(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.cpu_milli.is_some() {
+            out.push("cpu_milli");
+        }
+        if self.cpu_weight.is_some() {
+            out.push("cpu_weight");
+        }
+        if self.memory_high_bytes.is_some() {
+            out.push("memory_high_bytes");
+        }
+        if self.memory_max_bytes.is_some() {
+            out.push("memory_max_bytes");
+        }
+        if self.swap_max_bytes.is_some() {
+            out.push("swap_max_bytes");
+        }
+        if self.storage_bytes.is_some() {
+            out.push("storage_bytes");
+        }
+        if self.storage_inodes.is_some() {
+            out.push("storage_inodes");
+        }
+        if self.io_read_bps.is_some() {
+            out.push("io_read_bps");
+        }
+        if self.io_write_bps.is_some() {
+            out.push("io_write_bps");
+        }
+        if self.io_read_iops.is_some() {
+            out.push("io_read_iops");
+        }
+        if self.io_write_iops.is_some() {
+            out.push("io_write_iops");
+        }
+        if self.pressure.as_ref().is_some_and(|p| !p.is_empty()) {
+            out.push("pressure");
+        }
+        out
     }
 }
 
@@ -626,6 +1011,42 @@ impl ResourceSeal {
             ceiling,
         }
     }
+
+    /// Validates the seal's ceiling and metadata. Rejects empty sealed ceilings (`sealed: true`
+    /// with no dimensions configured).
+    pub fn validate(&self) -> Result<(), ResourceSealError> {
+        self.ceiling.validate()?;
+        if self.sealed && self.ceiling.is_empty() {
+            return Err(ResourceSealError::InvalidBudget {
+                field: "ceiling".to_string(),
+                detail: "sealed ceiling must specify at least one resource dimension".to_string(),
+            });
+        }
+        if let Some(ref reason) = self.seal_reason {
+            validate_scope_text("seal_reason", reason, MAX_SCOPE_REASON_LEN)?;
+        }
+        if let Some(ref actor) = self.sealed_by {
+            validate_scope_text("sealed_by", actor, MAX_SCOPE_ACTOR_LEN)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a human-readable reason if replacing `existing` with `next` requires
+    /// explicit owner approval (unsealing, raising any ceiling dimension, or removing
+    /// any dimension from a sealed scope).
+    ///
+    /// Sealing an unsealed scope or tightening an existing seal returns `None`.
+    pub fn relaxation_reason(existing: &Self, next: &Self) -> Option<String> {
+        if !existing.sealed {
+            return None;
+        }
+        if !next.sealed {
+            return Some("unsealing a sealed scope requires owner approval".to_string());
+        }
+        next.ceiling
+            .relaxed_or_removed_vs(&existing.ceiling)
+            .map(|detail| format!("relaxing sealed ceiling ({detail}) requires owner approval"))
+    }
 }
 
 /// Live host resource snapshot extending memory/PSI with CPU, disk/SSD storage,
@@ -660,6 +1081,12 @@ pub struct HostResourceSnapshot {
 }
 
 impl HostResourceSnapshot {
+    /// Returns an explicitly unavailable snapshot (all capacities zero, all PSI flags false)
+    /// so headroom evaluation fails closed whenever telemetry is absent.
+    pub fn unavailable() -> Self {
+        Self::default()
+    }
+
     pub fn from_memory(memory: HostMemorySnapshot) -> Self {
         Self {
             memory,
@@ -717,12 +1144,12 @@ impl HostResourceSnapshot {
         let memory = HostMemorySnapshot::read_local()?;
         let mut snap = Self::from_memory(memory);
 
-        if let Some((some, full)) = parse_psi_file(Path::new("/proc/pressure/cpu")) {
+        if let Some((some, full)) = parse_psi_file(Path::new("/proc/pressure/cpu"), false) {
             snap.cpu_psi_some = some;
             snap.cpu_psi_full = full;
             snap.cpu_psi_available = true;
         }
-        if let Some((some, full)) = parse_psi_file(Path::new("/proc/pressure/io")) {
+        if let Some((some, full)) = parse_psi_file(Path::new("/proc/pressure/io"), true) {
             snap.io_psi_some = some;
             snap.io_psi_full = full;
             snap.io_psi_available = true;
@@ -736,23 +1163,44 @@ impl HostResourceSnapshot {
             snap.storage_available_inodes = avail_i;
         }
 
+        // Only populate CPU headroom when real load telemetry from `/proc/loadavg` is available;
+        // otherwise leave `cpu_total_milli = 0` so extension checks fail closed.
         let cores = std::thread::available_parallelism()
             .map(|n| n.get() as u64)
             .unwrap_or(0);
-        if cores > 0 {
-            snap.cpu_total_milli = cores.saturating_mul(1_000);
-            snap.cpu_available_milli = snap.cpu_total_milli;
+        if cores > 0
+            && let Some(load1) = read_loadavg_1m(Path::new("/proc/loadavg"))
+        {
+            let total_milli = cores.saturating_mul(1_000);
+            let used_milli = (load1 * 1_000.0).ceil().max(0.0) as u64;
+            snap.cpu_total_milli = total_milli;
+            snap.cpu_available_milli = total_milli.saturating_sub(used_milli);
         }
 
         Ok(snap)
     }
 }
 
-fn parse_psi_file(path: &Path) -> Option<(Pressure, Pressure)> {
+fn read_loadavg_1m(path: &Path) -> Option<f64> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let first = raw.split_whitespace().next()?;
+    let val: f64 = first.parse().ok()?;
+    if val.is_finite() && val >= 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn parse_psi_file(path: &Path, require_full: bool) -> Option<(Pressure, Pressure)> {
     let f = File::open(path).ok()?;
+    parse_psi_reader(BufReader::new(f), require_full)
+}
+
+pub fn parse_psi_reader<R: BufRead>(reader: R, require_full: bool) -> Option<(Pressure, Pressure)> {
     let mut some: Option<Pressure> = None;
     let mut full: Option<Pressure> = None;
-    for line_res in BufReader::new(f).lines() {
+    for line_res in reader.lines() {
         let line = line_res.ok()?;
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 3 {
@@ -802,9 +1250,13 @@ fn parse_psi_file(path: &Path) -> Option<(Pressure, Pressure)> {
             _ => return None,
         }
     }
-    // Note: `/proc/pressure/cpu` on older kernels may omit `full`; accept `some` alone for CPU.
     let s = some?;
-    Some((s, full.unwrap_or_default()))
+    let f = if require_full {
+        full?
+    } else {
+        full.unwrap_or_default()
+    };
+    Some((s, f))
 }
 
 #[cfg(unix)]
@@ -849,8 +1301,14 @@ pub struct ExtensionHeadroomPolicy {
     pub require_cpu_psi: bool,
     pub auto_raise_max_step_ratio: f64,
     pub auto_raise_max_memory_step_bytes: u64,
+    pub auto_raise_max_memory_high_step_bytes: u64,
+    pub auto_raise_max_swap_step_bytes: u64,
     pub auto_raise_max_storage_step_bytes: u64,
+    pub auto_raise_max_inodes_step: u64,
     pub auto_raise_max_cpu_step_milli: u64,
+    pub auto_raise_max_cpu_weight_step: u64,
+    pub auto_raise_max_io_bps_step: u64,
+    pub auto_raise_max_io_iops_step: u64,
 }
 
 impl Default for ExtensionHeadroomPolicy {
@@ -863,12 +1321,18 @@ impl Default for ExtensionHeadroomPolicy {
             min_free_cpu_ratio: DEFAULT_MIN_FREE_CPU_RATIO,
             pressure_thresholds: PressureThresholds::conservative_default(),
             require_memory_psi: true,
-            require_io_psi: false,
-            require_cpu_psi: false,
+            require_io_psi: true,
+            require_cpu_psi: true,
             auto_raise_max_step_ratio: DEFAULT_AUTO_RAISE_MAX_STEP_RATIO,
             auto_raise_max_memory_step_bytes: DEFAULT_AUTO_RAISE_MAX_STEP_BYTES,
+            auto_raise_max_memory_high_step_bytes: DEFAULT_AUTO_RAISE_MAX_STEP_BYTES,
+            auto_raise_max_swap_step_bytes: DEFAULT_AUTO_RAISE_MAX_SWAP_STEP_BYTES,
             auto_raise_max_storage_step_bytes: DEFAULT_AUTO_RAISE_MAX_STORAGE_STEP_BYTES,
+            auto_raise_max_inodes_step: DEFAULT_AUTO_RAISE_MAX_INODES_STEP,
             auto_raise_max_cpu_step_milli: DEFAULT_AUTO_RAISE_MAX_CPU_STEP_MILLI,
+            auto_raise_max_cpu_weight_step: 500,
+            auto_raise_max_io_bps_step: DEFAULT_AUTO_RAISE_MAX_IO_BPS_STEP,
+            auto_raise_max_io_iops_step: DEFAULT_AUTO_RAISE_MAX_IO_IOPS_STEP,
         }
     }
 }
@@ -1016,7 +1480,18 @@ pub fn validate_extension_against_seal_and_headroom(
         };
     }
 
-    let effective = current_budget.merged_with(requested_budget);
+    let merged = current_budget.merged_with(requested_budget);
+    let mut ancestor_ceilings: Vec<&ResourceBudget> = ancestor_seals
+        .iter()
+        .filter(|(_, s)| s.sealed)
+        .map(|(_, s)| &s.ceiling)
+        .collect();
+    if let Some(seal) = self_seal
+        && seal.sealed
+    {
+        ancestor_ceilings.push(&seal.ceiling);
+    }
+    let effective = merged.resolve_effective(&ancestor_ceilings);
     if let Err(e) = effective.validate() {
         return ExtensionEvaluation::Denied {
             code: "invalid_budget".to_string(),
@@ -1036,11 +1511,19 @@ pub fn validate_extension_against_seal_and_headroom(
         }
     }
 
-    // Compute positive deltas across dimensions.
+    // Compute positive deltas across ALL dimensions.
     let delta_mem = effective
         .memory_max_bytes
         .unwrap_or(0)
         .saturating_sub(current_budget.memory_max_bytes.unwrap_or(0));
+    let delta_mem_high = effective
+        .memory_high_bytes
+        .unwrap_or(0)
+        .saturating_sub(current_budget.memory_high_bytes.unwrap_or(0));
+    let delta_swap = effective
+        .swap_max_bytes
+        .unwrap_or(0)
+        .saturating_sub(current_budget.swap_max_bytes.unwrap_or(0));
     let delta_storage = effective
         .storage_bytes
         .unwrap_or(0)
@@ -1053,14 +1536,38 @@ pub fn validate_extension_against_seal_and_headroom(
         .cpu_milli
         .unwrap_or(0)
         .saturating_sub(current_budget.cpu_milli.unwrap_or(0));
-    let io_increasing = effective.io_read_bps.unwrap_or(0)
-        > current_budget.io_read_bps.unwrap_or(0)
-        || effective.io_write_bps.unwrap_or(0) > current_budget.io_write_bps.unwrap_or(0)
-        || effective.io_read_iops.unwrap_or(0) > current_budget.io_read_iops.unwrap_or(0)
-        || effective.io_write_iops.unwrap_or(0) > current_budget.io_write_iops.unwrap_or(0);
+    let delta_cpu_weight = effective
+        .cpu_weight
+        .unwrap_or(0)
+        .saturating_sub(current_budget.cpu_weight.unwrap_or(0));
+    let delta_io_read_bps = effective
+        .io_read_bps
+        .unwrap_or(0)
+        .saturating_sub(current_budget.io_read_bps.unwrap_or(0));
+    let delta_io_write_bps = effective
+        .io_write_bps
+        .unwrap_or(0)
+        .saturating_sub(current_budget.io_write_bps.unwrap_or(0));
+    let delta_io_read_iops = effective
+        .io_read_iops
+        .unwrap_or(0)
+        .saturating_sub(current_budget.io_read_iops.unwrap_or(0));
+    let delta_io_write_iops = effective
+        .io_write_iops
+        .unwrap_or(0)
+        .saturating_sub(current_budget.io_write_iops.unwrap_or(0));
+    let io_increasing = delta_io_read_bps > 0
+        || delta_io_write_bps > 0
+        || delta_io_read_iops > 0
+        || delta_io_write_iops > 0;
+    let pressure_relaxed = match (&current_budget.pressure, &effective.pressure) {
+        (Some(cur), Some(eff)) => eff.relaxed_or_removed_vs(cur),
+        (Some(cur), None) if !cur.is_empty() => Some("pressure caps removed".to_string()),
+        _ => None,
+    };
 
-    // 2. Live host headroom & PSI checks.
-    if delta_mem > 0 {
+    // 2. Live host headroom & PSI checks (strictly fail-closed when telemetry is missing).
+    if delta_mem > 0 || delta_mem_high > 0 || delta_swap > 0 {
         if host.memory.total_bytes == 0 {
             return ExtensionEvaluation::Denied {
                 code: "host_memory_unknown".to_string(),
@@ -1084,16 +1591,25 @@ pub fn validate_extension_against_seal_and_headroom(
                 ),
             };
         }
-        let projected = host.memory.available_ratio_after(delta_mem);
-        if projected < policy.min_free_memory_ratio {
+        let mem_delta_for_projection = delta_mem.max(delta_mem_high);
+        if mem_delta_for_projection > 0 {
+            let projected = host.memory.available_ratio_after(mem_delta_for_projection);
+            if projected < policy.min_free_memory_ratio {
+                return ExtensionEvaluation::Denied {
+                    code: "host_memory_headroom_insufficient".to_string(),
+                    reason: format!(
+                        "granting +{mem_delta_for_projection} B would drop host available RAM from {:.1}% to {:.1}% (below {:.1}% floor)",
+                        avail * 100.0,
+                        projected * 100.0,
+                        policy.min_free_memory_ratio * 100.0
+                    ),
+                };
+            }
+        }
+        if delta_swap > 0 && host.memory.swap_total_bytes == 0 {
             return ExtensionEvaluation::Denied {
-                code: "host_memory_headroom_insufficient".to_string(),
-                reason: format!(
-                    "granting +{delta_mem} B would drop host available RAM from {:.1}% to {:.1}% (below {:.1}% floor)",
-                    avail * 100.0,
-                    projected * 100.0,
-                    policy.min_free_memory_ratio * 100.0
-                ),
+                code: "host_swap_unknown".to_string(),
+                reason: "host swap telemetry unavailable; failing closed".to_string(),
             };
         }
         let swap_used = host.memory.swap_used_ratio();
@@ -1200,19 +1716,25 @@ pub fn validate_extension_against_seal_and_headroom(
         }
     }
 
-    if delta_cpu > 0 {
-        if host.cpu_total_milli > 0 {
-            let avail = host.cpu_available_ratio();
-            if avail < policy.min_free_cpu_ratio {
-                return ExtensionEvaluation::Denied {
-                    code: "host_cpu_pressure".to_string(),
-                    reason: format!(
-                        "host available CPU {:.1}% is below {:.1}% safety floor",
-                        avail * 100.0,
-                        policy.min_free_cpu_ratio * 100.0
-                    ),
-                };
-            }
+    if delta_cpu > 0 || delta_cpu_weight > 0 {
+        if host.cpu_total_milli == 0 {
+            return ExtensionEvaluation::Denied {
+                code: "host_cpu_unknown".to_string(),
+                reason: "host CPU telemetry unavailable; failing closed".to_string(),
+            };
+        }
+        let avail = host.cpu_available_ratio();
+        if avail < policy.min_free_cpu_ratio {
+            return ExtensionEvaluation::Denied {
+                code: "host_cpu_pressure".to_string(),
+                reason: format!(
+                    "host available CPU {:.1}% is below {:.1}% safety floor",
+                    avail * 100.0,
+                    policy.min_free_cpu_ratio * 100.0
+                ),
+            };
+        }
+        if delta_cpu > 0 {
             let projected = host.cpu_available_ratio_after(delta_cpu);
             if projected < policy.min_free_cpu_ratio {
                 return ExtensionEvaluation::Denied {
@@ -1259,7 +1781,7 @@ pub fn validate_extension_against_seal_and_headroom(
         };
     }
 
-    // 4. Check automatic step limits (require owner approval if exceeded).
+    // 4. Check automatic step limits across ALL dimensions (require owner approval if exceeded).
     if !owner_approved {
         if delta_mem > policy.auto_raise_max_memory_step_bytes
             || effective.memory_max_bytes.is_some_and(|m| {
@@ -1274,6 +1796,40 @@ pub fn validate_extension_against_seal_and_headroom(
                 code: "memory_step_exceeds_auto_limit".to_string(),
                 reason: format!(
                     "requested memory increase (+{delta_mem} B) exceeds automatic step policy"
+                ),
+                target_budget: effective,
+            };
+        }
+        if delta_mem_high > policy.auto_raise_max_memory_high_step_bytes
+            || effective.memory_high_bytes.is_some_and(|m| {
+                exceeds_step_ratio(
+                    current_budget.memory_high_bytes,
+                    m,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+        {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "memory_high_step_exceeds_auto_limit".to_string(),
+                reason: format!(
+                    "requested memory_high increase (+{delta_mem_high} B) exceeds automatic step policy"
+                ),
+                target_budget: effective,
+            };
+        }
+        if delta_swap > policy.auto_raise_max_swap_step_bytes
+            || effective.swap_max_bytes.is_some_and(|s| {
+                exceeds_step_ratio(
+                    current_budget.swap_max_bytes,
+                    s,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+        {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "swap_step_exceeds_auto_limit".to_string(),
+                reason: format!(
+                    "requested swap increase (+{delta_swap} B) exceeds automatic step policy"
                 ),
                 target_budget: effective,
             };
@@ -1295,6 +1851,23 @@ pub fn validate_extension_against_seal_and_headroom(
                 target_budget: effective,
             };
         }
+        if delta_inodes > policy.auto_raise_max_inodes_step
+            || effective.storage_inodes.is_some_and(|i| {
+                exceeds_step_ratio(
+                    current_budget.storage_inodes,
+                    i,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+        {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "inodes_step_exceeds_auto_limit".to_string(),
+                reason: format!(
+                    "requested storage_inodes increase (+{delta_inodes}) exceeds automatic step policy"
+                ),
+                target_budget: effective,
+            };
+        }
         if delta_cpu > policy.auto_raise_max_cpu_step_milli
             || effective.cpu_milli.is_some_and(|c| {
                 exceeds_step_ratio(
@@ -1308,6 +1881,79 @@ pub fn validate_extension_against_seal_and_headroom(
                 code: "cpu_step_exceeds_auto_limit".to_string(),
                 reason: format!(
                     "requested CPU increase (+{delta_cpu}m) exceeds automatic step policy"
+                ),
+                target_budget: effective,
+            };
+        }
+        if delta_cpu_weight > policy.auto_raise_max_cpu_weight_step
+            || effective.cpu_weight.is_some_and(|w| {
+                exceeds_step_ratio(
+                    current_budget.cpu_weight,
+                    w,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+        {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "cpu_weight_step_exceeds_auto_limit".to_string(),
+                reason: format!(
+                    "requested cpu_weight increase (+{delta_cpu_weight}) exceeds automatic step policy"
+                ),
+                target_budget: effective,
+            };
+        }
+        if delta_io_read_bps > policy.auto_raise_max_io_bps_step
+            || delta_io_write_bps > policy.auto_raise_max_io_bps_step
+            || effective.io_read_bps.is_some_and(|v| {
+                exceeds_step_ratio(
+                    current_budget.io_read_bps,
+                    v,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+            || effective.io_write_bps.is_some_and(|v| {
+                exceeds_step_ratio(
+                    current_budget.io_write_bps,
+                    v,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+        {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "io_bps_step_exceeds_auto_limit".to_string(),
+                reason: "requested I/O bandwidth increase exceeds automatic step policy"
+                    .to_string(),
+                target_budget: effective,
+            };
+        }
+        if delta_io_read_iops > policy.auto_raise_max_io_iops_step
+            || delta_io_write_iops > policy.auto_raise_max_io_iops_step
+            || effective.io_read_iops.is_some_and(|v| {
+                exceeds_step_ratio(
+                    current_budget.io_read_iops,
+                    v,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+            || effective.io_write_iops.is_some_and(|v| {
+                exceeds_step_ratio(
+                    current_budget.io_write_iops,
+                    v,
+                    policy.auto_raise_max_step_ratio,
+                )
+            })
+        {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "io_iops_step_exceeds_auto_limit".to_string(),
+                reason: "requested I/O IOPS increase exceeds automatic step policy".to_string(),
+                target_budget: effective,
+            };
+        }
+        if let Some(detail) = pressure_relaxed {
+            return ExtensionEvaluation::RequiresOwnerApproval {
+                code: "pressure_relaxation_requires_approval".to_string(),
+                reason: format!(
+                    "relaxing PSI pressure thresholds ({detail}) requires owner approval"
                 ),
                 target_budget: effective,
             };

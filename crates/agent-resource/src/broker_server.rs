@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -55,7 +55,8 @@ use agent_resource_broker::podraise::{
     verify_pod_raise_approval_with_lineage,
 };
 use agent_resource_broker::resource_seal::{
-    ResourceSealBroker, ScopeExtendRequest, ScopeStoreError,
+    DEFAULT_SCOPE_LIST_LIMIT, MAX_SCOPE_LIST_LIMIT, ResourceSealBroker, ScopeExtendRequest,
+    ScopeStoreError,
 };
 use agent_resource_broker::secret_gate::SecretGateClient;
 use agent_resource_broker::signer::{
@@ -68,9 +69,9 @@ use agent_resource_broker::ssh::{
 use agent_resource_broker::ssh_tee::ShadowTee;
 use agent_resource_broker::structured_approvals::{
     approval_required_response, build_access_grant_request, build_lan_egress_request,
-    build_pod_exec_request, build_pod_raise_request, build_ssh_extend_request,
-    build_ssh_lease_request, clamp_memory_to_live_headroom, duration_secs_to_minutes_floor,
-    verify_decision,
+    build_pod_exec_request, build_pod_raise_request, build_scope_extend_request,
+    build_scope_seal_request, build_ssh_extend_request, build_ssh_lease_request,
+    clamp_memory_to_live_headroom, duration_secs_to_minutes_floor, verify_decision,
 };
 use agent_resource_broker::telemetry::{PodTelemetry, TelemetrySink};
 use agent_resource_broker::thread_grants::{
@@ -82,9 +83,9 @@ use agent_resource_core::approval::{
     Answer, Policy as ApprovalPolicy, THREAD_GRANT_WINDOW, newest,
 };
 use agent_resource_core::approval_contract::{
-    APPROVAL_CONTRACT_VERSION, ApprovalActionKind, DecisionActorKind, DecisionStatus,
-    MAX_DECISION_FUTURE_SKEW_SECS, StructuredApprovalDecision, StructuredApprovalRequest,
-    ValidatedGrant, is_valid_approval_id,
+    APPROVAL_CONTRACT_VERSION, ApprovalActionKind, ApprovalSubject, DecisionActorKind,
+    DecisionStatus, MAX_DECISION_FUTURE_SKEW_SECS, StructuredApprovalDecision,
+    StructuredApprovalRequest, ValidatedGrant, is_valid_approval_id,
 };
 use agent_resource_core::kube::{KubeApi, extract_bearer};
 use agent_resource_core::memory_policy::{
@@ -92,7 +93,8 @@ use agent_resource_core::memory_policy::{
 };
 use agent_resource_core::parse_listen_addr;
 use agent_resource_core::resource_seal::{
-    ExtensionEvaluation, HostResourceSnapshot, ResourceBudget, ResourceScope, ResourceSeal,
+    ExtensionEvaluation, HostResourceSnapshot, MAX_SCOPE_REASON_LEN, ResourceBudget, ResourceScope,
+    ResourceSeal, validate_scope_text,
 };
 use agent_resource_core::t3state::parse_approval_readers;
 use agent_resource_core::units::parse_size;
@@ -250,6 +252,7 @@ pub fn broker_router_with_extensions(state: BrokerState, extra_routes: Option<Ro
         .route("/scopes/budget", post(handle_scopes_budget))
         .route("/scopes/seal", post(handle_scopes_seal))
         .route("/scopes/extend", post(handle_scopes_extend))
+        .route("/scopes/{*id}", get(handle_scopes_get))
         .layer(DefaultBodyLimit::max(BROKER_MAX_BODY_BYTES));
 
     if mount_secret_gate {
@@ -1886,7 +1889,7 @@ impl BrokerMcpExecutor {
 
     async fn exec_scope_status(
         &self,
-        _ctx: &McpCallContext,
+        ctx: &McpCallContext,
         args: ScopeStatusArgs,
     ) -> McpToolExecutionOutput {
         let prefix = match args.scope {
@@ -1896,11 +1899,50 @@ impl BrokerMcpExecutor {
             },
             None => None,
         };
+        let pod_ctx = if ctx.principal.trust_zone == TrustZone::InClusterPod {
+            let id = match self.require_verified_pod(ctx, None).await {
+                Ok(id) => id,
+                Err(out) => return *out,
+            };
+            let lineage = match resolve_caller_lineage(&self.state, &id.caller).await {
+                Ok(l) => l,
+                Err(e) => return api_error_to_mcp(e),
+            };
+            if let Some(ref p) = prefix
+                && let Err(e) = authorize_pod_for_scope(&id, &lineage, p, false)
+            {
+                return api_error_to_mcp(e);
+            }
+            Some((id, lineage))
+        } else {
+            None
+        };
         match self.state.resource_seals.list_scopes(prefix.as_ref()).await {
-            Ok(scopes) => McpToolExecutionOutput::ok(serde_json::json!({
-                "ok": true,
-                "scopes": scopes,
-            })),
+            Ok(scopes) => {
+                let filtered: Vec<_> = scopes
+                    .into_iter()
+                    .filter(|rec| {
+                        let path = rec.scope.path();
+                        if let Some(acl) = ctx.acl()
+                            && !acl
+                                .evaluate(&ctx.principal, "scope_status", Some(&path))
+                                .is_allow()
+                        {
+                            return false;
+                        }
+                        if let Some((ref id, ref lineage)) = pod_ctx
+                            && !pod_can_access_scope(id, lineage, &rec.scope, false)
+                        {
+                            return false;
+                        }
+                        true
+                    })
+                    .collect();
+                McpToolExecutionOutput::ok(serde_json::json!({
+                    "ok": true,
+                    "scopes": filtered,
+                }))
+            }
             Err(e) => scope_store_err_to_mcp(e),
         }
     }
@@ -1914,22 +1956,103 @@ impl BrokerMcpExecutor {
             Ok(s) => s,
             Err(e) => return McpToolExecutionOutput::err("invalid_scope", e.to_string()),
         };
+        if let Err(e) = validate_scope_text("reason", &args.reason, MAX_SCOPE_REASON_LEN) {
+            return McpToolExecutionOutput::err("invalid_request", e.to_string());
+        }
+        let subject = if ctx.principal.trust_zone == TrustZone::InClusterPod {
+            let id = match self.require_verified_pod(ctx, None).await {
+                Ok(id) => id,
+                Err(out) => return *out,
+            };
+            let lineage = match resolve_caller_lineage(&self.state, &id.caller).await {
+                Ok(l) => l,
+                Err(e) => return api_error_to_mcp(e),
+            };
+            if let Err(e) = authorize_pod_for_scope(&id, &lineage, &scope, true) {
+                return api_error_to_mcp(e);
+            }
+            scope_approval_subject_for_pod(&id.caller, &self.state.pods.namespace, lineage)
+        } else {
+            scope_approval_subject_for_mcp(&ctx.principal, &self.state.pods.namespace)
+        };
         let now = Utc::now();
         let actor = format!(
             "mcp:{}:{}:{}",
             ctx.principal.org, ctx.principal.workspace, ctx.principal.agent
         );
         let seal = if args.sealed {
-            ResourceSeal::sealed(args.ceiling, actor, args.reason, now)
+            ResourceSeal::sealed(args.ceiling, actor.clone(), args.reason.clone(), now)
         } else {
             ResourceSeal::unsealed(args.ceiling)
         };
-        match self.state.resource_seals.seal_scope(scope, seal, now).await {
+        if let Err(e) = seal.validate() {
+            return McpToolExecutionOutput::err("invalid_scope", e.to_string());
+        }
+
+        let existing_seal = match self.state.resource_seals.get_scope(&scope).await {
+            Ok(Some(rec)) => Some(rec.seal),
+            Ok(None) => None,
+            Err(e) => return scope_store_err_to_mcp(e),
+        };
+        let needs_approval = existing_seal
+            .as_ref()
+            .and_then(|cur| ResourceSeal::relaxation_reason(cur, &seal))
+            .is_some();
+
+        let (owner_approved, approved_id, claimed_id) = if needs_approval {
+            let cur = existing_seal.unwrap_or_default();
+            let approval_req = build_scope_seal_request(
+                subject.clone(),
+                &actor,
+                &scope,
+                &cur,
+                &seal,
+                &args.reason,
+                None,
+                now,
+                self.state.approval_window,
+            );
+            let grant = match self
+                .enforce_structured_approval(&approval_req, args.approval_id.as_deref(), now)
+                .await
+            {
+                Ok(g) => g,
+                Err(out) => return *out,
+            };
+            let claim_id = match claim_scope_approval(
+                &self.state,
+                "scope-seal",
+                &grant.approval_id,
+                &subject,
+                args.request_id.as_deref().unwrap_or(""),
+                now,
+            )
+            .await
+            {
+                Ok(cid) => cid,
+                Err(e) => return api_error_to_mcp(e),
+            };
+            (true, Some(grant.approval_id), Some(claim_id))
+        } else {
+            (false, None, None)
+        };
+
+        match self
+            .state
+            .resource_seals
+            .seal_scope_with_approval(scope, seal, owner_approved, approved_id, now)
+            .await
+        {
             Ok(record) => McpToolExecutionOutput::ok(serde_json::json!({
                 "ok": true,
                 "record": record,
             })),
-            Err(e) => scope_store_err_to_mcp(e),
+            Err(e) => {
+                if let Some(ref cid) = claimed_id {
+                    let _ = self.state.ledger.release(cid).await;
+                }
+                scope_store_err_to_mcp(e)
+            }
         }
     }
 
@@ -1942,64 +2065,149 @@ impl BrokerMcpExecutor {
             Ok(s) => s,
             Err(e) => return McpToolExecutionOutput::err("invalid_scope", e.to_string()),
         };
-        let node = match ctx.principal.trust_zone {
-            TrustZone::InClusterPod => self
-                .require_verified_pod(ctx, None)
-                .await
-                .map(|id| id.caller.node)
-                .unwrap_or_default(),
-            TrustZone::InternalService | TrustZone::ExternalAgent => String::new(),
+        if let Err(e) = validate_scope_text("reason", &args.reason, MAX_SCOPE_REASON_LEN) {
+            return McpToolExecutionOutput::err("invalid_request", e.to_string());
+        }
+        let (node, subject) = match ctx.principal.trust_zone {
+            TrustZone::InClusterPod => {
+                let id = match self.require_verified_pod(ctx, None).await {
+                    Ok(id) => id,
+                    Err(out) => return *out,
+                };
+                let lineage = match resolve_caller_lineage(&self.state, &id.caller).await {
+                    Ok(l) => l,
+                    Err(e) => return api_error_to_mcp(e),
+                };
+                if let Err(e) = authorize_pod_for_scope(&id, &lineage, &scope, true) {
+                    return api_error_to_mcp(e);
+                }
+                let subj =
+                    scope_approval_subject_for_pod(&id.caller, &self.state.pods.namespace, lineage);
+                (id.caller.node, subj)
+            }
+            TrustZone::InternalService | TrustZone::ExternalAgent => (
+                String::new(),
+                scope_approval_subject_for_mcp(&ctx.principal, &self.state.pods.namespace),
+            ),
         };
-        let host = (self.state.host_resource)(&node).unwrap_or_default();
+        let host =
+            (self.state.host_resource)(&node).unwrap_or_else(HostResourceSnapshot::unavailable);
         let now = Utc::now();
-        let owner_approved = args.approval_id.is_some()
-            && self.state.approval_backend.is_none()
-            && self.state.approval_callback_hmac_secret_file.is_none();
+        let actor = format!(
+            "mcp:{}:{}:{}",
+            ctx.principal.org, ctx.principal.workspace, ctx.principal.agent
+        );
 
-        match self
+        let initial = match self
             .state
             .resource_seals
             .extend_scope(
                 ScopeExtendRequest {
-                    scope,
-                    requested: args.requested,
-                    reason: args.reason,
-                    approval_id: args.approval_id,
-                    owner_approved,
+                    scope: scope.clone(),
+                    requested: args.requested.clone(),
+                    reason: args.reason.clone(),
+                    approval_id: None,
+                    owner_approved: false,
                 },
                 &host,
                 now,
             )
             .await
         {
-            Ok(outcome) => match outcome.evaluation {
-                ExtensionEvaluation::AutoGranted { .. } => {
-                    McpToolExecutionOutput::ok(serde_json::json!({
-                        "ok": true,
-                        "evaluation": outcome.evaluation,
-                        "record": outcome.record,
-                    }))
-                }
-                ExtensionEvaluation::RequiresOwnerApproval {
-                    ref code,
-                    ref reason,
-                    ..
-                } => McpToolExecutionOutput::approval_required(
+            Ok(outcome) => outcome,
+            Err(e) => return scope_store_err_to_mcp(e),
+        };
+
+        match initial.evaluation {
+            ExtensionEvaluation::AutoGranted { .. } => {
+                McpToolExecutionOutput::ok(serde_json::json!({
+                    "ok": true,
+                    "evaluation": initial.evaluation,
+                    "record": initial.record,
+                    "unenforced_dimensions": initial.unenforced_dimensions,
+                }))
+            }
+            ExtensionEvaluation::Denied { code, reason } => {
+                McpToolExecutionOutput::err(&code, reason)
+            }
+            ExtensionEvaluation::RequiresOwnerApproval { .. } => {
+                let current_budget = initial
+                    .record
+                    .as_ref()
+                    .map(|r| r.budget.clone())
+                    .unwrap_or_default();
+                let target_budget = current_budget.merged_with(&args.requested);
+                let approval_req = build_scope_extend_request(
+                    subject.clone(),
+                    &actor,
+                    &scope,
+                    &current_budget,
+                    &target_budget,
+                    &args.reason,
                     None,
-                    serde_json::json!({
-                        "ok": false,
-                        "code": code,
-                        "error": reason,
-                        "evaluation": outcome.evaluation,
-                        "record": outcome.record,
-                    }),
-                ),
-                ExtensionEvaluation::Denied {
-                    ref code,
-                    ref reason,
-                } => McpToolExecutionOutput::err(code, reason.clone()),
-            },
-            Err(e) => scope_store_err_to_mcp(e),
+                    now,
+                    self.state.approval_window,
+                );
+                let grant = match self
+                    .enforce_structured_approval(&approval_req, args.approval_id.as_deref(), now)
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(out) => return *out,
+                };
+                let claim_id = match claim_scope_approval(
+                    &self.state,
+                    "scope-extend",
+                    &grant.approval_id,
+                    &subject,
+                    args.request_id.as_deref().unwrap_or(""),
+                    now,
+                )
+                .await
+                {
+                    Ok(cid) => cid,
+                    Err(e) => return api_error_to_mcp(e),
+                };
+                match self
+                    .state
+                    .resource_seals
+                    .extend_scope(
+                        ScopeExtendRequest {
+                            scope,
+                            requested: args.requested,
+                            reason: args.reason,
+                            approval_id: Some(grant.approval_id),
+                            owner_approved: true,
+                        },
+                        &host,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(outcome) => match outcome.evaluation {
+                        ExtensionEvaluation::AutoGranted { .. } => {
+                            McpToolExecutionOutput::ok(serde_json::json!({
+                                "ok": true,
+                                "evaluation": outcome.evaluation,
+                                "record": outcome.record,
+                                "unenforced_dimensions": outcome.unenforced_dimensions,
+                            }))
+                        }
+                        ExtensionEvaluation::Denied { code, reason } => {
+                            let _ = self.state.ledger.release(&claim_id).await;
+                            McpToolExecutionOutput::err(&code, reason)
+                        }
+                        ExtensionEvaluation::RequiresOwnerApproval { code, reason, .. } => {
+                            let _ = self.state.ledger.release(&claim_id).await;
+                            McpToolExecutionOutput::err(&code, reason)
+                        }
+                    },
+                    Err(e) => {
+                        let _ = self.state.ledger.release(&claim_id).await;
+                        scope_store_err_to_mcp(e)
+                    }
+                }
+            }
         }
     }
 }
@@ -2014,6 +2222,8 @@ fn scope_store_err_to_mcp(err: ScopeStoreError) -> McpToolExecutionOutput {
             McpToolExecutionOutput::err("parent_seal_exceeded", m)
         }
         ScopeStoreError::Sealed(m) => McpToolExecutionOutput::err("scope_sealed", m),
+        ScopeStoreError::ApprovalRequired(m) => McpToolExecutionOutput::err("approval_required", m),
+        ScopeStoreError::CapacityExceeded(m) => McpToolExecutionOutput::err("capacity_exceeded", m),
         ScopeStoreError::Enforcer(m) => {
             eprintln!("mcp scope enforcer error: {m}");
             McpToolExecutionOutput::err("enforcer_error", "backend enforcer error")
@@ -6254,6 +6464,10 @@ async fn handle_telemetry_compaction(State(st): State<BrokerState>, body: Bytes)
 struct ScopesListQuery {
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6276,7 +6490,9 @@ struct ScopeSealBody {
     ceiling: ResourceBudget,
     reason: String,
     #[serde(default)]
-    sealed_by: Option<String>,
+    approval_id: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6286,11 +6502,170 @@ struct ScopeExtendBody {
     requested: ResourceBudget,
     reason: String,
     #[serde(default)]
-    node: Option<String>,
-    #[serde(default)]
     approval_id: Option<String>,
     #[serde(default)]
-    owner_approved: bool,
+    request_id: Option<String>,
+}
+
+fn pod_bound_project(id: &IdentifiedPod) -> Option<&str> {
+    const PROJECT_KEYS: &[&str] = &["agent-resource/project", "agent-resource.io/project"];
+    for key in PROJECT_KEYS {
+        if let Some(v) = id.labels.get(*key).map(String::as_str)
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim());
+        }
+        if let Some(v) = id.annotations.get(*key).map(String::as_str)
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn pod_can_access_scope(
+    id: &IdentifiedPod,
+    lineage: &[String],
+    scope: &ResourceScope,
+    _mutating: bool,
+) -> bool {
+    let bound_project = pod_bound_project(id);
+    if let Some(proj) = bound_project
+        && scope.project_id() != proj
+    {
+        return false;
+    }
+    match scope.thread_id() {
+        Some(tid) => lineage.iter().any(|t| t == tid),
+        None => bound_project == Some(scope.project_id()),
+    }
+}
+
+fn authorize_pod_for_scope(
+    id: &IdentifiedPod,
+    lineage: &[String],
+    scope: &ResourceScope,
+    mutating: bool,
+) -> Result<(), ApiError> {
+    if pod_can_access_scope(id, lineage, scope, mutating) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "scope_forbidden",
+            format!(
+                "pod '{}' is not authorized to access scope '{}'",
+                id.caller.pod,
+                scope.path()
+            ),
+        ))
+    }
+}
+
+fn scope_approval_subject_for_pod(
+    caller: &PodCaller,
+    namespace: &str,
+    lineage: Vec<String>,
+) -> ApprovalSubject {
+    ApprovalSubject {
+        node: caller.node.clone(),
+        namespace: namespace.to_string(),
+        pod: caller.pod.clone(),
+        pod_uid: caller.uid.clone(),
+        session: caller.session.clone(),
+        thread: caller.thread.clone(),
+        lineage,
+        unit: String::new(),
+    }
+}
+
+fn scope_approval_subject_for_mcp(principal: &McpPrincipal, namespace: &str) -> ApprovalSubject {
+    ApprovalSubject {
+        node: String::new(),
+        namespace: namespace.to_string(),
+        pod: principal.pod.clone().unwrap_or_default(),
+        pod_uid: String::new(),
+        session: format!("{}:{}", principal.org, principal.workspace),
+        thread: principal.agent.clone(),
+        lineage: Vec::new(),
+        unit: String::new(),
+    }
+}
+
+async fn enforce_rest_structured_approval(
+    st: &BrokerState,
+    approval_req: &StructuredApprovalRequest,
+    explicit_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ValidatedGrant, Response> {
+    if st.approval_backend.is_none() && st.approval_callback_hmac_secret_file.is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "approval_unsupported",
+            "no structured approval backend is configured",
+        )
+        .into_response());
+    }
+    if let Some(raw_id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        match lookup_structured_grant(st, approval_req, Some(raw_id), now).await {
+            Ok(Some(grant)) => return Ok(grant),
+            Ok(None) => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "approval_unknown",
+                    "approval_id does not match a submitted approval request",
+                )
+                .into_response());
+            }
+            Err(api_err) => return Err(api_err.into_response()),
+        }
+    }
+    match submit_structured_approval_request(st, approval_req, now).await {
+        Ok((req, receipt)) => Err(approval_required_response(&req, receipt.as_ref())),
+        Err(api_err) => Err(api_err.into_response()),
+    }
+}
+
+async fn claim_scope_approval(
+    st: &BrokerState,
+    use_kind: &str,
+    approval_id: &str,
+    subject: &ApprovalSubject,
+    request_id: &str,
+    now: DateTime<Utc>,
+) -> Result<String, ApiError> {
+    let claim_id = format!("{use_kind}:{approval_id}");
+    let spent = SpentApproval {
+        id: claim_id.clone(),
+        use_kind: use_kind.to_string(),
+        pod_uid: subject.pod_uid.clone(),
+        pod: subject.pod.clone(),
+        session: subject.session.clone(),
+        thread: subject.thread.clone(),
+        request_id: request_id.to_string(),
+        at: now,
+        keep_until: Some(now + TimeDelta::seconds(THREAD_GRANT_WINDOW.as_secs() as i64)),
+        review_node: subject.node.clone(),
+        result: None,
+    };
+    st.ledger.claim(spent).await.map_err(|e| {
+        if matches!(e, LedgerError::ApprovalSpent) {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "approval_spent",
+                "approval already spent",
+            )
+        } else {
+            log_approval_backend_error("scope_approval_ledger_claim", &e.to_string());
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "ledger_unavailable",
+                "cannot record the spent approval",
+            )
+        }
+    })?;
+    Ok(claim_id)
 }
 
 fn scope_store_err_to_api(err: ScopeStoreError) -> ApiError {
@@ -6303,6 +6678,12 @@ fn scope_store_err_to_api(err: ScopeStoreError) -> ApiError {
             ApiError::new(StatusCode::FORBIDDEN, "parent_seal_exceeded", m)
         }
         ScopeStoreError::Sealed(m) => ApiError::new(StatusCode::FORBIDDEN, "scope_sealed", m),
+        ScopeStoreError::ApprovalRequired(m) => {
+            ApiError::new(StatusCode::FORBIDDEN, "approval_required", m)
+        }
+        ScopeStoreError::CapacityExceeded(m) => {
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded", m)
+        }
         ScopeStoreError::Enforcer(m) => {
             eprintln!("scope enforcer error: {m}");
             ApiError::new(
@@ -6324,8 +6705,17 @@ fn scope_store_err_to_api(err: ScopeStoreError) -> ApiError {
 
 async fn handle_scopes_list(
     State(st): State<BrokerState>,
+    headers: HeaderMap,
     Query(q): Query<ScopesListQuery>,
 ) -> Response {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let prefix = match q.scope {
         Some(ref raw) => match ResourceScope::parse_path(raw) {
             Ok(s) => Some(s),
@@ -6336,20 +6726,90 @@ async fn handle_scopes_list(
         },
         None => None,
     };
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_SCOPE_LIST_LIMIT)
+        .clamp(1, MAX_SCOPE_LIST_LIMIT);
+    let offset = q.offset.unwrap_or(0);
     match st.resource_seals.list_scopes(prefix.as_ref()).await {
-        Ok(scopes) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "scopes": scopes,
-            })),
-        )
-            .into_response(),
+        Ok(scopes) => {
+            let authorized: Vec<_> = scopes
+                .into_iter()
+                .filter(|rec| pod_can_access_scope(&id, &lineage, &rec.scope, false))
+                .collect();
+            let total = authorized.len();
+            let page: Vec<_> = authorized.into_iter().skip(offset).take(limit).collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "scopes": page,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => scope_store_err_to_api(e).into_response(),
     }
 }
 
-async fn handle_scopes_budget(State(st): State<BrokerState>, body: Bytes) -> Response {
+async fn handle_scopes_get(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    AxumPath(raw_id): AxumPath<String>,
+) -> Response {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
+    let scope = match ResourceScope::parse_path(&raw_id) {
+        Ok(s) => s,
+        Err(e) => {
+            return ApiError::new(StatusCode::BAD_REQUEST, "invalid_scope", e.to_string())
+                .into_response();
+        }
+    };
+    if let Err(e) = authorize_pod_for_scope(&id, &lineage, &scope, false) {
+        return e.into_response();
+    }
+    match st.resource_seals.get_scope(&scope).await {
+        Ok(Some(record)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "record": record,
+            })),
+        )
+            .into_response(),
+        Ok(None) => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "scope_not_found",
+            format!("scope '{}' not found", scope.path()),
+        )
+        .into_response(),
+        Err(e) => scope_store_err_to_api(e).into_response(),
+    }
+}
+
+async fn handle_scopes_budget(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let req: ScopeBudgetBody = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -6368,6 +6828,9 @@ async fn handle_scopes_budget(State(st): State<BrokerState>, body: Bytes) -> Res
                 .into_response();
         }
     };
+    if let Err(e) = authorize_pod_for_scope(&id, &lineage, &scope, true) {
+        return e.into_response();
+    }
     match st
         .resource_seals
         .set_budget(scope, req.budget, Utc::now())
@@ -6385,7 +6848,19 @@ async fn handle_scopes_budget(State(st): State<BrokerState>, body: Bytes) -> Res
     }
 }
 
-async fn handle_scopes_seal(State(st): State<BrokerState>, body: Bytes) -> Response {
+async fn handle_scopes_seal(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let req: ScopeSealBody = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -6404,27 +6879,84 @@ async fn handle_scopes_seal(State(st): State<BrokerState>, body: Bytes) -> Respo
                 .into_response();
         }
     };
+    if let Err(e) = authorize_pod_for_scope(&id, &lineage, &scope, true) {
+        return e.into_response();
+    }
     let reason = req.reason.trim().to_string();
-    if reason.is_empty() {
-        return ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "reason must not be empty",
-        )
-        .into_response();
+    if let Err(e) = validate_scope_text("reason", &reason, MAX_SCOPE_REASON_LEN) {
+        return ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e.to_string())
+            .into_response();
     }
     let now = Utc::now();
-    let sealed_by = req
-        .sealed_by
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "rest".to_string());
+    let sealed_by = format!("pod:{}:{}", id.caller.pod, id.caller.uid);
     let seal = if req.sealed {
-        ResourceSeal::sealed(req.ceiling, sealed_by, reason, now)
+        ResourceSeal::sealed(req.ceiling, sealed_by.clone(), reason.clone(), now)
     } else {
         ResourceSeal::unsealed(req.ceiling)
     };
-    match st.resource_seals.seal_scope(scope, seal, now).await {
+    if let Err(e) = seal.validate() {
+        return ApiError::new(StatusCode::BAD_REQUEST, "invalid_scope", e.to_string())
+            .into_response();
+    }
+
+    let existing_seal = match st.resource_seals.get_scope(&scope).await {
+        Ok(Some(rec)) => Some(rec.seal),
+        Ok(None) => None,
+        Err(e) => return scope_store_err_to_api(e).into_response(),
+    };
+    let needs_approval = existing_seal
+        .as_ref()
+        .and_then(|cur| ResourceSeal::relaxation_reason(cur, &seal))
+        .is_some();
+
+    let (owner_approved, approved_id, claimed_id) = if needs_approval {
+        let cur = existing_seal.unwrap_or_default();
+        let subject = scope_approval_subject_for_pod(&id.caller, &st.pods.namespace, lineage);
+        let approval_req = build_scope_seal_request(
+            subject.clone(),
+            &sealed_by,
+            &scope,
+            &cur,
+            &seal,
+            &reason,
+            None,
+            now,
+            st.approval_window,
+        );
+        let grant = match enforce_rest_structured_approval(
+            &st,
+            &approval_req,
+            req.approval_id.as_deref(),
+            now,
+        )
+        .await
+        {
+            Ok(g) => g,
+            Err(resp) => return resp,
+        };
+        let claim_id = match claim_scope_approval(
+            &st,
+            "scope-seal",
+            &grant.approval_id,
+            &subject,
+            req.request_id.as_deref().unwrap_or(""),
+            now,
+        )
+        .await
+        {
+            Ok(cid) => cid,
+            Err(e) => return e.into_response(),
+        };
+        (true, Some(grant.approval_id), Some(claim_id))
+    } else {
+        (false, None, None)
+    };
+
+    match st
+        .resource_seals
+        .seal_scope_with_approval(scope, seal, owner_approved, approved_id, now)
+        .await
+    {
         Ok(record) => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -6433,11 +6965,28 @@ async fn handle_scopes_seal(State(st): State<BrokerState>, body: Bytes) -> Respo
             })),
         )
             .into_response(),
-        Err(e) => scope_store_err_to_api(e).into_response(),
+        Err(e) => {
+            if let Some(ref cid) = claimed_id {
+                let _ = st.ledger.release(cid).await;
+            }
+            scope_store_err_to_api(e).into_response()
+        }
     }
 }
 
-async fn handle_scopes_extend(State(st): State<BrokerState>, body: Bytes) -> Response {
+async fn handle_scopes_extend(
+    State(st): State<BrokerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let lineage = match resolve_caller_lineage(&st, &id.caller).await {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
     let req: ScopeExtendBody = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -6456,6 +7005,9 @@ async fn handle_scopes_extend(State(st): State<BrokerState>, body: Bytes) -> Res
                 .into_response();
         }
     };
+    if let Err(e) = authorize_pod_for_scope(&id, &lineage, &scope, true) {
+        return e.into_response();
+    }
     if req.requested.is_empty() {
         return ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -6465,74 +7017,149 @@ async fn handle_scopes_extend(State(st): State<BrokerState>, body: Bytes) -> Res
         .into_response();
     }
     let reason = req.reason.trim().to_string();
-    if reason.is_empty() {
-        return ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "reason must not be empty",
-        )
-        .into_response();
+    if let Err(e) = validate_scope_text("reason", &reason, MAX_SCOPE_REASON_LEN) {
+        return ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e.to_string())
+            .into_response();
     }
-    let node = req.node.unwrap_or_default();
-    let host = (st.host_resource)(&node).unwrap_or_default();
-    match st
+    let now = Utc::now();
+    let host =
+        (st.host_resource)(&id.caller.node).unwrap_or_else(HostResourceSnapshot::unavailable);
+
+    let initial = match st
         .resource_seals
         .extend_scope(
             ScopeExtendRequest {
-                scope,
-                requested: req.requested,
-                reason,
-                approval_id: req.approval_id,
-                owner_approved: req.owner_approved,
+                scope: scope.clone(),
+                requested: req.requested.clone(),
+                reason: reason.clone(),
+                approval_id: None,
+                owner_approved: false,
             },
             &host,
-            Utc::now(),
+            now,
         )
         .await
     {
-        Ok(outcome) => match &outcome.evaluation {
-            ExtensionEvaluation::AutoGranted { .. } => (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "ok": true,
-                    "evaluation": outcome.evaluation,
-                    "record": outcome.record,
-                })),
-            )
-                .into_response(),
-            ExtensionEvaluation::RequiresOwnerApproval { code, reason, .. } => (
-                StatusCode::FORBIDDEN,
+        Ok(outcome) => outcome,
+        Err(e) => return scope_store_err_to_api(e).into_response(),
+    };
+
+    match initial.evaluation {
+        ExtensionEvaluation::AutoGranted { .. } => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "evaluation": initial.evaluation,
+                "record": initial.record,
+                "unenforced_dimensions": initial.unenforced_dimensions,
+            })),
+        )
+            .into_response(),
+        ExtensionEvaluation::Denied { code, reason } => {
+            let status = if code == "parent_seal_exceeded" {
+                StatusCode::FORBIDDEN
+            } else if code.starts_with("invalid_") {
+                StatusCode::BAD_REQUEST
+            } else if code == "host_telemetry_unavailable" {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            };
+            (
+                status,
                 Json(serde_json::json!({
                     "ok": false,
                     "code": code,
                     "error": reason,
-                    "evaluation": outcome.evaluation,
-                    "record": outcome.record,
+                    "evaluation": ExtensionEvaluation::Denied { code: code.clone(), reason: reason.clone() },
+                    "record": initial.record,
                 })),
             )
-                .into_response(),
-            ExtensionEvaluation::Denied { code, reason } => {
-                let status = if code == "parent_seal_exceeded" {
-                    StatusCode::FORBIDDEN
-                } else if code.starts_with("invalid_") {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    StatusCode::CONFLICT
-                };
-                (
-                    status,
-                    Json(serde_json::json!({
-                        "ok": false,
-                        "code": code,
-                        "error": reason,
-                        "evaluation": outcome.evaluation,
-                        "record": outcome.record,
-                    })),
+                .into_response()
+        }
+        ExtensionEvaluation::RequiresOwnerApproval { .. } => {
+            let caller_id = format!("pod:{}:{}", id.caller.pod, id.caller.uid);
+            let subject = scope_approval_subject_for_pod(&id.caller, &st.pods.namespace, lineage);
+            let current_budget = initial
+                .record
+                .as_ref()
+                .map(|r| r.budget.clone())
+                .unwrap_or_default();
+            let target_budget = current_budget.merged_with(&req.requested);
+            let approval_req = build_scope_extend_request(
+                subject.clone(),
+                &caller_id,
+                &scope,
+                &current_budget,
+                &target_budget,
+                &reason,
+                None,
+                now,
+                st.approval_window,
+            );
+            let grant = match enforce_rest_structured_approval(
+                &st,
+                &approval_req,
+                req.approval_id.as_deref(),
+                now,
+            )
+            .await
+            {
+                Ok(g) => g,
+                Err(resp) => return resp,
+            };
+            let claim_id = match claim_scope_approval(
+                &st,
+                "scope-extend",
+                &grant.approval_id,
+                &subject,
+                req.request_id.as_deref().unwrap_or(""),
+                now,
+            )
+            .await
+            {
+                Ok(cid) => cid,
+                Err(e) => return e.into_response(),
+            };
+            match st
+                .resource_seals
+                .extend_scope(
+                    ScopeExtendRequest {
+                        scope,
+                        requested: req.requested,
+                        reason,
+                        approval_id: Some(grant.approval_id),
+                        owner_approved: true,
+                    },
+                    &host,
+                    now,
                 )
-                    .into_response()
+                .await
+            {
+                Ok(outcome) => match &outcome.evaluation {
+                    ExtensionEvaluation::AutoGranted { .. } => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "evaluation": outcome.evaluation,
+                            "record": outcome.record,
+                            "unenforced_dimensions": outcome.unenforced_dimensions,
+                        })),
+                    )
+                        .into_response(),
+                    ExtensionEvaluation::Denied { code, reason }
+                    | ExtensionEvaluation::RequiresOwnerApproval { code, reason, .. } => {
+                        let _ = st.ledger.release(&claim_id).await;
+                        ApiError::new(StatusCode::FORBIDDEN, code.clone(), reason.clone())
+                            .into_response()
+                    }
+                },
+                Err(e) => {
+                    let _ = st.ledger.release(&claim_id).await;
+                    scope_store_err_to_api(e).into_response()
+                }
             }
-        },
-        Err(e) => scope_store_err_to_api(e).into_response(),
+        }
     }
 }
 

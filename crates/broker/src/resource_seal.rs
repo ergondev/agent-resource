@@ -6,12 +6,62 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
 
+use agent_resource_core::lock::StateLock;
+use agent_resource_core::persist::write_atomic;
 use agent_resource_core::resource_seal::{
-    ExtensionEvaluation, ExtensionHeadroomPolicy, HostResourceSnapshot, ResourceBudget,
-    ResourceScope, ResourceSeal, ResourceSealError, validate_budget_within_ceiling,
-    validate_child_within_parent, validate_extension_against_seal_and_headroom,
+    ExtensionEvaluation, ExtensionHeadroomPolicy, HostResourceSnapshot, MAX_SCOPE_REASON_LEN,
+    MIN_CPU_MILLI, ResourceBudget, ResourceScope, ResourceSeal, ResourceSealError,
+    validate_budget_within_ceiling, validate_child_within_parent,
+    validate_extension_against_seal_and_headroom, validate_scope_text,
 };
+
+/// Default maximum total scopes stored across all projects.
+pub const DEFAULT_MAX_TOTAL_SCOPES: usize = 4_096;
+/// Default maximum scopes stored per project.
+pub const DEFAULT_MAX_SCOPES_PER_PROJECT: usize = 256;
+/// Default maximum extension or seal history entries retained per scope (ring buffer).
+pub const DEFAULT_MAX_HISTORY_PER_SCOPE: usize = 64;
+/// Default page size for paginated `GET /scopes` listing.
+pub const DEFAULT_SCOPE_LIST_LIMIT: usize = 100;
+/// Maximum page size for paginated `GET /scopes` listing.
+pub const MAX_SCOPE_LIST_LIMIT: usize = 500;
+
+/// Configurable capacity and history bounds for [`ResourceSealStore`] implementations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceSealLimits {
+    pub max_total_scopes: usize,
+    pub max_scopes_per_project: usize,
+    pub max_history_per_scope: usize,
+    pub max_reason_len: usize,
+}
+
+impl Default for ResourceSealLimits {
+    fn default() -> Self {
+        Self {
+            max_total_scopes: DEFAULT_MAX_TOTAL_SCOPES,
+            max_scopes_per_project: DEFAULT_MAX_SCOPES_PER_PROJECT,
+            max_history_per_scope: DEFAULT_MAX_HISTORY_PER_SCOPE,
+            max_reason_len: MAX_SCOPE_REASON_LEN,
+        }
+    }
+}
+
+/// Append-only audit entry recording every seal or unseal transition on a scope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SealHistoryEntry {
+    pub sealed: bool,
+    pub ceiling: ResourceBudget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    pub owner_approved: bool,
+    pub applied_at: DateTime<Utc>,
+}
 
 /// Record of an active or applied extension on a scope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,6 +76,16 @@ pub struct ScopeExtensionRecord {
     pub owner_approved: bool,
 }
 
+/// Enforcement status for a persisted scope record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforcementStatus {
+    #[default]
+    Pending,
+    Applied,
+    PartiallyApplied,
+}
+
 /// Persisted state for a single hierarchical resource scope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScopeRecord {
@@ -33,8 +93,40 @@ pub struct ScopeRecord {
     pub budget: ResourceBudget,
     pub seal: ResourceSeal,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub enforcement_status: EnforcementStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unenforced_dimensions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<ScopeExtensionRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seal_history: Vec<SealHistoryEntry>,
+}
+
+/// Result of a store seal operation, including any descendants whose budgets were clamped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetSealResult {
+    pub record: ScopeRecord,
+    pub clamped_descendants: Vec<ScopeRecord>,
+    pub previous_records: Vec<(String, Option<ScopeRecord>)>,
+}
+
+/// Result of a store mutation that may need rollback if enforcement fails.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoreMutationResult {
+    pub record: ScopeRecord,
+    pub previous: Option<ScopeRecord>,
+}
+
+/// Result of atomic evaluation + commit for `extend_scope`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtomicExtendResult {
+    pub evaluation: ExtensionEvaluation,
+    pub record: Option<ScopeRecord>,
+    pub previous: Option<ScopeRecord>,
+    pub committed: bool,
 }
 
 /// Errors produced by [`ResourceSealStore`] or [`ResourceSealEnforcer`].
@@ -48,6 +140,10 @@ pub enum ScopeStoreError {
     ParentSealViolation(String),
     #[error("scope is sealed: {0}")]
     Sealed(String),
+    #[error("owner approval required: {0}")]
+    ApprovalRequired(String),
+    #[error("capacity limit reached: {0}")]
+    CapacityExceeded(String),
     #[error("enforcer error: {0}")]
     Enforcer(String),
     #[error("store backend error: {0}")]
@@ -73,25 +169,519 @@ pub trait ResourceSealStore: Send + Sync {
         scope: ResourceScope,
         budget: ResourceBudget,
         now: DateTime<Utc>,
-    ) -> Result<ScopeRecord, ScopeStoreError>;
+    ) -> Result<StoreMutationResult, ScopeStoreError>;
 
     async fn set_seal(
         &self,
         scope: ResourceScope,
         seal: ResourceSeal,
+        owner_approved: bool,
+        approval_id: Option<String>,
         now: DateTime<Utc>,
-    ) -> Result<ScopeRecord, ScopeStoreError>;
+    ) -> Result<SetSealResult, ScopeStoreError>;
 
-    async fn record_extension(
+    /// Atomically evaluates `req` against current seal, ancestors, sibling aggregate
+    /// quotas, and live host headroom, and commits the extension if granted.
+    async fn evaluate_and_extend(
         &self,
-        extension: ScopeExtensionRecord,
-    ) -> Result<ScopeRecord, ScopeStoreError>;
+        req: &ScopeExtendRequest,
+        host: &HostResourceSnapshot,
+        policy: &ExtensionHeadroomPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<AtomicExtendResult, ScopeStoreError>;
+
+    /// Marks enforcement status and any unenforced dimensions for a scope after
+    /// the enforcer applies its budget.
+    async fn mark_enforced(
+        &self,
+        scope: &ResourceScope,
+        unenforced_dimensions: Vec<String>,
+    ) -> Result<Option<ScopeRecord>, ScopeStoreError>;
+
+    /// Restores previous records on rollback when enforcer application fails.
+    async fn rollback_records(
+        &self,
+        previous: Vec<(String, Option<ScopeRecord>)>,
+    ) -> Result<(), ScopeStoreError>;
+}
+
+fn push_ring<T>(vec: &mut Vec<T>, item: T, max_len: usize) {
+    if max_len == 0 {
+        vec.clear();
+        return;
+    }
+    if vec.len() >= max_len {
+        let drop_count = vec.len() + 1 - max_len;
+        vec.drain(0..drop_count);
+    }
+    vec.push(item);
+}
+
+#[derive(Debug, Clone)]
+struct SealStoreEngine {
+    limits: ResourceSealLimits,
+    map: BTreeMap<String, ScopeRecord>,
+}
+
+impl SealStoreEngine {
+    fn new(limits: ResourceSealLimits) -> Self {
+        Self {
+            limits,
+            map: BTreeMap::new(),
+        }
+    }
+
+    fn from_records(limits: ResourceSealLimits, records: Vec<ScopeRecord>) -> Self {
+        let mut map = BTreeMap::new();
+        for rec in records {
+            map.insert(rec.scope.path(), rec);
+        }
+        Self { limits, map }
+    }
+
+    fn ancestor_seals(&self, scope: &ResourceScope) -> Vec<(ResourceScope, ResourceSeal)> {
+        let mut out = Vec::new();
+        for anc in scope.ancestors() {
+            if let Some(rec) = self.map.get(&anc.path()) {
+                out.push((anc, rec.seal.clone()));
+            }
+        }
+        out
+    }
+
+    fn resolve_effective_budget(
+        &self,
+        scope: &ResourceScope,
+        budget: &ResourceBudget,
+        self_seal: Option<&ResourceSeal>,
+    ) -> ResourceBudget {
+        let anc = self.ancestor_seals(scope);
+        let mut ceilings: Vec<&ResourceBudget> = anc
+            .iter()
+            .filter(|(_, s)| s.sealed)
+            .map(|(_, s)| &s.ceiling)
+            .collect();
+        if let Some(seal) = self_seal
+            && seal.sealed
+        {
+            ceilings.push(&seal.ceiling);
+        }
+        budget.resolve_effective(&ceilings)
+    }
+
+    fn validate_against_ancestors(
+        &self,
+        scope: &ResourceScope,
+        budget: &ResourceBudget,
+    ) -> Result<(), ScopeStoreError> {
+        for (anc_scope, anc_seal) in self.ancestor_seals(scope) {
+            validate_child_within_parent(scope, budget, &anc_scope, &anc_seal)
+                .map_err(|e| ScopeStoreError::ParentSealViolation(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Enforces that the sum of additive quotas across direct siblings under a sealed
+    /// immediate parent never exceeds the parent's sealed ceiling.
+    fn validate_sibling_aggregate(
+        &self,
+        scope: &ResourceScope,
+        candidate_budget: &ResourceBudget,
+    ) -> Result<(), ScopeStoreError> {
+        let Some(parent) = scope.parent() else {
+            return Ok(());
+        };
+        let Some(parent_rec) = self.map.get(&parent.path()) else {
+            return Ok(());
+        };
+        if !parent_rec.seal.sealed {
+            return Ok(());
+        }
+        let target_key = scope.path();
+
+        let mut sum_cpu: u128 = candidate_budget.cpu_milli.unwrap_or(0) as u128;
+        let mut sum_mem: u128 = candidate_budget.memory_max_bytes.unwrap_or(0) as u128;
+        let mut sum_storage: u128 = candidate_budget.storage_bytes.unwrap_or(0) as u128;
+        let mut sum_inodes: u128 = candidate_budget.storage_inodes.unwrap_or(0) as u128;
+
+        for (k, rec) in &self.map {
+            if k == &target_key {
+                continue;
+            }
+            if rec.scope.parent().as_ref() == Some(&parent) {
+                sum_cpu = sum_cpu.saturating_add(rec.budget.cpu_milli.unwrap_or(0) as u128);
+                sum_mem = sum_mem.saturating_add(rec.budget.memory_max_bytes.unwrap_or(0) as u128);
+                sum_storage =
+                    sum_storage.saturating_add(rec.budget.storage_bytes.unwrap_or(0) as u128);
+                sum_inodes =
+                    sum_inodes.saturating_add(rec.budget.storage_inodes.unwrap_or(0) as u128);
+            }
+        }
+
+        let parent_path = parent.path();
+        for (dim, total, cap) in [
+            ("cpu_milli", sum_cpu, parent_rec.seal.ceiling.cpu_milli),
+            (
+                "memory_max_bytes",
+                sum_mem,
+                parent_rec.seal.ceiling.memory_max_bytes,
+            ),
+            (
+                "storage_bytes",
+                sum_storage,
+                parent_rec.seal.ceiling.storage_bytes,
+            ),
+            (
+                "storage_inodes",
+                sum_inodes,
+                parent_rec.seal.ceiling.storage_inodes,
+            ),
+        ] {
+            if let Some(c) = cap
+                && total > c as u128
+            {
+                return Err(ScopeStoreError::ParentSealViolation(format!(
+                    "aggregate sibling {dim} ({total}) exceeds sealed ceiling ({c}) on {parent_path}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_capacity_for_insert(&self, scope: &ResourceScope) -> Result<(), ScopeStoreError> {
+        let key = scope.path();
+        if self.map.contains_key(&key) {
+            return Ok(());
+        }
+        if self.map.len() >= self.limits.max_total_scopes {
+            return Err(ScopeStoreError::CapacityExceeded(format!(
+                "total scope limit ({}) reached",
+                self.limits.max_total_scopes
+            )));
+        }
+        let proj = scope.project_id();
+        let proj_count = self
+            .map
+            .values()
+            .filter(|r| r.scope.project_id() == proj)
+            .count();
+        if proj_count >= self.limits.max_scopes_per_project {
+            return Err(ScopeStoreError::CapacityExceeded(format!(
+                "per-project scope limit ({}) reached for project '{proj}'",
+                self.limits.max_scopes_per_project
+            )));
+        }
+        Ok(())
+    }
+
+    fn upsert_budget(
+        &mut self,
+        scope: ResourceScope,
+        budget: ResourceBudget,
+        now: DateTime<Utc>,
+    ) -> Result<StoreMutationResult, ScopeStoreError> {
+        scope.validate()?;
+        budget.validate()?;
+        self.check_capacity_for_insert(&scope)?;
+
+        let key = scope.path();
+        let previous = self.map.get(&key).cloned();
+        let self_seal = previous.as_ref().map(|r| r.seal.clone());
+
+        let effective = self.resolve_effective_budget(&scope, &budget, self_seal.as_ref());
+        effective.validate()?;
+
+        self.validate_against_ancestors(&scope, &effective)?;
+        self.validate_sibling_aggregate(&scope, &effective)?;
+
+        if let Some(ref existing) = previous
+            && existing.seal.sealed
+            && let Err(e) = validate_budget_within_ceiling(&key, &effective, &existing.seal.ceiling)
+        {
+            return Err(ScopeStoreError::Sealed(e.to_string()));
+        }
+
+        let entry = self.map.entry(key).or_insert_with(|| ScopeRecord {
+            scope: scope.clone(),
+            budget: effective.clone(),
+            seal: ResourceSeal::unsealed(effective.clone()),
+            updated_at: now,
+            revision: 0,
+            enforcement_status: EnforcementStatus::Pending,
+            unenforced_dimensions: Vec::new(),
+            extensions: Vec::new(),
+            seal_history: Vec::new(),
+        });
+        entry.budget = effective.clone();
+        if !entry.seal.sealed {
+            entry.seal.ceiling = effective;
+        }
+        entry.updated_at = now;
+        entry.revision = entry.revision.saturating_add(1);
+        entry.enforcement_status = EnforcementStatus::Pending;
+
+        Ok(StoreMutationResult {
+            record: entry.clone(),
+            previous,
+        })
+    }
+
+    fn set_seal(
+        &mut self,
+        scope: ResourceScope,
+        seal: ResourceSeal,
+        owner_approved: bool,
+        approval_id: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<SetSealResult, ScopeStoreError> {
+        scope.validate()?;
+        seal.validate()?;
+        if let Some(ref reason) = seal.seal_reason {
+            validate_scope_text("seal_reason", reason, self.limits.max_reason_len)?;
+        }
+        self.check_capacity_for_insert(&scope)?;
+
+        let key = scope.path();
+        let existing_rec = self.map.get(&key).cloned();
+
+        // C3: enforce relaxation / unseal approval inside the store itself.
+        if let Some(ref existing) = existing_rec
+            && let Some(reason) = ResourceSeal::relaxation_reason(&existing.seal, &seal)
+            && !owner_approved
+        {
+            return Err(ScopeStoreError::ApprovalRequired(reason));
+        }
+
+        // H3: resolve effective ceiling inheriting tightest sealed ancestors so omitted
+        // dimensions never escape a parent seal.
+        let effective_ceiling = self.resolve_effective_budget(&scope, &seal.ceiling, None);
+        effective_ceiling.validate()?;
+
+        // H2: ALWAYS validate ceiling against all ancestors regardless of `seal.sealed`.
+        self.validate_against_ancestors(&scope, &effective_ceiling)?;
+        self.validate_sibling_aggregate(&scope, &effective_ceiling)?;
+
+        let mut normalized_seal = seal.clone();
+        normalized_seal.ceiling = effective_ceiling.clone();
+
+        // Snapshot previous state of self + descendants for atomic rollback on enforcer error.
+        let mut previous_records: Vec<(String, Option<ScopeRecord>)> =
+            vec![(key.clone(), existing_rec.clone())];
+        let descendant_keys: Vec<String> = self
+            .map
+            .iter()
+            .filter(|(_, rec)| rec.scope.is_descendant_of(&scope))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for dk in &descendant_keys {
+            previous_records.push((dk.clone(), self.map.get(dk).cloned()));
+        }
+
+        let history_entry = SealHistoryEntry {
+            sealed: normalized_seal.sealed,
+            ceiling: normalized_seal.ceiling.clone(),
+            actor: normalized_seal.sealed_by.clone(),
+            reason: normalized_seal.seal_reason.clone(),
+            approval_id,
+            owner_approved,
+            applied_at: now,
+        };
+
+        let max_history = self.limits.max_history_per_scope;
+        let record = {
+            let entry = self.map.entry(key.clone()).or_insert_with(|| ScopeRecord {
+                scope: scope.clone(),
+                budget: effective_ceiling.clone(),
+                seal: normalized_seal.clone(),
+                updated_at: now,
+                revision: 0,
+                enforcement_status: EnforcementStatus::Pending,
+                unenforced_dimensions: Vec::new(),
+                extensions: Vec::new(),
+                seal_history: Vec::new(),
+            });
+            entry.seal = normalized_seal.clone();
+            if normalized_seal.sealed {
+                // H2: clamp self budget to the new sealed ceiling (and inherit omitted dims).
+                entry.budget = entry.budget.clamp_to_ceiling(&effective_ceiling);
+            } else if entry.budget.is_empty() {
+                entry.budget = effective_ceiling.clone();
+            } else {
+                // Even when unsealed, keep budget within ancestor seals.
+                entry.budget = entry.budget.resolve_effective(&[&effective_ceiling]);
+            }
+            entry.updated_at = now;
+            entry.revision = entry.revision.saturating_add(1);
+            entry.enforcement_status = EnforcementStatus::Pending;
+            push_ring(&mut entry.seal_history, history_entry, max_history);
+            entry.clone()
+        };
+
+        // H2: when sealing, atomically clamp all descendants so none exceed the new ceiling.
+        let mut clamped_descendants = Vec::new();
+        if normalized_seal.sealed {
+            for dk in descendant_keys {
+                if let Some(desc) = self.map.get_mut(&dk) {
+                    let clamped_budget = desc.budget.clamp_to_ceiling(&effective_ceiling);
+                    let clamped_ceiling = desc.seal.ceiling.clamp_to_ceiling(&effective_ceiling);
+                    if clamped_budget != desc.budget || clamped_ceiling != desc.seal.ceiling {
+                        desc.budget = clamped_budget;
+                        desc.seal.ceiling = clamped_ceiling;
+                        desc.updated_at = now;
+                        desc.revision = desc.revision.saturating_add(1);
+                        desc.enforcement_status = EnforcementStatus::Pending;
+                        clamped_descendants.push(desc.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(SetSealResult {
+            record,
+            clamped_descendants,
+            previous_records,
+        })
+    }
+
+    fn evaluate_and_extend(
+        &mut self,
+        req: &ScopeExtendRequest,
+        host: &HostResourceSnapshot,
+        policy: &ExtensionHeadroomPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<AtomicExtendResult, ScopeStoreError> {
+        req.scope.validate()?;
+        req.requested.validate()?;
+        let reason = validate_scope_text("reason", &req.reason, self.limits.max_reason_len)?;
+        self.check_capacity_for_insert(&req.scope)?;
+
+        let key = req.scope.path();
+        let existing = self.map.get(&key).cloned();
+        let current_budget = existing
+            .as_ref()
+            .map(|r| r.budget.clone())
+            .unwrap_or_default();
+        let self_seal = existing.as_ref().map(|r| r.seal.clone());
+        let ancestor_seals = self.ancestor_seals(&req.scope);
+
+        let eval = validate_extension_against_seal_and_headroom(
+            &req.scope,
+            &current_budget,
+            &req.requested,
+            self_seal.as_ref(),
+            &ancestor_seals,
+            host,
+            policy,
+            req.owner_approved,
+        );
+
+        match &eval {
+            ExtensionEvaluation::AutoGranted { new_budget, .. } => {
+                // M6: verify aggregate sibling quota against immediate parent's sealed ceiling.
+                if let Err(ScopeStoreError::ParentSealViolation(msg)) =
+                    self.validate_sibling_aggregate(&req.scope, new_budget)
+                {
+                    return Ok(AtomicExtendResult {
+                        evaluation: ExtensionEvaluation::Denied {
+                            code: "parent_seal_exceeded".to_string(),
+                            reason: msg,
+                        },
+                        record: existing,
+                        previous: None,
+                        committed: false,
+                    });
+                }
+
+                let max_history = self.limits.max_history_per_scope;
+                let entry = self.map.entry(key).or_insert_with(|| ScopeRecord {
+                    scope: req.scope.clone(),
+                    budget: new_budget.clone(),
+                    seal: ResourceSeal::unsealed(new_budget.clone()),
+                    updated_at: now,
+                    revision: 0,
+                    enforcement_status: EnforcementStatus::Pending,
+                    unenforced_dimensions: Vec::new(),
+                    extensions: Vec::new(),
+                    seal_history: Vec::new(),
+                });
+                entry.budget = new_budget.clone();
+                if entry.seal.sealed && req.owner_approved {
+                    entry.seal.ceiling = entry.seal.ceiling.merged_with(new_budget);
+                } else if !entry.seal.sealed {
+                    entry.seal.ceiling = new_budget.clone();
+                }
+                entry.updated_at = now;
+                entry.revision = entry.revision.saturating_add(1);
+                entry.enforcement_status = EnforcementStatus::Pending;
+                push_ring(
+                    &mut entry.extensions,
+                    ScopeExtensionRecord {
+                        scope: req.scope.clone(),
+                        previous_budget: current_budget,
+                        new_budget: new_budget.clone(),
+                        reason,
+                        applied_at: now,
+                        approval_id: req.approval_id.clone(),
+                        owner_approved: req.owner_approved,
+                    },
+                    max_history,
+                );
+                Ok(AtomicExtendResult {
+                    evaluation: eval,
+                    record: Some(entry.clone()),
+                    previous: existing,
+                    committed: true,
+                })
+            }
+            ExtensionEvaluation::RequiresOwnerApproval { .. }
+            | ExtensionEvaluation::Denied { .. } => Ok(AtomicExtendResult {
+                evaluation: eval,
+                record: existing,
+                previous: None,
+                committed: false,
+            }),
+        }
+    }
+
+    fn mark_enforced(
+        &mut self,
+        scope: &ResourceScope,
+        unenforced_dimensions: Vec<String>,
+    ) -> Option<ScopeRecord> {
+        let entry = self.map.get_mut(&scope.path())?;
+        entry.enforcement_status = if unenforced_dimensions.is_empty() {
+            EnforcementStatus::Applied
+        } else {
+            EnforcementStatus::PartiallyApplied
+        };
+        entry.unenforced_dimensions = unenforced_dimensions;
+        Some(entry.clone())
+    }
+
+    fn rollback_records(&mut self, previous: Vec<(String, Option<ScopeRecord>)>) {
+        for (k, prev) in previous {
+            match prev {
+                Some(rec) => {
+                    self.map.insert(k, rec);
+                }
+                None => {
+                    self.map.remove(&k);
+                }
+            }
+        }
+    }
 }
 
 /// Thread-safe in-memory [`ResourceSealStore`] implementation.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MemResourceSealStore {
-    inner: Arc<Mutex<BTreeMap<String, ScopeRecord>>>,
+    inner: Arc<Mutex<SealStoreEngine>>,
+}
+
+impl Default for MemResourceSealStore {
+    fn default() -> Self {
+        Self::with_limits(ResourceSealLimits::default())
+    }
 }
 
 impl MemResourceSealStore {
@@ -99,29 +689,10 @@ impl MemResourceSealStore {
         Self::default()
     }
 
-    fn ancestor_seals_locked(
-        map: &BTreeMap<String, ScopeRecord>,
-        scope: &ResourceScope,
-    ) -> Vec<(ResourceScope, ResourceSeal)> {
-        let mut out = Vec::new();
-        for anc in scope.ancestors() {
-            if let Some(rec) = map.get(&anc.path()) {
-                out.push((anc, rec.seal.clone()));
-            }
+    pub fn with_limits(limits: ResourceSealLimits) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SealStoreEngine::new(limits))),
         }
-        out
-    }
-
-    fn validate_against_ancestors_locked(
-        map: &BTreeMap<String, ScopeRecord>,
-        scope: &ResourceScope,
-        budget: &ResourceBudget,
-    ) -> Result<(), ScopeStoreError> {
-        for (anc_scope, anc_seal) in Self::ancestor_seals_locked(map, scope) {
-            validate_child_within_parent(scope, budget, &anc_scope, &anc_seal)
-                .map_err(|e| ScopeStoreError::ParentSealViolation(e.to_string()))?;
-        }
-        Ok(())
     }
 }
 
@@ -136,7 +707,7 @@ impl ResourceSealStore for MemResourceSealStore {
             .inner
             .lock()
             .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
-        Ok(guard.get(&scope.path()).cloned())
+        Ok(guard.map.get(&scope.path()).cloned())
     }
 
     async fn list_scopes(
@@ -151,6 +722,7 @@ impl ResourceSealStore for MemResourceSealStore {
             .lock()
             .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
         let out = guard
+            .map
             .values()
             .filter(|rec| match prefix {
                 None => true,
@@ -166,105 +738,282 @@ impl ResourceSealStore for MemResourceSealStore {
         scope: ResourceScope,
         budget: ResourceBudget,
         now: DateTime<Utc>,
-    ) -> Result<ScopeRecord, ScopeStoreError> {
-        scope.validate()?;
-        budget.validate()?;
+    ) -> Result<StoreMutationResult, ScopeStoreError> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
-
-        Self::validate_against_ancestors_locked(&guard, &scope, &budget)?;
-
-        let key = scope.path();
-        if let Some(existing) = guard.get(&key)
-            && existing.seal.sealed
-            && let Err(e) = validate_budget_within_ceiling(&key, &budget, &existing.seal.ceiling)
-        {
-            return Err(ScopeStoreError::Sealed(e.to_string()));
-        }
-
-        let entry = guard.entry(key).or_insert_with(|| ScopeRecord {
-            scope: scope.clone(),
-            budget: budget.clone(),
-            seal: ResourceSeal::unsealed(budget.clone()),
-            updated_at: now,
-            extensions: Vec::new(),
-        });
-        entry.budget = budget.clone();
-        if !entry.seal.sealed {
-            entry.seal.ceiling = budget;
-        }
-        entry.updated_at = now;
-        Ok(entry.clone())
+        guard.upsert_budget(scope, budget, now)
     }
 
     async fn set_seal(
         &self,
         scope: ResourceScope,
         seal: ResourceSeal,
+        owner_approved: bool,
+        approval_id: Option<String>,
         now: DateTime<Utc>,
-    ) -> Result<ScopeRecord, ScopeStoreError> {
-        scope.validate()?;
-        seal.ceiling.validate()?;
+    ) -> Result<SetSealResult, ScopeStoreError> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
-
-        if seal.sealed {
-            Self::validate_against_ancestors_locked(&guard, &scope, &seal.ceiling)?;
-        }
-
-        let key = scope.path();
-        let entry = guard.entry(key).or_insert_with(|| ScopeRecord {
-            scope: scope.clone(),
-            budget: seal.ceiling.clone(),
-            seal: seal.clone(),
-            updated_at: now,
-            extensions: Vec::new(),
-        });
-        entry.seal = seal.clone();
-        if entry.budget.is_empty() {
-            entry.budget = seal.ceiling;
-        }
-        entry.updated_at = now;
-        Ok(entry.clone())
+        guard.set_seal(scope, seal, owner_approved, approval_id, now)
     }
 
-    async fn record_extension(
+    async fn evaluate_and_extend(
         &self,
-        extension: ScopeExtensionRecord,
-    ) -> Result<ScopeRecord, ScopeStoreError> {
-        extension.scope.validate()?;
-        extension.new_budget.validate()?;
+        req: &ScopeExtendRequest,
+        host: &HostResourceSnapshot,
+        policy: &ExtensionHeadroomPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<AtomicExtendResult, ScopeStoreError> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
-
-        Self::validate_against_ancestors_locked(&guard, &extension.scope, &extension.new_budget)?;
-
-        let key = extension.scope.path();
-        let entry = guard.entry(key).or_insert_with(|| ScopeRecord {
-            scope: extension.scope.clone(),
-            budget: extension.new_budget.clone(),
-            seal: ResourceSeal::unsealed(extension.new_budget.clone()),
-            updated_at: extension.applied_at,
-            extensions: Vec::new(),
-        });
-        entry.budget = extension.new_budget.clone();
-        if entry.seal.sealed && extension.owner_approved {
-            // Owner-approved extension raises the scope's own ceiling to the new budget
-            // while remaining bounded by ancestor seals (validated above).
-            entry.seal.ceiling = entry.seal.ceiling.merged_with(&extension.new_budget);
-        } else if !entry.seal.sealed {
-            entry.seal.ceiling = extension.new_budget.clone();
-        }
-        entry.updated_at = extension.applied_at;
-        entry.extensions.push(extension);
-        Ok(entry.clone())
+        guard.evaluate_and_extend(req, host, policy, now)
     }
+
+    async fn mark_enforced(
+        &self,
+        scope: &ResourceScope,
+        unenforced_dimensions: Vec<String>,
+    ) -> Result<Option<ScopeRecord>, ScopeStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        Ok(guard.mark_enforced(scope, unenforced_dimensions))
+    }
+
+    async fn rollback_records(
+        &self,
+        previous: Vec<(String, Option<ScopeRecord>)>,
+    ) -> Result<(), ScopeStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        guard.rollback_records(previous);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSealStoreFile {
+    version: u32,
+    records: Vec<ScopeRecord>,
+}
+
+/// Durable file-backed [`ResourceSealStore`] using atomic JSON writes and an
+/// exclusive [`StateLock`] so seals and budgets survive broker restarts.
+pub struct FileResourceSealStore {
+    path: PathBuf,
+    _lock: StateLock,
+    inner: Mutex<SealStoreEngine>,
+}
+
+impl FileResourceSealStore {
+    /// Opens or creates a durable seal store at `path` (with sibling `.lock` file).
+    pub fn open(
+        path: impl Into<PathBuf>,
+        limits: ResourceSealLimits,
+    ) -> Result<Self, ScopeStoreError> {
+        let path = path.into();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                ScopeStoreError::Backend(format!("create seal store dir {}: {e}", parent.display()))
+            })?;
+        }
+        let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+        let lock = StateLock::new(&lock_path);
+        let acquired = lock.try_acquire().map_err(|e| {
+            ScopeStoreError::Backend(format!(
+                "acquire seal store lock {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+        if !acquired {
+            return Err(ScopeStoreError::Backend(format!(
+                "seal store lock {} is held by another process",
+                lock_path.display()
+            )));
+        }
+
+        let engine = match fs::read(&path) {
+            Ok(bytes) => {
+                let parsed: PersistedSealStoreFile =
+                    serde_json::from_slice(&bytes).map_err(|e| {
+                        ScopeStoreError::Backend(format!(
+                            "parse seal store {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                SealStoreEngine::from_records(limits, parsed.records)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SealStoreEngine::new(limits),
+            Err(e) => {
+                return Err(ScopeStoreError::Backend(format!(
+                    "read seal store {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+
+        Ok(Self {
+            path,
+            _lock: lock,
+            inner: Mutex::new(engine),
+        })
+    }
+
+    fn flush_locked(&self, engine: &SealStoreEngine) -> Result<(), ScopeStoreError> {
+        let payload = PersistedSealStoreFile {
+            version: 1,
+            records: engine.map.values().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| ScopeStoreError::Backend(format!("serialize seal store: {e}")))?;
+        write_atomic(&self.path, &bytes, ".resource-seals-", Some(0o640)).map_err(|e| {
+            ScopeStoreError::Backend(format!("write seal store {}: {e}", self.path.display()))
+        })
+    }
+}
+
+#[async_trait]
+impl ResourceSealStore for FileResourceSealStore {
+    async fn get_scope(
+        &self,
+        scope: &ResourceScope,
+    ) -> Result<Option<ScopeRecord>, ScopeStoreError> {
+        scope.validate()?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        Ok(guard.map.get(&scope.path()).cloned())
+    }
+
+    async fn list_scopes(
+        &self,
+        prefix: Option<&ResourceScope>,
+    ) -> Result<Vec<ScopeRecord>, ScopeStoreError> {
+        if let Some(p) = prefix {
+            p.validate()?;
+        }
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        let out = guard
+            .map
+            .values()
+            .filter(|rec| match prefix {
+                None => true,
+                Some(p) => &rec.scope == p || rec.scope.is_descendant_of(p),
+            })
+            .cloned()
+            .collect();
+        Ok(out)
+    }
+
+    async fn upsert_budget(
+        &self,
+        scope: ResourceScope,
+        budget: ResourceBudget,
+        now: DateTime<Utc>,
+    ) -> Result<StoreMutationResult, ScopeStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        let res = guard.upsert_budget(scope.clone(), budget, now)?;
+        if let Err(e) = self.flush_locked(&guard) {
+            guard.rollback_records(vec![(scope.path(), res.previous)]);
+            return Err(e);
+        }
+        Ok(res)
+    }
+
+    async fn set_seal(
+        &self,
+        scope: ResourceScope,
+        seal: ResourceSeal,
+        owner_approved: bool,
+        approval_id: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<SetSealResult, ScopeStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        let res = guard.set_seal(scope, seal, owner_approved, approval_id, now)?;
+        if let Err(e) = self.flush_locked(&guard) {
+            guard.rollback_records(res.previous_records);
+            return Err(e);
+        }
+        Ok(res)
+    }
+
+    async fn evaluate_and_extend(
+        &self,
+        req: &ScopeExtendRequest,
+        host: &HostResourceSnapshot,
+        policy: &ExtensionHeadroomPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<AtomicExtendResult, ScopeStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        let res = guard.evaluate_and_extend(req, host, policy, now)?;
+        if res.committed
+            && let Err(e) = self.flush_locked(&guard)
+        {
+            guard.rollback_records(vec![(req.scope.path(), res.previous)]);
+            return Err(e);
+        }
+        Ok(res)
+    }
+
+    async fn mark_enforced(
+        &self,
+        scope: &ResourceScope,
+        unenforced_dimensions: Vec<String>,
+    ) -> Result<Option<ScopeRecord>, ScopeStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        let rec = guard.mark_enforced(scope, unenforced_dimensions);
+        if rec.is_some() {
+            self.flush_locked(&guard)?;
+        }
+        Ok(rec)
+    }
+
+    async fn rollback_records(
+        &self,
+        previous: Vec<(String, Option<ScopeRecord>)>,
+    ) -> Result<(), ScopeStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeStoreError::Backend("lock poisoned".to_string()))?;
+        guard.rollback_records(previous);
+        self.flush_locked(&guard)
+    }
+}
+
+/// Report returned by [`ResourceSealEnforcer::apply_budget`] naming any budget dimensions
+/// the active enforcer could not apply to the underlying runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnforcerApplyReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unenforced_dimensions: Vec<String>,
 }
 
 /// Pluggable enforcer that applies a scope's [`ResourceBudget`] to an underlying
@@ -275,10 +1024,35 @@ pub trait ResourceSealEnforcer: Send + Sync {
         &self,
         scope: &ResourceScope,
         budget: &ResourceBudget,
-    ) -> Result<(), ScopeStoreError>;
+    ) -> Result<EnforcerApplyReport, ScopeStoreError>;
 }
 
-/// Default recording / no-op [`ResourceSealEnforcer`] for tests and broker-only deployments.
+/// Default no-op [`ResourceSealEnforcer`] for broker-only deployments without direct
+/// host cgroup enforcement. Reports all configured dimensions as unenforced and retains
+/// zero unbounded history.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopResourceSealEnforcer;
+
+#[async_trait]
+impl ResourceSealEnforcer for NoopResourceSealEnforcer {
+    async fn apply_budget(
+        &self,
+        scope: &ResourceScope,
+        budget: &ResourceBudget,
+    ) -> Result<EnforcerApplyReport, ScopeStoreError> {
+        scope.validate()?;
+        budget.validate()?;
+        Ok(EnforcerApplyReport {
+            unenforced_dimensions: budget
+                .configured_dimensions()
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        })
+    }
+}
+
+/// Recording [`ResourceSealEnforcer`] intended for unit and integration tests.
 #[derive(Debug, Default, Clone)]
 pub struct RecordingResourceSealEnforcer {
     applied: Arc<Mutex<Vec<(ResourceScope, ResourceBudget)>>>,
@@ -300,13 +1074,15 @@ impl ResourceSealEnforcer for RecordingResourceSealEnforcer {
         &self,
         scope: &ResourceScope,
         budget: &ResourceBudget,
-    ) -> Result<(), ScopeStoreError> {
+    ) -> Result<EnforcerApplyReport, ScopeStoreError> {
+        scope.validate()?;
+        budget.validate()?;
         let mut guard = self
             .applied
             .lock()
             .map_err(|_| ScopeStoreError::Enforcer("lock poisoned".to_string()))?;
         guard.push((scope.clone(), budget.clone()));
-        Ok(())
+        Ok(EnforcerApplyReport::default())
     }
 }
 
@@ -319,6 +1095,7 @@ pub struct CgroupV2ControlPlan {
     pub memory_max: Option<String>,
     pub memory_swap_max: Option<String>,
     pub io_max: Option<String>,
+    pub unenforced_dimensions: Vec<String>,
 }
 
 /// Builds a cgroup v2 control-file plan from a [`ResourceBudget`] and optional
@@ -329,34 +1106,65 @@ pub fn render_cgroup_v2_plan(
 ) -> CgroupV2ControlPlan {
     const CPU_PERIOD_US: u64 = 100_000;
     let cpu_max = budget.cpu_milli.map(|milli| {
-        let quota = milli.saturating_mul(CPU_PERIOD_US) / 1_000;
-        format!("{} {CPU_PERIOD_US}", quota.max(1_000))
+        // L3: `ResourceBudget::validate` enforces `milli >= MIN_CPU_MILLI` (10m = 1000us),
+        // so quota never silently rounds up above a smaller ceiling.
+        let effective_milli = milli.max(MIN_CPU_MILLI);
+        let quota = effective_milli.saturating_mul(CPU_PERIOD_US) / 1_000;
+        format!("{quota} {CPU_PERIOD_US}")
     });
     let cpu_weight = budget.cpu_weight.map(|w| w.to_string());
     let memory_high = budget.memory_high_bytes.map(|b| b.to_string());
     let memory_max = budget.memory_max_bytes.map(|b| b.to_string());
     let memory_swap_max = budget.swap_max_bytes.map(|b| b.to_string());
 
-    let io_max = io_device_maj_min.and_then(|dev| {
-        let mut parts = Vec::new();
-        if let Some(v) = budget.io_read_bps {
-            parts.push(format!("rbps={v}"));
+    let mut unenforced = Vec::new();
+    if budget.storage_bytes.is_some() {
+        unenforced.push("storage_bytes".to_string());
+    }
+    if budget.storage_inodes.is_some() {
+        unenforced.push("storage_inodes".to_string());
+    }
+    if budget.pressure.as_ref().is_some_and(|p| !p.is_empty()) {
+        unenforced.push("pressure".to_string());
+    }
+
+    let io_max = match io_device_maj_min {
+        Some(dev) => {
+            let mut parts = Vec::new();
+            if let Some(v) = budget.io_read_bps {
+                parts.push(format!("rbps={v}"));
+            }
+            if let Some(v) = budget.io_write_bps {
+                parts.push(format!("wbps={v}"));
+            }
+            if let Some(v) = budget.io_read_iops {
+                parts.push(format!("riops={v}"));
+            }
+            if let Some(v) = budget.io_write_iops {
+                parts.push(format!("wiops={v}"));
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(format!("{dev} {}", parts.join(" ")))
+            }
         }
-        if let Some(v) = budget.io_write_bps {
-            parts.push(format!("wbps={v}"));
-        }
-        if let Some(v) = budget.io_read_iops {
-            parts.push(format!("riops={v}"));
-        }
-        if let Some(v) = budget.io_write_iops {
-            parts.push(format!("wiops={v}"));
-        }
-        if parts.is_empty() {
+        None => {
+            if budget.io_read_bps.is_some() {
+                unenforced.push("io_read_bps".to_string());
+            }
+            if budget.io_write_bps.is_some() {
+                unenforced.push("io_write_bps".to_string());
+            }
+            if budget.io_read_iops.is_some() {
+                unenforced.push("io_read_iops".to_string());
+            }
+            if budget.io_write_iops.is_some() {
+                unenforced.push("io_write_iops".to_string());
+            }
             None
-        } else {
-            Some(format!("{dev} {}", parts.join(" ")))
         }
-    });
+    };
 
     CgroupV2ControlPlan {
         cpu_max,
@@ -365,28 +1173,41 @@ pub fn render_cgroup_v2_plan(
         memory_max,
         memory_swap_max,
         io_max,
+        unenforced_dimensions: unenforced,
     }
 }
 
-/// Writes a [`CgroupV2ControlPlan`] to a cgroup v2 directory.
+/// Writes a [`CgroupV2ControlPlan`] to a cgroup v2 directory and resets any previously
+/// written control files whose dimensions were removed.
 pub fn write_cgroup_v2_plan(
     cgroup_dir: &Path,
     plan: &CgroupV2ControlPlan,
+    io_device_maj_min: Option<&str>,
 ) -> Result<(), ScopeStoreError> {
-    let write_opt = |file: &str, value: &Option<String>| -> Result<(), ScopeStoreError> {
+    let write_or_reset = |file: &str,
+                          value: &Option<String>,
+                          reset_val: Option<&str>|
+     -> Result<(), ScopeStoreError> {
+        let path = cgroup_dir.join(file);
         if let Some(v) = value {
-            let path = cgroup_dir.join(file);
             fs::write(&path, format!("{v}\n"))
                 .map_err(|e| ScopeStoreError::Enforcer(format!("write {}: {e}", path.display())))?;
+        } else if let Some(reset) = reset_val
+            && path.exists()
+        {
+            fs::write(&path, format!("{reset}\n"))
+                .map_err(|e| ScopeStoreError::Enforcer(format!("reset {}: {e}", path.display())))?;
         }
         Ok(())
     };
-    write_opt("cpu.max", &plan.cpu_max)?;
-    write_opt("cpu.weight", &plan.cpu_weight)?;
-    write_opt("memory.high", &plan.memory_high)?;
-    write_opt("memory.max", &plan.memory_max)?;
-    write_opt("memory.swap.max", &plan.memory_swap_max)?;
-    write_opt("io.max", &plan.io_max)?;
+    write_or_reset("cpu.max", &plan.cpu_max, Some("max 100000"))?;
+    write_or_reset("cpu.weight", &plan.cpu_weight, Some("100"))?;
+    write_or_reset("memory.high", &plan.memory_high, Some("max"))?;
+    write_or_reset("memory.max", &plan.memory_max, Some("max"))?;
+    write_or_reset("memory.swap.max", &plan.memory_swap_max, Some("max"))?;
+    let io_reset =
+        io_device_maj_min.map(|dev| format!("{dev} rbps=max wbps=max riops=max wiops=max"));
+    write_or_reset("io.max", &plan.io_max, io_reset.as_deref())?;
     Ok(())
 }
 
@@ -395,6 +1216,9 @@ pub fn write_cgroup_v2_plan(
 pub struct CgroupV2ResourceSealEnforcer {
     pub cgroup_root: PathBuf,
     pub io_device_maj_min: Option<String>,
+    /// When `true`, rejects any budget containing dimensions that cgroup v2 cannot enforce
+    /// (e.g. `storage_bytes`, `storage_inodes`, `pressure`, or I/O without `io_device_maj_min`).
+    pub strict_enforcement: bool,
 }
 
 impl CgroupV2ResourceSealEnforcer {
@@ -402,7 +1226,13 @@ impl CgroupV2ResourceSealEnforcer {
         Self {
             cgroup_root: cgroup_root.into(),
             io_device_maj_min,
+            strict_enforcement: false,
         }
+    }
+
+    pub fn with_strict_enforcement(mut self, strict: bool) -> Self {
+        self.strict_enforcement = strict;
+        self
     }
 
     pub fn scope_cgroup_dir(&self, scope: &ResourceScope) -> PathBuf {
@@ -420,14 +1250,24 @@ impl ResourceSealEnforcer for CgroupV2ResourceSealEnforcer {
         &self,
         scope: &ResourceScope,
         budget: &ResourceBudget,
-    ) -> Result<(), ScopeStoreError> {
+    ) -> Result<EnforcerApplyReport, ScopeStoreError> {
         scope.validate()?;
+        budget.validate()?;
+        let plan = render_cgroup_v2_plan(budget, self.io_device_maj_min.as_deref());
+        if self.strict_enforcement && !plan.unenforced_dimensions.is_empty() {
+            return Err(ScopeStoreError::Enforcer(format!(
+                "strict enforcement enabled; cgroup v2 cannot enforce dimensions: {}",
+                plan.unenforced_dimensions.join(", ")
+            )));
+        }
         let dir = self.scope_cgroup_dir(scope);
         fs::create_dir_all(&dir).map_err(|e| {
             ScopeStoreError::Enforcer(format!("create cgroup dir {}: {e}", dir.display()))
         })?;
-        let plan = render_cgroup_v2_plan(budget, self.io_device_maj_min.as_deref());
-        write_cgroup_v2_plan(&dir, &plan)
+        write_cgroup_v2_plan(&dir, &plan, self.io_device_maj_min.as_deref())?;
+        Ok(EnforcerApplyReport {
+            unenforced_dimensions: plan.unenforced_dimensions,
+        })
     }
 }
 
@@ -449,15 +1289,19 @@ pub struct ScopeExtendOutcome {
     pub evaluation: ExtensionEvaluation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<ScopeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unenforced_dimensions: Vec<String>,
 }
 
 /// Coordinates [`ResourceSealStore`], [`ResourceSealEnforcer`], and headroom-aware
-/// multi-dimensional extension evaluation.
+/// multi-dimensional extension evaluation with serialized mutations and rollback on
+/// enforcer failure.
 #[derive(Clone)]
 pub struct ResourceSealBroker {
     pub store: Arc<dyn ResourceSealStore>,
     pub enforcer: Arc<dyn ResourceSealEnforcer>,
     pub policy: ExtensionHeadroomPolicy,
+    mutation_lock: Arc<AsyncMutex<()>>,
 }
 
 impl ResourceSealBroker {
@@ -470,13 +1314,14 @@ impl ResourceSealBroker {
             store,
             enforcer,
             policy,
+            mutation_lock: Arc::new(AsyncMutex::new(())),
         }
     }
 
     pub fn in_memory() -> Self {
         Self::new(
             Arc::new(MemResourceSealStore::new()),
-            Arc::new(RecordingResourceSealEnforcer::new()),
+            Arc::new(NoopResourceSealEnforcer),
             ExtensionHeadroomPolicy::default(),
         )
     }
@@ -501,12 +1346,29 @@ impl ResourceSealBroker {
         budget: ResourceBudget,
         now: DateTime<Utc>,
     ) -> Result<ScopeRecord, ScopeStoreError> {
-        let rec = self
-            .store
-            .upsert_budget(scope.clone(), budget.clone(), now)
-            .await?;
-        self.enforcer.apply_budget(&scope, &rec.budget).await?;
-        Ok(rec)
+        let _guard = self.mutation_lock.lock().await;
+        let key = scope.path();
+        let mutated = self.store.upsert_budget(scope.clone(), budget, now).await?;
+        match self
+            .enforcer
+            .apply_budget(&scope, &mutated.record.budget)
+            .await
+        {
+            Ok(report) => {
+                let updated = self
+                    .store
+                    .mark_enforced(&scope, report.unenforced_dimensions)
+                    .await?;
+                Ok(updated.unwrap_or(mutated.record))
+            }
+            Err(e) => {
+                let _ = self
+                    .store
+                    .rollback_records(vec![(key, mutated.previous)])
+                    .await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn seal_scope(
@@ -515,72 +1377,98 @@ impl ResourceSealBroker {
         seal: ResourceSeal,
         now: DateTime<Utc>,
     ) -> Result<ScopeRecord, ScopeStoreError> {
-        let rec = self.store.set_seal(scope.clone(), seal, now).await?;
-        self.enforcer.apply_budget(&scope, &rec.budget).await?;
-        Ok(rec)
+        self.seal_scope_with_approval(scope, seal, false, None, now)
+            .await
     }
 
-    /// Evaluates `req` against ancestor seals, self seal, live host headroom/PSI,
-    /// and owner approval; if granted, records and enforces the new budget.
+    pub async fn seal_scope_with_approval(
+        &self,
+        scope: ResourceScope,
+        seal: ResourceSeal,
+        owner_approved: bool,
+        approval_id: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ScopeRecord, ScopeStoreError> {
+        let _guard = self.mutation_lock.lock().await;
+        let res = self
+            .store
+            .set_seal(scope.clone(), seal, owner_approved, approval_id, now)
+            .await?;
+
+        let self_report = match self.enforcer.apply_budget(&scope, &res.record.budget).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.store.rollback_records(res.previous_records).await;
+                return Err(e);
+            }
+        };
+
+        for desc in &res.clamped_descendants {
+            match self.enforcer.apply_budget(&desc.scope, &desc.budget).await {
+                Ok(desc_report) => {
+                    let _ = self
+                        .store
+                        .mark_enforced(&desc.scope, desc_report.unenforced_dimensions)
+                        .await;
+                }
+                Err(e) => {
+                    let _ = self.store.rollback_records(res.previous_records).await;
+                    return Err(e);
+                }
+            }
+        }
+
+        let updated = self
+            .store
+            .mark_enforced(&scope, self_report.unenforced_dimensions)
+            .await?;
+        Ok(updated.unwrap_or(res.record))
+    }
+
+    /// Evaluates `req` against ancestor seals, self seal, sibling aggregate quotas,
+    /// live host headroom/PSI, and owner approval; if granted, records and enforces the
+    /// new budget atomically with rollback on enforcer failure.
     pub async fn extend_scope(
         &self,
         req: ScopeExtendRequest,
         host: &HostResourceSnapshot,
         now: DateTime<Utc>,
     ) -> Result<ScopeExtendOutcome, ScopeStoreError> {
-        req.scope.validate()?;
-        req.requested.validate()?;
-
-        let existing = self.store.get_scope(&req.scope).await?;
-        let current_budget = existing
-            .as_ref()
-            .map(|r| r.budget.clone())
-            .unwrap_or_default();
-        let self_seal = existing.as_ref().map(|r| r.seal.clone());
-
-        let mut ancestor_seals = Vec::new();
-        for anc in req.scope.ancestors() {
-            if let Some(anc_rec) = self.store.get_scope(&anc).await? {
-                ancestor_seals.push((anc, anc_rec.seal));
-            }
+        let _guard = self.mutation_lock.lock().await;
+        let res = self
+            .store
+            .evaluate_and_extend(&req, host, &self.policy, now)
+            .await?;
+        if !res.committed {
+            return Ok(ScopeExtendOutcome {
+                evaluation: res.evaluation,
+                record: res.record,
+                unenforced_dimensions: Vec::new(),
+            });
         }
-
-        let eval = validate_extension_against_seal_and_headroom(
-            &req.scope,
-            &current_budget,
-            &req.requested,
-            self_seal.as_ref(),
-            &ancestor_seals,
-            host,
-            &self.policy,
-            req.owner_approved,
-        );
-
-        match &eval {
-            ExtensionEvaluation::AutoGranted { new_budget, .. } => {
-                let rec = self
+        let rec = res
+            .record
+            .expect("committed extend_scope must return a record");
+        match self.enforcer.apply_budget(&req.scope, &rec.budget).await {
+            Ok(report) => {
+                let unenforced = report.unenforced_dimensions;
+                let updated = self
                     .store
-                    .record_extension(ScopeExtensionRecord {
-                        scope: req.scope.clone(),
-                        previous_budget: current_budget,
-                        new_budget: new_budget.clone(),
-                        reason: req.reason,
-                        applied_at: now,
-                        approval_id: req.approval_id,
-                        owner_approved: req.owner_approved,
-                    })
+                    .mark_enforced(&req.scope, unenforced.clone())
                     .await?;
-                self.enforcer.apply_budget(&req.scope, &rec.budget).await?;
                 Ok(ScopeExtendOutcome {
-                    evaluation: eval,
-                    record: Some(rec),
+                    evaluation: res.evaluation,
+                    record: Some(updated.unwrap_or(rec)),
+                    unenforced_dimensions: unenforced,
                 })
             }
-            ExtensionEvaluation::RequiresOwnerApproval { .. }
-            | ExtensionEvaluation::Denied { .. } => Ok(ScopeExtendOutcome {
-                evaluation: eval,
-                record: existing,
-            }),
+            Err(e) => {
+                let _ = self
+                    .store
+                    .rollback_records(vec![(req.scope.path(), res.previous)])
+                    .await;
+                Err(e)
+            }
         }
     }
 }
@@ -760,7 +1648,8 @@ mod tests {
             io_write_iops: Some(2_000),
             ..Default::default()
         };
-        enforcer.apply_budget(&scope, &budget).await.unwrap();
+        let report = enforcer.apply_budget(&scope, &budget).await.unwrap();
+        assert!(report.unenforced_dimensions.is_empty());
 
         let cg_dir = enforcer.scope_cgroup_dir(&scope);
         assert_eq!(
@@ -799,5 +1688,89 @@ mod tests {
                 50u64 << 20
             )
         );
+    }
+
+    #[tokio::test]
+    async fn file_resource_seal_store_persists_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seals.json");
+        let now = Utc::now();
+        let proj = ResourceScope::project("alpha");
+        let ceiling = ResourceBudget {
+            cpu_milli: Some(4_000),
+            memory_max_bytes: Some(8 * GIB),
+            ..Default::default()
+        };
+
+        {
+            let store = FileResourceSealStore::open(&path, ResourceSealLimits::default()).unwrap();
+            store
+                .set_seal(
+                    proj.clone(),
+                    ResourceSeal::sealed(ceiling.clone(), "owner", "persist test", now),
+                    false,
+                    None,
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+
+        let reopened = FileResourceSealStore::open(&path, ResourceSealLimits::default()).unwrap();
+        let loaded = reopened.get_scope(&proj).await.unwrap().unwrap();
+        assert!(loaded.seal.sealed);
+        assert_eq!(loaded.seal.ceiling, ceiling);
+        assert_eq!(loaded.seal_history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sibling_aggregate_quota_blocks_overcommitting_sealed_parent() {
+        let broker = ResourceSealBroker::in_memory();
+        let now = Utc::now();
+        let proj = ResourceScope::project("alpha");
+        broker
+            .seal_scope(
+                proj,
+                ResourceSeal::sealed(
+                    ResourceBudget {
+                        cpu_milli: Some(4_000),
+                        memory_max_bytes: Some(8 * GIB),
+                        ..Default::default()
+                    },
+                    "owner",
+                    "cap",
+                    now,
+                ),
+                now,
+            )
+            .await
+            .unwrap();
+
+        broker
+            .set_budget(
+                ResourceScope::thread("alpha", "t1"),
+                ResourceBudget {
+                    cpu_milli: Some(3_000),
+                    memory_max_bytes: Some(5 * GIB),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
+        let err = broker
+            .set_budget(
+                ResourceScope::thread("alpha", "t2"),
+                ResourceBudget {
+                    cpu_milli: Some(2_000),
+                    memory_max_bytes: Some(4 * GIB),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ScopeStoreError::ParentSealViolation(_)));
     }
 }

@@ -768,10 +768,15 @@ impl McpAclRule {
                         return true;
                     }
                 } else {
-                    // Bare target-scoped Deny (e.g. "prod-db"):
+                    // Bare target-scoped Deny (e.g. "prod-db" or "prod"):
                     // - blocks targetless "{kind}/*" fail-closed
-                    // - blocks "{kind}/{target}" if entry matches target or kind.
-                    if req_target == "*" || entry == req_target || entry == req_kind {
+                    // - blocks "{kind}/{target}" if entry matches target, kind,
+                    //   or any path segment in a hierarchical target (e.g. "project/prod/thread/x").
+                    if req_target == "*"
+                        || entry == req_target
+                        || entry == req_kind
+                        || v.split('/').any(|seg| seg == entry)
+                    {
                         return true;
                     }
                 }
@@ -2405,5 +2410,77 @@ mod tests {
             drop(p);
         }
         assert!(rl.is_limited_key("auth:ip:198.51.100.2").is_ok());
+    }
+
+    #[test]
+    fn scope_deny_matches_bare_segment_and_prefix() {
+        let allow = McpAclRule {
+            id: Some("allow-scopes".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::InternalService],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["scope_status".to_string(), "scope_seal".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        let deny_bare = McpAclRule {
+            id: Some("deny-prod".to_string()),
+            effect: McpAclEffect::Deny,
+            targets: vec!["prod".to_string()],
+            ..allow.clone()
+        };
+        let policy = McpAclPolicy::try_new(vec![allow.clone(), deny_bare]).unwrap();
+        let principal = McpPrincipal {
+            token_id: "tok-1".to_string(),
+            trust_zone: TrustZone::InternalService,
+            org: "acme".to_string(),
+            workspace: "ws".to_string(),
+            pod: None,
+            agent: "svc".to_string(),
+        };
+        assert!(
+            !policy
+                .evaluate(&principal, "scope_status", Some("project/prod"))
+                .is_allow()
+        );
+        assert!(
+            !policy
+                .evaluate(&principal, "scope_status", Some("project/prod/thread/t1"))
+                .is_allow()
+        );
+        assert!(
+            !policy
+                .evaluate(
+                    &principal,
+                    "scope_seal",
+                    Some("project/prod/thread/t1/task/m1")
+                )
+                .is_allow()
+        );
+        assert!(
+            policy
+                .evaluate(&principal, "scope_status", Some("project/prod-2/thread/t1"))
+                .is_allow()
+        );
+
+        let deny_prefix = McpAclRule {
+            id: Some("deny-project-prod".to_string()),
+            effect: McpAclEffect::Deny,
+            targets: vec!["project/prod".to_string()],
+            ..allow.clone()
+        };
+        let policy_prefix = McpAclPolicy::try_new(vec![allow, deny_prefix]).unwrap();
+        assert!(
+            !policy_prefix
+                .evaluate(&principal, "scope_status", Some("project/prod/thread/t1"))
+                .is_allow()
+        );
+        assert!(
+            policy_prefix
+                .evaluate(&principal, "scope_status", Some("project/dev/thread/t1"))
+                .is_allow()
+        );
     }
 }

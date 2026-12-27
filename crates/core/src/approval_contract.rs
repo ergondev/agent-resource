@@ -37,6 +37,8 @@ pub enum ApprovalActionKind {
     HostRaise,
     PodExec,
     SecretRequest,
+    ScopeSeal,
+    ScopeExtend,
     Custom(String),
 }
 
@@ -51,6 +53,8 @@ impl ApprovalActionKind {
             Self::HostRaise => "host_raise",
             Self::PodExec => "pod_exec",
             Self::SecretRequest => "secret_request",
+            Self::ScopeSeal => "scope_seal",
+            Self::ScopeExtend => "scope_extend",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -65,6 +69,8 @@ impl ApprovalActionKind {
             "host_raise" => Self::HostRaise,
             "pod_exec" => Self::PodExec,
             "secret_request" => Self::SecretRequest,
+            "scope_seal" => Self::ScopeSeal,
+            "scope_extend" => Self::ScopeExtend,
             other => Self::Custom(other.to_string()),
         }
     }
