@@ -1,0 +1,296 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.github.io/agent-resource/schemas/project-access-v1.schema.json",
+  "title": "Agent Resource Project Access Contract V1",
+  "description": "Canonical Draft 2020-12 JSON Schema for backend-agnostic project-scoped autonomous read/edit access evaluation (schema_version = 1).",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ProjectAccessRequestV1"
+    },
+    {
+      "$ref": "#/$defs/ProjectAccessDecisionV1"
+    },
+    {
+      "$ref": "#/$defs/ProjectResourceDescriptor"
+    },
+    {
+      "$ref": "#/$defs/VerifiedCallerIdentity"
+    },
+    {
+      "$ref": "#/$defs/ProjectAccessPolicy"
+    }
+  ],
+  "$defs": {
+    "ProjectId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?![.]{1,2}$)[A-Za-z0-9._-]+$",
+      "not": {
+        "pattern": "\\n"
+      }
+    },
+    "ResourceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?!.*[.]{2})[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$",
+      "not": {
+        "pattern": "\\n"
+      }
+    },
+    "HighRiskTag": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "not": {
+        "pattern": "\\n"
+      }
+    },
+    "NamespacePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?![.]{1,2}(/|$))[A-Za-z0-9._-]+(/(?![.]{1,2}(/|$))[A-Za-z0-9._-]+)*$",
+      "not": {
+        "pattern": "\\n"
+      }
+    },
+    "ProjectResourceKind": {
+      "type": "string",
+      "enum": [
+        "secret",
+        "bucket"
+      ]
+    },
+    "ProjectAccessOperation": {
+      "type": "string",
+      "enum": [
+        "read",
+        "edit",
+        "delete_resource",
+        "admin"
+      ]
+    },
+    "ResourceOwnershipScope": {
+      "type": "string",
+      "enum": [
+        "project_owned",
+        "shared_org",
+        "global_root"
+      ]
+    },
+    "ResourceSensitivity": {
+      "type": "string",
+      "enum": [
+        "standard",
+        "high_risk"
+      ]
+    },
+    "ProjectAccessOutcome": {
+      "type": "string",
+      "enum": [
+        "auto_granted",
+        "requires_approval",
+        "denied"
+      ]
+    },
+    "VerifiedCallerIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "principal"
+      ],
+      "properties": {
+        "project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "thread_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^(?!\\s)(?!.*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]+$",
+          "not": {
+            "pattern": "\\n"
+          }
+        },
+        "principal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?!\\s)(?!.*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]+$",
+          "not": {
+            "pattern": "\\n"
+          }
+        }
+      }
+    },
+    "ProjectResourceDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "resource_id",
+        "scope",
+        "sensitivity"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ProjectResourceKind"
+        },
+        "resource_id": {
+          "$ref": "#/$defs/ResourceId"
+        },
+        "owner_project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "scope": {
+          "$ref": "#/$defs/ResourceOwnershipScope"
+        },
+        "sensitivity": {
+          "$ref": "#/$defs/ResourceSensitivity"
+        },
+        "high_risk_tags": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HighRiskTag"
+          }
+        },
+        "require_approval": {
+          "type": "boolean",
+          "default": false
+        },
+        "namespace_path": {
+          "$ref": "#/$defs/NamespacePath"
+        }
+      }
+    },
+    "ProjectAccessRequestV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "kind",
+        "resource_id",
+        "operation"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "kind": {
+          "$ref": "#/$defs/ProjectResourceKind"
+        },
+        "resource_id": {
+          "$ref": "#/$defs/ResourceId"
+        },
+        "operation": {
+          "$ref": "#/$defs/ProjectAccessOperation"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^(?!\\s)(?!.*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]+$",
+          "not": {
+            "pattern": "\\n"
+          }
+        }
+      }
+    },
+    "ProjectAccessPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "autonomous_project_read",
+        "autonomous_project_edit",
+        "autonomous_delete_resource",
+        "autonomous_admin"
+      ],
+      "properties": {
+        "autonomous_project_read": {
+          "type": "boolean",
+          "default": true
+        },
+        "autonomous_project_edit": {
+          "type": "boolean",
+          "default": true
+        },
+        "autonomous_delete_resource": {
+          "type": "boolean",
+          "default": false
+        },
+        "autonomous_admin": {
+          "type": "boolean",
+          "default": false
+        },
+        "protected_resource_patterns": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[\\u0021-\\u007e]+$",
+            "not": {
+              "pattern": "\\n"
+            }
+          }
+        }
+      }
+    },
+    "ProjectAccessDecisionV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "outcome",
+        "reason_code",
+        "kind",
+        "resource_id",
+        "operation",
+        "evaluated_at"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "outcome": {
+          "$ref": "#/$defs/ProjectAccessOutcome"
+        },
+        "reason_code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "not": {
+            "pattern": "\\n"
+          }
+        },
+        "caller_project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "owner_project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "kind": {
+          "$ref": "#/$defs/ProjectResourceKind"
+        },
+        "resource_id": {
+          "$ref": "#/$defs/ResourceId"
+        },
+        "operation": {
+          "$ref": "#/$defs/ProjectAccessOperation"
+        },
+        "evaluated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}

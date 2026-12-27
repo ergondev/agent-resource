@@ -23,6 +23,11 @@ pub const CANONICAL_SCRATCH_MOUNT: &str = "/scratch";
 pub const CANONICAL_CACHE_MOUNT: &str = "/cache";
 /// Canonical container mount point for published artefacts.
 pub const CANONICAL_ARTEFACTS_MOUNT: &str = "/artefacts";
+/// Canonical container mount prefix for external mounts (`/external/{mount_id}`).
+pub const CANONICAL_EXTERNAL_MOUNT_PREFIX: &str = "/external";
+
+/// Reserved environment variable prefixes for external mounts.
+pub const EXTERNAL_MOUNT_RESERVED_ENV_PREFIXES: &[&str] = &["FILEDECK_", "AGENT_DEPOT_EXTERNAL_"];
 
 /// Default host directory root for managed XFS mount points.
 pub const DEFAULT_HOST_MOUNT_ROOT: &str = "/var/lib/agent-resource/mounts";
@@ -109,6 +114,7 @@ pub enum StorageMountClass {
     SharedCache,
     Artefacts,
     RelaySocket,
+    External,
 }
 
 /// Requested read/write access mode for a mount.
@@ -333,13 +339,15 @@ pub enum StorageMountValidationError {
     InvalidField { field: &'static str, detail: String },
 }
 
-/// Returns `true` iff `id` matches `^[A-Za-z0-9._-]{1,128}$`.
+/// Returns `true` iff `id` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
 pub fn is_valid_storage_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_STORAGE_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_STORAGE_ID_LEN
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.')
 }
 
 /// Returns `true` iff `name` matches ASCII-only `^[A-Za-z0-9._-]{1,128}$` (excluding `.` and `..`).
@@ -426,7 +434,7 @@ pub fn normalize_absolute_path(raw: &str) -> String {
     }
 }
 
-fn is_equal_or_under(path: &str, root: &str) -> bool {
+pub(crate) fn is_equal_or_under(path: &str, root: &str) -> bool {
     let norm_path = normalize_absolute_path(path);
     let norm_root = normalize_absolute_path(root);
     if norm_root == "/" {
@@ -447,6 +455,56 @@ fn is_strictly_under(path: &str, root: &str) -> bool {
     norm_path
         .strip_prefix(&norm_root)
         .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Validates that `path` is a canonical external mount path `/external/{mount_id}`.
+///
+/// Requires `mount_id` to be 1..=128 ASCII characters matching `[A-Za-z0-9._-]`,
+/// neither `.` nor `..`, with no trailing slash, extra path segments, or control characters.
+pub fn validate_external_mount_path(path: &str) -> Result<String, StorageMountValidationError> {
+    if path.is_empty() {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: "external mount path must not be empty".to_string(),
+        });
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: "external mount path contains control character or newline".to_string(),
+        });
+    }
+    let Some(rest) = path.strip_prefix("/external/") else {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: format!(
+                "external mount path must start with '{CANONICAL_EXTERNAL_MOUNT_PREFIX}/': {path:?}"
+            ),
+        });
+    };
+    if rest.is_empty() {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: format!("external mount path is missing mount_id: {path:?}"),
+        });
+    }
+    if rest.contains('/') {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: format!(
+                "external mount path must not contain trailing slash or extra segments: {path:?}"
+            ),
+        });
+    }
+    if rest == "." || rest == ".." || !is_valid_storage_id(rest) {
+        return Err(StorageMountValidationError::InvalidPath {
+            field: "container_mount_path",
+            detail: format!(
+                "external mount_id must be 1..={MAX_STORAGE_ID_LEN} ASCII chars matching [A-Za-z0-9._-] and not '.' or '..': {rest:?}"
+            ),
+        });
+    }
+    Ok(format!("{CANONICAL_EXTERNAL_MOUNT_PREFIX}/{rest}"))
 }
 
 /// Ensures `path` is not a protected system mount target for `class`.
@@ -713,6 +771,22 @@ impl HostXfsMountSpec {
         let host_path =
             validate_host_path_allowed("host_mount_path", &self.host_mount_path, policy)?;
         validate_mount_target_not_protected("host_mount_path", &host_path, self.class)?;
+        if self.class == StorageMountClass::External {
+            validate_external_mount_path(&self.container_mount_path)?;
+        } else {
+            let norm_container = normalize_absolute_path(&self.container_mount_path);
+            if norm_container == CANONICAL_EXTERNAL_MOUNT_PREFIX
+                || norm_container.starts_with(&format!("{CANONICAL_EXTERNAL_MOUNT_PREFIX}/"))
+            {
+                return Err(StorageMountValidationError::InvalidField {
+                    field: "container_mount_path",
+                    detail: format!(
+                        "{:?} is reserved exclusively for StorageMountClass::External",
+                        self.container_mount_path
+                    ),
+                });
+            }
+        }
         validate_mount_target_not_protected(
             "container_mount_path",
             &self.container_mount_path,
@@ -831,6 +905,17 @@ impl EphemeralScratchContract {
                     detail: format!("forbidden env var name {k:?}"),
                 });
             }
+            if EXTERNAL_MOUNT_RESERVED_ENV_PREFIXES
+                .iter()
+                .any(|prefix| k.starts_with(prefix))
+            {
+                return Err(StorageMountValidationError::InvalidField {
+                    field: "scratch.env_vars",
+                    detail: format!(
+                        "env var {k:?} uses a reserved external-mount prefix ({EXTERNAL_MOUNT_RESERVED_ENV_PREFIXES:?})"
+                    ),
+                });
+            }
             if v.chars().any(|c| c.is_control()) {
                 return Err(StorageMountValidationError::InvalidField {
                     field: "scratch.env_vars",
@@ -838,8 +923,16 @@ impl EphemeralScratchContract {
                 });
             }
         }
+        let norm_mount = normalize_absolute_path(&self.mount_path);
         for target in &self.durable_targets {
-            validate_safe_absolute_path("scratch.durable_targets", target)?;
+            let norm_target = validate_safe_absolute_path("scratch.durable_targets", target)?;
+            if is_equal_or_under(&norm_target, &norm_mount) {
+                return Err(StorageMountValidationError::ScratchContractViolation {
+                    detail: format!(
+                        "durable_targets entry {norm_target:?} must not be at or under scratch.mount_path {norm_mount:?}"
+                    ),
+                });
+            }
         }
         Ok(())
     }
@@ -889,17 +982,6 @@ impl StorageMountManifestV1 {
             }
             seen_host_paths.push(norm_host);
             let norm_container = normalize_absolute_path(&mount.container_mount_path);
-            if mount.class != StorageMountClass::ScratchEphemeral
-                && (is_equal_or_under(&norm_container, &norm_scratch_container)
-                    || is_equal_or_under(&norm_scratch_container, &norm_container))
-            {
-                return Err(StorageMountValidationError::ScratchContractViolation {
-                    detail: format!(
-                        "non-ephemeral mount {:?} container_mount_path {:?} overlaps scratch mount_path {:?}",
-                        mount.id, norm_container, norm_scratch_container
-                    ),
-                });
-            }
             if seen_container_paths.iter().any(|existing| {
                 is_equal_or_under(&norm_container, existing)
                     || is_equal_or_under(existing, &norm_container)
@@ -907,6 +989,28 @@ impl StorageMountManifestV1 {
                 return Err(StorageMountValidationError::CollidingMountPath {
                     field: "container_mount_path",
                     path: norm_container,
+                });
+            }
+            if mount.class == StorageMountClass::ScratchEphemeral {
+                for target in &self.scratch.durable_targets {
+                    let norm_target = normalize_absolute_path(target);
+                    if is_equal_or_under(&norm_target, &norm_container) {
+                        return Err(StorageMountValidationError::ScratchContractViolation {
+                            detail: format!(
+                                "durable_targets entry {norm_target:?} must not be at or under scratch_ephemeral mount {:?} ({norm_container:?})",
+                                mount.id
+                            ),
+                        });
+                    }
+                }
+            } else if is_equal_or_under(&norm_container, &norm_scratch_container)
+                || is_equal_or_under(&norm_scratch_container, &norm_container)
+            {
+                return Err(StorageMountValidationError::ScratchContractViolation {
+                    detail: format!(
+                        "non-ephemeral mount {:?} container_mount_path {:?} overlaps scratch mount_path {:?}",
+                        mount.id, norm_container, norm_scratch_container
+                    ),
                 });
             }
             seen_container_paths.push(norm_container);
@@ -963,8 +1067,16 @@ impl XfsSnapshotManifestV1 {
             &src,
             StorageMountClass::Workspace,
         )?;
-        let snap = validate_host_path_allowed("snapshot_path", &self.snapshot_path, policy)?;
-        validate_mount_target_not_protected("snapshot_path", &snap, StorageMountClass::Workspace)?;
+        if self.backend == XfsSnapshotBackend::LvmThin && self.snapshot_path.starts_with("/dev/") {
+            validate_device_path_allowed("snapshot_path", &self.snapshot_path, policy)?;
+        } else {
+            let snap = validate_host_path_allowed("snapshot_path", &self.snapshot_path, policy)?;
+            validate_mount_target_not_protected(
+                "snapshot_path",
+                &snap,
+                StorageMountClass::Workspace,
+            )?;
+        }
         validate_rfc3339_timestamp("created_at_rfc3339", &self.created_at_rfc3339)?;
         if let Some(ref sha) = self.sha256_manifest
             && (sha.len() != 64
@@ -1591,5 +1703,311 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn l_r3_6_rejects_durable_targets_at_or_under_scratch_mount_path() {
+        let policy = HostMountPolicy::default();
+        let valid = sample_manifest();
+
+        for bad_target in ["/scratch", "/scratch/", "/scratch/outputs"] {
+            let mut m = valid.clone();
+            m.scratch.durable_targets = vec![bad_target.to_string()];
+            assert!(
+                matches!(
+                    m.validate(&policy),
+                    Err(StorageMountValidationError::ScratchContractViolation { .. })
+                ),
+                "expected rejection for durable_targets entry {bad_target:?}"
+            );
+        }
+
+        // L3: Also reject durable_targets at or under any additional ScratchEphemeral mount.
+        let mut m = valid.clone();
+        m.mounts.push(HostXfsMountSpec {
+            id: "scratch-fast-nvme".to_string(),
+            device_path: "/dev/disk/by-id/nvme-fast-scratch".to_string(),
+            host_mount_path: "/var/lib/agent-resource/mounts/fast".to_string(),
+            container_mount_path: "/fast".to_string(),
+            class: StorageMountClass::ScratchEphemeral,
+            access: MountAccessMode::ReadWrite,
+            filesystem: MountFilesystem::Tmpfs,
+            mount_options: vec!["noatime".to_string(), "size=2g".to_string()],
+            ephemeral: true,
+            allow_live_snapshot: false,
+            allow_auto_repair: false,
+            project_quota_id: None,
+        });
+        for bad_target in ["/fast", "/fast/out"] {
+            m.scratch.durable_targets = vec![bad_target.to_string()];
+            assert!(
+                matches!(
+                    m.validate(&policy),
+                    Err(StorageMountValidationError::ScratchContractViolation { .. })
+                ),
+                "expected rejection for durable_targets entry {bad_target:?} under /fast ScratchEphemeral mount"
+            );
+        }
+    }
+
+    #[test]
+    fn m5_rejects_leading_dot_and_leading_punctuation_identifiers() {
+        for bad_id in [".", "..", ".hidden", "-leading", "_leading", ""] {
+            assert!(
+                !is_valid_storage_id(bad_id),
+                "expected is_valid_storage_id to reject {bad_id:?}"
+            );
+        }
+        for good_id in ["a", "0", "ws-main", "vol_1.2", "Snap01.v2"] {
+            assert!(
+                is_valid_storage_id(good_id),
+                "expected is_valid_storage_id to accept {good_id:?}"
+            );
+        }
+
+        let policy = HostMountPolicy::default();
+        for bad_vol in [".", "..", ".hidden"] {
+            let mut snap = sample_snapshot();
+            snap.volume_id = bad_vol.to_string();
+            assert!(matches!(
+                snap.validate(&policy),
+                Err(StorageMountValidationError::InvalidIdentifier {
+                    field: "volume_id",
+                    ..
+                })
+            ));
+        }
+
+        let schema: serde_json::Value =
+            serde_json::from_str(storage_mount_v1_schema_json()).expect("schema JSON must parse");
+        let validator = jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .expect("schema must compile as Draft 2020-12");
+
+        for bad_id in [".", "..", ".hidden", "-dash"] {
+            let mut doc = serde_json::to_value(sample_snapshot()).unwrap();
+            doc["volume_id"] = json!(bad_id);
+            assert!(
+                !validator.is_valid(&doc),
+                "expected schema to reject volume_id {bad_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_mount_path_and_class_validation() {
+        assert_eq!(CANONICAL_EXTERNAL_MOUNT_PREFIX, "/external");
+        assert_eq!(
+            EXTERNAL_MOUNT_RESERVED_ENV_PREFIXES,
+            &["FILEDECK_", "AGENT_DEPOT_EXTERNAL_"]
+        );
+
+        // Serde round-trip for StorageMountClass::External.
+        let encoded = serde_json::to_string(&StorageMountClass::External).unwrap();
+        assert_eq!(encoded, "\"external\"");
+        let decoded: StorageMountClass = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, StorageMountClass::External);
+
+        // Valid /external/{mount_id} paths.
+        for ok in [
+            "/external/a",
+            "/external/my-data_01.v2",
+            &format!("/external/{}", "a".repeat(MAX_STORAGE_ID_LEN)),
+        ] {
+            assert_eq!(
+                validate_external_mount_path(ok).as_deref(),
+                Ok(ok),
+                "expected valid external path: {ok}"
+            );
+        }
+
+        // Invalid external mount paths.
+        let too_long = format!("/external/{}", "a".repeat(MAX_STORAGE_ID_LEN + 1));
+        for bad in [
+            "",
+            "/external",
+            "/external/",
+            "/external/.",
+            "/external/..",
+            "/external/a/",
+            "/external/a/b",
+            "/external/../etc",
+            "/external//a",
+            "//external/a",
+            "/other/a",
+            "/external/has space",
+            "/external/café",
+            "/external/bad\nname",
+            "/external/bad\0name",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_external_mount_path(bad).is_err(),
+                "expected external path rejection for {bad:?}"
+            );
+        }
+
+        let policy = HostMountPolicy::default();
+
+        // Read-only external mount succeeds.
+        let mut m = sample_manifest();
+        m.mounts.push(HostXfsMountSpec {
+            id: "ext-ro".to_string(),
+            device_path: "/dev/disk/by-id/nvme-ext".to_string(),
+            host_mount_path: "/var/lib/agent-resource/mounts/ext-ro".to_string(),
+            container_mount_path: "/external/datasets_2026".to_string(),
+            class: StorageMountClass::External,
+            access: MountAccessMode::ReadOnly,
+            filesystem: MountFilesystem::Bind,
+            mount_options: vec!["noatime".to_string(), "ro".to_string()],
+            ephemeral: false,
+            allow_live_snapshot: false,
+            allow_auto_repair: false,
+            project_quota_id: None,
+        });
+        assert!(m.validate(&policy).is_ok());
+
+        // Read-write external mount succeeds.
+        m.mounts[2].access = MountAccessMode::ReadWrite;
+        m.mounts[2].mount_options = vec!["noatime".to_string(), "rw".to_string()];
+        assert!(m.validate(&policy).is_ok());
+
+        // External mount with invalid container path fails closed.
+        for bad_container in [
+            "/external",
+            "/external/",
+            "/external/..",
+            "/external/a/b",
+            "/etc/passwd",
+        ] {
+            let mut bad = m.clone();
+            bad.mounts[2].container_mount_path = bad_container.to_string();
+            assert!(
+                bad.validate(&policy).is_err(),
+                "expected manifest rejection for external container path {bad_container:?}"
+            );
+        }
+
+        // External mount with protected / outside-policy host path fails closed.
+        for bad_host in ["/etc/secret", "/proc/1", "/opt/other/ext"] {
+            let mut bad = m.clone();
+            bad.mounts[2].host_mount_path = bad_host.to_string();
+            assert!(
+                bad.validate(&policy).is_err(),
+                "expected manifest rejection for external host path {bad_host:?}"
+            );
+        }
+
+        // Schema validates manifests containing class = "external".
+        let schema: serde_json::Value =
+            serde_json::from_str(storage_mount_v1_schema_json()).expect("schema JSON must parse");
+        let validator = jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .expect("schema must compile as Draft 2020-12");
+        let val = serde_json::to_value(&m).unwrap();
+        assert!(
+            validator.is_valid(&val),
+            "valid external mount manifest rejected by schema: {:?}",
+            validator.iter_errors(&val).collect::<Vec<_>>()
+        );
+
+        // L1: Non-external classes must not mount at /external or /external/...
+        for bad_path in ["/external", "/external/media", "/external/a/b"] {
+            let mut bad = sample_manifest();
+            bad.mounts[0].container_mount_path = bad_path.to_string();
+            assert!(
+                bad.validate(&policy).is_err(),
+                "non-external mount must not target {bad_path:?}"
+            );
+        }
+
+        // L2: Scratch env_vars must reject reserved external-mount prefixes.
+        for bad_env in [
+            "FILEDECK_URL",
+            "FILEDECK_TOKEN",
+            "AGENT_DEPOT_EXTERNAL_MOUNTS",
+        ] {
+            let mut bad = sample_manifest();
+            bad.scratch
+                .env_vars
+                .insert(bad_env.to_string(), "value".to_string());
+            assert!(
+                bad.validate(&policy).is_err(),
+                "scratch env_vars must reject reserved prefix key {bad_env:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compatibility_json_conforms_to_v1_and_matches_workspace() {
+        let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let compat_path = root_dir.join("compatibility.json");
+        let raw = std::fs::read_to_string(&compat_path).expect("compatibility.json must exist");
+        let doc: serde_json::Value =
+            serde_json::from_str(&raw).expect("compatibility.json must be valid JSON");
+
+        assert_eq!(doc["schemaVersion"], "agent-foundry.compatibility.v1");
+        assert_eq!(doc["repository"], "ergondev/agent-resource");
+        assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            doc["nextVersion"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "nextVersion must be non-empty"
+        );
+
+        let contracts = doc["contracts"]
+            .as_object()
+            .expect("contracts must be an object");
+        assert!(!contracts.is_empty());
+        for (name, entry) in contracts {
+            assert!(
+                entry["schemaVersion"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "contract {name} missing schemaVersion"
+            );
+            assert!(
+                entry["version"].as_str().is_some_and(|s| !s.is_empty()),
+                "contract {name} missing version"
+            );
+            let schema_path = entry["schemaPath"]
+                .as_str()
+                .expect("contract missing schemaPath");
+            assert!(
+                root_dir.join(schema_path).is_file(),
+                "contract {name} schemaPath {schema_path:?} does not exist in repo"
+            );
+            assert!(
+                entry.get("specPath").is_some(),
+                "contract {name} missing specPath key"
+            );
+        }
+
+        let peers = doc["peers"].as_object().expect("peers must be an object");
+        assert!(peers.contains_key("agent-foundry"));
+        assert!(peers.contains_key("agent-depot"));
+        assert!(peers.contains_key("agent-toolset"));
+        for (peer_name, peer) in peers {
+            assert!(
+                peer["repository"].as_str().is_some_and(|s| s.contains('/')),
+                "peer {peer_name} missing valid repository"
+            );
+            assert!(
+                peer["versionRange"].as_str().is_some_and(|s| !s.is_empty()),
+                "peer {peer_name} missing versionRange"
+            );
+            assert!(
+                peer["contracts"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty()),
+                "peer {peer_name} missing non-empty contracts"
+            );
+        }
     }
 }

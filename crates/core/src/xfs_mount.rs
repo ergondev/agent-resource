@@ -110,6 +110,15 @@ pub enum XfsMountError {
 pub trait MountTableInspector: Send + Sync {
     fn read_mounts(&self) -> Result<Vec<MountInfoEntry>, XfsMountError>;
 
+    /// Reads the host mount table, failing closed if a malformed or non-UTF-8 entry
+    /// matches `expected_mm`.
+    fn read_mounts_for_device(
+        &self,
+        _expected_mm: (u32, u32),
+    ) -> Result<Vec<MountInfoEntry>, XfsMountError> {
+        self.read_mounts()
+    }
+
     fn find_mount(&self, mount_point: &str) -> Result<Option<MountInfoEntry>, XfsMountError> {
         let target = normalize_absolute_path(mount_point);
         let mounts = self.read_mounts()?;
@@ -251,6 +260,16 @@ impl ProcMountInfoInspector {
         content: &[u8],
         target: Option<&str>,
     ) -> Result<Vec<MountInfoEntry>, XfsMountError> {
+        Self::parse_mountinfo_bytes_for_target_or_device(content, target, None)
+    }
+
+    /// Parses raw `/proc/self/mountinfo` bytes, failing closed if a malformed or non-UTF-8 line
+    /// matches either `target` mount point or `expected_mm` device `major:minor`.
+    pub fn parse_mountinfo_bytes_for_target_or_device(
+        content: &[u8],
+        target: Option<&str>,
+        expected_mm: Option<(u32, u32)>,
+    ) -> Result<Vec<MountInfoEntry>, XfsMountError> {
         let mut entries = Vec::new();
         let norm_target = target.map(normalize_absolute_path);
         for raw_line in content.split(|&b| b == b'\n') {
@@ -268,10 +287,23 @@ impl ProcMountInfoInspector {
                     detail: "malformed or non-UTF-8 mountinfo entry matching target mount point"
                         .to_string(),
                 });
+            } else if let Some(want_mm) = expected_mm
+                && line_major_minor_matches(line, want_mm)
+            {
+                return Err(XfsMountError::Io {
+                    path: PathBuf::from(format!("{}:{}", want_mm.0, want_mm.1)),
+                    detail: "malformed or non-UTF-8 mountinfo entry matching device major:minor"
+                        .to_string(),
+                });
             }
         }
         Ok(entries)
     }
+}
+
+fn line_major_minor_matches(line: &[u8], expected_mm: (u32, u32)) -> bool {
+    let fields = split_ascii_spaces(line);
+    fields.len() >= 3 && parse_major_minor(fields[2]) == Some(expected_mm)
 }
 
 fn line_mount_point_matches(line: &[u8], normalized_target: &str) -> bool {
@@ -338,6 +370,17 @@ impl MountTableInspector for ProcMountInfoInspector {
             detail: e.to_string(),
         })?;
         Self::parse_mountinfo_bytes(&content)
+    }
+
+    fn read_mounts_for_device(
+        &self,
+        expected_mm: (u32, u32),
+    ) -> Result<Vec<MountInfoEntry>, XfsMountError> {
+        let content = fs::read(&self.path).map_err(|e| XfsMountError::Io {
+            path: self.path.clone(),
+            detail: e.to_string(),
+        })?;
+        Self::parse_mountinfo_bytes_for_target_or_device(&content, None, Some(expected_mm))
     }
 
     fn find_mount(&self, mount_point: &str) -> Result<Option<MountInfoEntry>, XfsMountError> {
@@ -481,7 +524,7 @@ pub fn reject_symlink_components(path: &Path) -> Result<(), XfsMountError> {
 /// Opens `path` as a directory by walking each component from `/` with
 /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
 #[cfg(unix)]
-fn open_dir_nofollow(path: &Path) -> Result<fs::File, XfsMountError> {
+pub(crate) fn open_dir_nofollow(path: &Path) -> Result<fs::File, XfsMountError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -789,7 +832,7 @@ fn verify_xfs_mount_entry(
     Ok(())
 }
 
-fn resolve_command_binary(
+pub(crate) fn resolve_command_binary(
     override_path: Option<&Path>,
     candidates: &[&str],
 ) -> Result<PathBuf, String> {
@@ -828,11 +871,52 @@ pub(crate) fn is_kernel_corruption_mount_stderr(stderr: &str) -> bool {
         || lower.contains("ebadmsg")
 }
 
-fn run_command_with_timeout(
-    mut cmd: Command,
+/// Maximum bytes captured from a child command's stdout/stderr pipe.
+const MAX_COMMAND_OUTPUT_BYTES: u64 = 1024 * 1024;
+
+/// Maximum grace window to poll `try_wait` after sending `SIGKILL` to a timed-out child.
+/// Bounds reaping so a child stuck in `TASK_UNINTERRUPTIBLE` (`D`-state) never hangs callers.
+const SIGKILL_REAP_GRACE: Duration = Duration::from_millis(500);
+
+/// Captured output from a bounded child command execution.
+#[derive(Debug, Clone)]
+pub(crate) struct CommandRunOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Failure modes from [`run_command_with_timeout_captured`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommandRunError {
+    TimedOut(Duration),
+    Failed(String),
+}
+
+impl std::fmt::Display for CommandRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut(timeout) => write!(f, "command timed out after {}s", timeout.as_secs()),
+            Self::Failed(detail) => f.write_str(detail),
+        }
+    }
+}
+
+pub(crate) fn run_command_with_timeout(
+    cmd: Command,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, String), String> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = run_command_with_timeout_captured(cmd, timeout).map_err(|e| e.to_string())?;
+    Ok((out.status, out.stderr))
+}
+
+pub(crate) fn run_command_with_timeout_captured(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<CommandRunOutput, CommandRunError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -846,25 +930,27 @@ fn run_command_with_timeout(
             });
         }
     }
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CommandRunError::Failed(e.to_string()))?;
     let pid = child.id();
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
     let (out_tx, out_rx) = std::sync::mpsc::channel();
     let (err_tx, err_rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(ref mut out) = stdout_pipe {
-            let _ = out.read_to_end(&mut buf);
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
         }
         let _ = out_tx.send(buf);
     });
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(ref mut err) = stderr_pipe {
-            let _ = err.read_to_end(&mut buf);
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
         }
         let _ = err_tx.send(buf);
     });
@@ -878,7 +964,15 @@ fn run_command_with_timeout(
             }
         }
         let _ = child.kill();
-        let _ = child.wait();
+        // Bounded reap: never call unbounded child.wait() because an unkillable D-state child
+        // would hang forever and block critical cleanup (e.g. filesystem unfreeze).
+        let reap_deadline = Instant::now() + SIGKILL_REAP_GRACE;
+        while Instant::now() < reap_deadline {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     };
 
     let start = Instant::now();
@@ -891,7 +985,7 @@ fn run_command_with_timeout(
                     let drain_timeout = Duration::from_millis(250);
                     let _ = out_rx.recv_timeout(drain_timeout);
                     let _ = err_rx.recv_timeout(drain_timeout);
-                    return Err(format!("command timed out after {}s", timeout.as_secs()));
+                    return Err(CommandRunError::TimedOut(timeout));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -900,16 +994,21 @@ fn run_command_with_timeout(
                 let drain_timeout = Duration::from_millis(250);
                 let _ = out_rx.recv_timeout(drain_timeout);
                 let _ = err_rx.recv_timeout(drain_timeout);
-                return Err(e.to_string());
+                return Err(CommandRunError::Failed(e.to_string()));
             }
         }
     };
 
     let drain_timeout = Duration::from_millis(500);
-    let _ = out_rx.recv_timeout(drain_timeout);
+    let stdout_bytes = out_rx.recv_timeout(drain_timeout).unwrap_or_default();
     let stderr_bytes = err_rx.recv_timeout(drain_timeout).unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-    Ok((status, stderr))
+    Ok(CommandRunOutput {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Linux XFS mount driver invoking explicit absolute `mount`/`umount` binaries (zero shell).
@@ -1064,8 +1163,9 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
         #[cfg(unix)]
         let (parent_file, leaf) = open_parent_and_verify_leaf_dir(target_path)?;
 
-        // M-R2-2: Reject devices already mounted outside policy.allowed_host_roots (e.g. host `/`).
-        let mounts = self.inspector.read_mounts()?;
+        // M-R2-2 / L-R3-4: Reject devices already mounted outside policy.allowed_host_roots (e.g. host `/`),
+        // failing closed if a malformed/non-UTF-8 mountinfo line matches the device major:minor.
+        let mounts = self.inspector.read_mounts_for_device(expected_mm)?;
         if let Some(ext_mount) = mounts.iter().find(|m| {
             m.major_minor == expected_mm
                 && validate_host_path_allowed("mount_point", &m.mount_point, policy).is_err()
@@ -1311,7 +1411,7 @@ pub struct EphemeralScratchMarker {
     pub volatile_notice: String,
 }
 
-fn random_hex_nonce() -> Result<String, XfsMountError> {
+pub(crate) fn random_hex_nonce() -> Result<String, XfsMountError> {
     let mut bytes = [0u8; 16];
     let mut f = fs::File::open("/dev/urandom").map_err(|e| XfsMountError::Io {
         path: PathBuf::from("/dev/urandom"),
@@ -2306,5 +2406,32 @@ mod tests {
             drv_exit1.mount_xfs(&spec, &policy),
             Err(XfsMountError::MountCommandFailed { .. })
         ));
+    }
+
+    #[test]
+    fn l_r3_4_mountinfo_fails_closed_on_non_utf8_line_matching_device_major_minor() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"10 1 259:1 / /var/lib/agent-resource/mounts/ws rw,nosuid,nodev - xfs /dev/nvme\xff rw\n",
+        );
+        // Unrelated non-UTF-8 line with a different major:minor is still ignored.
+        raw.extend_from_slice(b"11 1 8:1 / /other rw - ext4 /dev/sd\xff rw\n");
+
+        assert!(
+            ProcMountInfoInspector::parse_mountinfo_bytes_for_target_or_device(
+                &raw,
+                None,
+                Some((259, 1))
+            )
+            .is_err()
+        );
+        assert!(
+            ProcMountInfoInspector::parse_mountinfo_bytes_for_target_or_device(
+                &raw,
+                None,
+                Some((7, 0))
+            )
+            .is_ok()
+        );
     }
 }
