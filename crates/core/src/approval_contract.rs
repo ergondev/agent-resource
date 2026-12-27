@@ -661,6 +661,8 @@ mod tests {
             (ApprovalActionKind::HostRaise, "\"host_raise\""),
             (ApprovalActionKind::PodExec, "\"pod_exec\""),
             (ApprovalActionKind::SecretRequest, "\"secret_request\""),
+            (ApprovalActionKind::ScopeSeal, "\"scope_seal\""),
+            (ApprovalActionKind::ScopeExtend, "\"scope_extend\""),
             (
                 ApprovalActionKind::Custom("custom_action".to_string()),
                 "\"custom_action\"",
@@ -1051,6 +1053,8 @@ mod tests {
             ApprovalActionKind::HostRaise,
             ApprovalActionKind::PodExec,
             ApprovalActionKind::SecretRequest,
+            ApprovalActionKind::ScopeSeal,
+            ApprovalActionKind::ScopeExtend,
         ]
         .iter()
         .map(|v| serde_json::to_value(v).unwrap())

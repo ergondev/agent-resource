@@ -659,10 +659,20 @@ pub fn build_pod_exec_request(
     finalize_request(req, explicit_approval_id)
 }
 
+/// Extracts only deterministic seal fields (`sealed`, `ceiling`) for hashing and
+/// deduplication so timestamps (`sealed_at`) never break approval redemption.
+fn canonical_seal_target(seal: &ResourceSeal) -> serde_json::Value {
+    json!({
+        "sealed": seal.sealed,
+        "ceiling": seal.ceiling,
+    })
+}
+
 /// Builds a `StructuredApprovalRequest` for unsealing or relaxing a resource scope seal.
 ///
 /// Binds `(scope, caller_id, current_seal, target_seal)` into `request_hash` with
-/// `ApprovalGrantScope::OneShot`.
+/// `ApprovalGrantScope::OneShot`. Only deterministic seal fields (`sealed`, `ceiling`)
+/// are included so `sealed_at` timestamps never cause `approval_mismatch`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_scope_seal_request(
     subject: ApprovalSubject,
@@ -699,8 +709,8 @@ pub fn build_scope_seal_request(
         target: json!({
             "scope": scope_path,
             "caller": caller_id,
-            "current_seal": current_seal,
-            "target_seal": target_seal,
+            "current_seal": canonical_seal_target(current_seal),
+            "target_seal": canonical_seal_target(target_seal),
         }),
         controls: Vec::new(),
     };

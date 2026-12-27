@@ -113,11 +113,11 @@ fn validate_scope_ident(field: &str, value: &str) -> Result<(), ResourceSealErro
     }
     if !bytes
         .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'%'))
     {
         return Err(ResourceSealError::InvalidScope {
             field: field.to_string(),
-            detail: "must contain only ASCII [A-Za-z0-9._-] characters".to_string(),
+            detail: "must contain only ASCII [A-Za-z0-9._-:%] characters".to_string(),
         });
     }
     Ok(())
@@ -393,6 +393,23 @@ impl PressureCap {
         }
     }
 
+    pub fn max_per_dimension(&self, other: &Self) -> Self {
+        let max_opt = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        Self {
+            some_avg10: max_opt(self.some_avg10, other.some_avg10),
+            some_avg60: max_opt(self.some_avg60, other.some_avg60),
+            some_avg300: max_opt(self.some_avg300, other.some_avg300),
+            full_avg10: max_opt(self.full_avg10, other.full_avg10),
+            full_avg60: max_opt(self.full_avg60, other.full_avg60),
+            full_avg300: max_opt(self.full_avg300, other.full_avg300),
+        }
+    }
+
     pub fn relaxed_or_removed_vs(&self, previous: &Self, prefix: &str) -> Option<String> {
         for (name, prev, cur) in [
             ("some_avg10", previous.some_avg10, self.some_avg10),
@@ -588,6 +605,20 @@ impl PressureThresholds {
             cpu: tight_opt(self.cpu, other.cpu),
             memory: tight_opt(self.memory, other.memory),
             io: tight_opt(self.io, other.io),
+        }
+    }
+
+    pub fn max_per_dimension(&self, other: &Self) -> Self {
+        let max_opt = |a: Option<PressureCap>, b: Option<PressureCap>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max_per_dimension(&y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        Self {
+            cpu: max_opt(self.cpu, other.cpu),
+            memory: max_opt(self.memory, other.memory),
+            io: max_opt(self.io, other.io),
         }
     }
 
@@ -791,6 +822,70 @@ impl ResourceBudget {
             io_write_iops: requested.io_write_iops.or(self.io_write_iops),
             pressure,
         }
+    }
+
+    /// Combines two budgets by taking the per-dimension maximum (`max`).
+    pub fn max_per_dimension(&self, other: &Self) -> Self {
+        let max_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        let pressure = match (&self.pressure, &other.pressure) {
+            (Some(a), Some(b)) => Some(a.max_per_dimension(b)),
+            (Some(a), None) => Some(*a),
+            (None, Some(b)) => Some(*b),
+            (None, None) => None,
+        };
+        Self {
+            cpu_milli: max_u64(self.cpu_milli, other.cpu_milli),
+            cpu_weight: max_u64(self.cpu_weight, other.cpu_weight),
+            memory_high_bytes: max_u64(self.memory_high_bytes, other.memory_high_bytes),
+            memory_max_bytes: max_u64(self.memory_max_bytes, other.memory_max_bytes),
+            swap_max_bytes: max_u64(self.swap_max_bytes, other.swap_max_bytes),
+            storage_bytes: max_u64(self.storage_bytes, other.storage_bytes),
+            storage_inodes: max_u64(self.storage_inodes, other.storage_inodes),
+            io_read_bps: max_u64(self.io_read_bps, other.io_read_bps),
+            io_write_bps: max_u64(self.io_write_bps, other.io_write_bps),
+            io_read_iops: max_u64(self.io_read_iops, other.io_read_iops),
+            io_write_iops: max_u64(self.io_write_iops, other.io_write_iops),
+            pressure,
+        }
+    }
+
+    /// Returns `true` if `self` increases any resource dimension (or adds a new dimension
+    /// or relaxes/removes a pressure cap) compared to `previous`.
+    pub fn increases_over(&self, previous: &Self) -> bool {
+        for (cur, prev) in [
+            (self.cpu_milli, previous.cpu_milli),
+            (self.cpu_weight, previous.cpu_weight),
+            (self.memory_high_bytes, previous.memory_high_bytes),
+            (self.memory_max_bytes, previous.memory_max_bytes),
+            (self.swap_max_bytes, previous.swap_max_bytes),
+            (self.storage_bytes, previous.storage_bytes),
+            (self.storage_inodes, previous.storage_inodes),
+            (self.io_read_bps, previous.io_read_bps),
+            (self.io_write_bps, previous.io_write_bps),
+            (self.io_read_iops, previous.io_read_iops),
+            (self.io_write_iops, previous.io_write_iops),
+        ] {
+            match (cur, prev) {
+                (Some(c), Some(p)) if c > p => return true,
+                (Some(_), None) => return true,
+                _ => {}
+            }
+        }
+        match (&previous.pressure, &self.pressure) {
+            (Some(prev_p), Some(cur_p)) if !prev_p.is_empty() => {
+                if cur_p.relaxed_or_removed_vs(prev_p).is_some() {
+                    return true;
+                }
+            }
+            (Some(prev_p), None) if !prev_p.is_empty() => return true,
+            _ => {}
+        }
+        false
     }
 
     /// Combines two ceilings by taking the tightest (`min`) limit on every dimension.

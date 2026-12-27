@@ -60,6 +60,7 @@ Configure the generic HTTP backend or inject a custom `Arc<dyn ApprovalBackend>`
 | `APPROVAL_BACKEND_TOKEN_FILE` | `broker`, `agent` | Optional path to a non-empty bearer token file (re-read on each request to support secret rotation). |
 | `APPROVAL_CALLBACK_HMAC_SECRET_FILE` | `broker` | Optional path to a shared HMAC-SHA256 secret file. When set, mounts `POST /v1/approvals/callback`, verifying `X-Approval-Timestamp` (RFC 3339, +-5 minute skew), replay protection (`409 callback_replay`), and constant-time `X-Approval-Signature: sha256=<hex>` over `<timestamp>.<raw_body>`. |
 | `AGENT_RESOURCE_HOST_LEDGER_PATH` | `agent` | Path to the persistent JSON `FileLedger` for single-use host raise approval claims (defaults to `$XDG_STATE_HOME/agent-resource/host-ledger.json`, `$HOME/.local/state/agent-resource/host-ledger.json`, or `/var/lib/agent-resource/host-ledger.json`). |
+| `RESOURCE_SEAL_STATE_PATH` | `broker` | Optional path to the durable JSON `FileResourceSealStore` file (with sibling `.lock` file) so resource seals and budgets survive broker restarts. When unset, the broker logs a warning and falls back to an in-memory store. |
 
 ## Core Feature Flags
 

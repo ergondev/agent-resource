@@ -27,7 +27,9 @@
             "pod_raise",
             "host_raise",
             "pod_exec",
-            "secret_request"
+            "secret_request",
+            "scope_seal",
+            "scope_extend"
           ]
         },
         {

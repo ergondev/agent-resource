@@ -1989,15 +1989,24 @@ impl BrokerMcpExecutor {
             return McpToolExecutionOutput::err("invalid_scope", e.to_string());
         }
 
-        let existing_seal = match self.state.resource_seals.get_scope(&scope).await {
-            Ok(Some(rec)) => Some(rec.seal),
-            Ok(None) => None,
+        let existing_rec = match self.state.resource_seals.get_scope(&scope).await {
+            Ok(rec) => rec,
             Err(e) => return scope_store_err_to_mcp(e),
         };
+        let expected_revision = existing_rec.as_ref().map(|r| r.revision).unwrap_or(0);
+        let existing_seal = existing_rec.map(|r| r.seal);
         let needs_approval = existing_seal
             .as_ref()
             .and_then(|cur| ResourceSeal::relaxation_reason(cur, &seal))
             .is_some();
+
+        let host_node = if ctx.principal.trust_zone == TrustZone::InClusterPod {
+            subject.node.clone()
+        } else {
+            String::new()
+        };
+        let host = (self.state.host_resource)(&host_node)
+            .unwrap_or_else(HostResourceSnapshot::unavailable);
 
         let (owner_approved, approved_id, claimed_id) = if needs_approval {
             let cur = existing_seal.unwrap_or_default();
@@ -2040,7 +2049,15 @@ impl BrokerMcpExecutor {
         match self
             .state
             .resource_seals
-            .seal_scope_with_approval(scope, seal, owner_approved, approved_id, now)
+            .seal_scope_checked(
+                scope,
+                seal,
+                owner_approved,
+                approved_id,
+                Some(expected_revision),
+                &host,
+                now,
+            )
             .await
         {
             Ok(record) => McpToolExecutionOutput::ok(serde_json::json!({
@@ -2223,6 +2240,10 @@ fn scope_store_err_to_mcp(err: ScopeStoreError) -> McpToolExecutionOutput {
         }
         ScopeStoreError::Sealed(m) => McpToolExecutionOutput::err("scope_sealed", m),
         ScopeStoreError::ApprovalRequired(m) => McpToolExecutionOutput::err("approval_required", m),
+        ScopeStoreError::Conflict(m) => McpToolExecutionOutput::err("scope_conflict", m),
+        ScopeStoreError::HeadroomDenied { code, reason } => {
+            McpToolExecutionOutput::err(&code, reason)
+        }
         ScopeStoreError::CapacityExceeded(m) => McpToolExecutionOutput::err("capacity_exceeded", m),
         ScopeStoreError::Enforcer(m) => {
             eprintln!("mcp scope enforcer error: {m}");
@@ -6528,17 +6549,29 @@ fn pod_can_access_scope(
     id: &IdentifiedPod,
     lineage: &[String],
     scope: &ResourceScope,
-    _mutating: bool,
+    mutating: bool,
 ) -> bool {
-    let bound_project = pod_bound_project(id);
-    if let Some(proj) = bound_project
-        && scope.project_id() != proj
-    {
+    // H-B: Fail closed when the pod has no project binding label/annotation.
+    let Some(bound_project) = pod_bound_project(id) else {
+        return false;
+    };
+    if scope.project_id() != bound_project {
         return false;
     }
     match scope.thread_id() {
-        Some(tid) => lineage.iter().any(|t| t == tid),
-        None => bound_project == Some(scope.project_id()),
+        Some(tid) => {
+            if mutating {
+                // H-C: Normal pod writes are restricted to its own thread scope and its
+                // child micro-task scopes (never a parent or ancestor thread scope).
+                !id.caller.thread.is_empty() && tid == id.caller.thread
+            } else {
+                lineage.iter().any(|t| t == tid)
+            }
+        }
+        None => {
+            // H-C: Project-level mutations require an operator/privileged principal, not a pod.
+            !mutating
+        }
     }
 }
 
@@ -6668,6 +6701,21 @@ async fn claim_scope_approval(
     Ok(claim_id)
 }
 
+fn scope_extension_denied_status(code: &str) -> StatusCode {
+    if code == "parent_seal_exceeded" {
+        StatusCode::FORBIDDEN
+    } else if code.starts_with("invalid_") {
+        StatusCode::BAD_REQUEST
+    } else if code == "host_telemetry_unavailable"
+        || (code.starts_with("host_")
+            && (code.ends_with("_unknown") || code.ends_with("_unavailable")))
+    {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::CONFLICT
+    }
+}
+
 fn scope_store_err_to_api(err: ScopeStoreError) -> ApiError {
     match err {
         ScopeStoreError::Validation(e) => {
@@ -6680,6 +6728,10 @@ fn scope_store_err_to_api(err: ScopeStoreError) -> ApiError {
         ScopeStoreError::Sealed(m) => ApiError::new(StatusCode::FORBIDDEN, "scope_sealed", m),
         ScopeStoreError::ApprovalRequired(m) => {
             ApiError::new(StatusCode::FORBIDDEN, "approval_required", m)
+        }
+        ScopeStoreError::Conflict(m) => ApiError::new(StatusCode::CONFLICT, "scope_conflict", m),
+        ScopeStoreError::HeadroomDenied { code, reason } => {
+            ApiError::new(scope_extension_denied_status(&code), code, reason)
         }
         ScopeStoreError::CapacityExceeded(m) => {
             ApiError::new(StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded", m)
@@ -6831,20 +6883,74 @@ async fn handle_scopes_budget(
     if let Err(e) = authorize_pod_for_scope(&id, &lineage, &scope, true) {
         return e.into_response();
     }
-    match st
-        .resource_seals
-        .set_budget(scope, req.budget, Utc::now())
-        .await
-    {
-        Ok(record) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "record": record,
-            })),
-        )
-            .into_response(),
-        Err(e) => scope_store_err_to_api(e).into_response(),
+    let now = Utc::now();
+    let host =
+        (st.host_resource)(&id.caller.node).unwrap_or_else(HostResourceSnapshot::unavailable);
+    let existing_budget = match st.resource_seals.get_scope(&scope).await {
+        Ok(Some(rec)) => rec.budget,
+        Ok(None) => ResourceBudget::default(),
+        Err(e) => return scope_store_err_to_api(e).into_response(),
+    };
+    // H-A: Route any budget increase through extend_scope (headroom, PSI, step limits,
+    // and approval controls). Tighten-only updates use set_budget_with_host.
+    if req.budget.increases_over(&existing_budget) {
+        match st
+            .resource_seals
+            .extend_scope(
+                ScopeExtendRequest {
+                    scope,
+                    requested: req.budget,
+                    reason: "budget update via /scopes/budget".to_string(),
+                    approval_id: None,
+                    owner_approved: false,
+                },
+                &host,
+                now,
+            )
+            .await
+        {
+            Ok(outcome) => match outcome.evaluation {
+                ExtensionEvaluation::AutoGranted { .. } => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "record": outcome.record,
+                        "evaluation": outcome.evaluation,
+                    })),
+                )
+                    .into_response(),
+                ExtensionEvaluation::Denied { code, reason } => (
+                    scope_extension_denied_status(&code),
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "code": code,
+                        "error": reason,
+                        "record": outcome.record,
+                    })),
+                )
+                    .into_response(),
+                ExtensionEvaluation::RequiresOwnerApproval { code, reason, .. } => {
+                    ApiError::new(StatusCode::FORBIDDEN, code, reason).into_response()
+                }
+            },
+            Err(e) => scope_store_err_to_api(e).into_response(),
+        }
+    } else {
+        match st
+            .resource_seals
+            .set_budget_with_host(scope, req.budget, &host, now)
+            .await
+        {
+            Ok(record) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "record": record,
+                })),
+            )
+                .into_response(),
+            Err(e) => scope_store_err_to_api(e).into_response(),
+        }
     }
 }
 
@@ -6899,15 +7005,19 @@ async fn handle_scopes_seal(
             .into_response();
     }
 
-    let existing_seal = match st.resource_seals.get_scope(&scope).await {
-        Ok(Some(rec)) => Some(rec.seal),
-        Ok(None) => None,
+    let existing_rec = match st.resource_seals.get_scope(&scope).await {
+        Ok(rec) => rec,
         Err(e) => return scope_store_err_to_api(e).into_response(),
     };
+    let expected_revision = existing_rec.as_ref().map(|r| r.revision).unwrap_or(0);
+    let existing_seal = existing_rec.map(|r| r.seal);
     let needs_approval = existing_seal
         .as_ref()
         .and_then(|cur| ResourceSeal::relaxation_reason(cur, &seal))
         .is_some();
+
+    let host =
+        (st.host_resource)(&id.caller.node).unwrap_or_else(HostResourceSnapshot::unavailable);
 
     let (owner_approved, approved_id, claimed_id) = if needs_approval {
         let cur = existing_seal.unwrap_or_default();
@@ -6954,7 +7064,15 @@ async fn handle_scopes_seal(
 
     match st
         .resource_seals
-        .seal_scope_with_approval(scope, seal, owner_approved, approved_id, now)
+        .seal_scope_checked(
+            scope,
+            seal,
+            owner_approved,
+            approved_id,
+            Some(expected_revision),
+            &host,
+            now,
+        )
         .await
     {
         Ok(record) => (
@@ -7056,15 +7174,7 @@ async fn handle_scopes_extend(
         )
             .into_response(),
         ExtensionEvaluation::Denied { code, reason } => {
-            let status = if code == "parent_seal_exceeded" {
-                StatusCode::FORBIDDEN
-            } else if code.starts_with("invalid_") {
-                StatusCode::BAD_REQUEST
-            } else if code == "host_telemetry_unavailable" {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::CONFLICT
-            };
+            let status = scope_extension_denied_status(&code);
             (
                 status,
                 Json(serde_json::json!({
@@ -7231,6 +7341,7 @@ pub struct BrokerConfig {
     pub approval_backend_token_file: Option<PathBuf>,
     pub approval_backend_allow_insecure_http: bool,
     pub approval_callback_hmac_secret_file: Option<PathBuf>,
+    pub resource_seal_state_path: Option<PathBuf>,
 }
 
 impl BrokerConfig {
@@ -7386,6 +7497,10 @@ impl BrokerConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let resource_seal_state_path = get("RESOURCE_SEAL_STATE_PATH")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
         Ok(Self {
             listen_addr,
@@ -7420,6 +7535,7 @@ impl BrokerConfig {
             approval_backend_token_file,
             approval_backend_allow_insecure_http,
             approval_callback_hmac_secret_file,
+            resource_seal_state_path,
         })
     }
 }
@@ -7579,9 +7695,35 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         Some(provider) => Arc::new(move |node: &str| provider.host_resource_snapshot(node)),
         None => default_host_resource_provider(host_pressure.clone()),
     };
-    let resource_seals = ext
-        .resource_seals
-        .unwrap_or_else(|| Arc::new(ResourceSealBroker::in_memory()));
+    let resource_seals = match ext.resource_seals {
+        Some(broker) => broker,
+        None => match cfg.resource_seal_state_path {
+            Some(path) => {
+                let store = Arc::new(
+                    agent_resource_broker::resource_seal::FileResourceSealStore::open(
+                        &path,
+                        agent_resource_broker::resource_seal::ResourceSealLimits::default(),
+                    )
+                    .map_err(|e| format!("open resource seal store {}: {e}", path.display()))?,
+                );
+                eprintln!(
+                    "resource_seal store initialized: backend=file path={}",
+                    path.display()
+                );
+                Arc::new(ResourceSealBroker::new(
+                    store,
+                    Arc::new(agent_resource_broker::resource_seal::NoopResourceSealEnforcer),
+                    agent_resource_core::resource_seal::ExtensionHeadroomPolicy::default(),
+                ))
+            }
+            None => {
+                eprintln!(
+                    "WARNING: RESOURCE_SEAL_STATE_PATH is unset; resource seals are stored in memory and will NOT persist across restarts"
+                );
+                Arc::new(ResourceSealBroker::in_memory())
+            }
+        },
+    };
 
     let telemetry: Arc<dyn TelemetrySink> = ext
         .telemetry
