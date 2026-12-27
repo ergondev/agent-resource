@@ -1,0 +1,533 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.github.io/agent-resource/schemas/approval-contract-v1.schema.json",
+  "title": "Agent Resource Approval Contract V1",
+  "description": "Canonical Draft 2020-12 JSON Schema for structured approval requests and decisions (schema_version = 1). Validators must enable format assertion (`date-time`) and enforce full semantic validation via `validate_structured_decision`.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/StructuredApprovalRequest"
+    },
+    {
+      "$ref": "#/$defs/StructuredApprovalDecision"
+    }
+  ],
+  "$defs": {
+    "ApprovalActionKind": {
+      "title": "ApprovalActionKind",
+      "description": "Action kind covered by a structured approval request. Serializes as a plain snake_case string. Unknown non-empty strings deserialize into Custom(String).",
+      "type": "string",
+      "minLength": 1,
+      "anyOf": [
+        {
+          "enum": [
+            "ssh_lease",
+            "ssh_extend",
+            "access_grant",
+            "lan_egress",
+            "pod_raise",
+            "host_raise",
+            "pod_exec",
+            "secret_request"
+          ]
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ]
+    },
+    "ApprovalGrantScope": {
+      "title": "ApprovalGrantScope",
+      "description": "Scope of an approved grant.",
+      "type": "string",
+      "enum": [
+        "one_shot",
+        "same_thread",
+        "thread_tree"
+      ]
+    },
+    "ApprovalSubject": {
+      "title": "ApprovalSubject",
+      "description": "Caller identity and execution context for a structured approval request.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node"
+      ],
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string",
+          "default": ""
+        },
+        "pod": {
+          "type": "string",
+          "default": ""
+        },
+        "pod_uid": {
+          "type": "string",
+          "default": ""
+        },
+        "session": {
+          "type": "string",
+          "default": ""
+        },
+        "thread": {
+          "type": "string",
+          "default": ""
+        },
+        "lineage": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "unit": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "MemoryHeadroomHint": {
+      "title": "MemoryHeadroomHint",
+      "description": "Live host memory and PSI pressure context attached to a memory_slider control. Stripped before computing request_hash.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host_total_bytes",
+        "host_available_bytes",
+        "host_reserve_ratio"
+      ],
+      "properties": {
+        "host_total_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "host_available_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "host_reserve_ratio": {
+          "type": "number"
+        },
+        "psi_some_avg60": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "psi_full_avg60": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "DurationSelectControl": {
+      "title": "DurationSelectControl",
+      "description": "Interactive duration selection control.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "id",
+        "label",
+        "options_secs",
+        "requested_secs",
+        "min_secs",
+        "max_secs"
+      ],
+      "properties": {
+        "type": {
+          "const": "duration_select"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "options_secs": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          }
+        },
+        "requested_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "min_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "allow_custom": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "MemorySliderControl": {
+      "title": "MemorySliderControl",
+      "description": "Interactive memory slider control.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "id",
+        "label",
+        "current_bytes",
+        "requested_bytes",
+        "min_bytes",
+        "max_bytes",
+        "step_bytes"
+      ],
+      "properties": {
+        "type": {
+          "const": "memory_slider"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "current_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "requested_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "min_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "step_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "headroom": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryHeadroomHint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "CpuSliderControl": {
+      "title": "CpuSliderControl",
+      "description": "Interactive CPU millicore slider control.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "id",
+        "label",
+        "current_milli",
+        "requested_milli",
+        "min_milli",
+        "max_milli",
+        "step_milli"
+      ],
+      "properties": {
+        "type": {
+          "const": "cpu_slider"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "current_milli": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "requested_milli": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "min_milli": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_milli": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "step_milli": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      }
+    },
+    "ApprovalControl": {
+      "title": "ApprovalControl",
+      "description": "Interactive parameter control rendered by an approval UI, tagged by `type`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/DurationSelectControl"
+        },
+        {
+          "$ref": "#/$defs/MemorySliderControl"
+        },
+        {
+          "$ref": "#/$defs/CpuSliderControl"
+        }
+      ]
+    },
+    "StructuredApprovalRequest": {
+      "title": "StructuredApprovalRequest",
+      "description": "Structured approval request emitted by the broker to an external approval UI or backend.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "approval_id",
+        "request_hash",
+        "action",
+        "grant_scope",
+        "title",
+        "summary",
+        "expires_at",
+        "subject",
+        "target"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1,
+          "type": "integer"
+        },
+        "approval_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "not": {
+            "pattern": "[^A-Za-z0-9_-]"
+          }
+        },
+        "request_hash": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{64})?$",
+          "maxLength": 64,
+          "description": "Lowercase SHA-256 hex digest of canonicalized (schema_version, action, grant_scope, subject, target, controls). May be empty before hash computation."
+        },
+        "action": {
+          "$ref": "#/$defs/ApprovalActionKind"
+        },
+        "grant_scope": {
+          "$ref": "#/$defs/ApprovalGrantScope"
+        },
+        "title": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string",
+          "default": ""
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC timestamp. Validators must enforce `format: date-time`."
+        },
+        "subject": {
+          "$ref": "#/$defs/ApprovalSubject"
+        },
+        "target": {
+          "description": "Action-specific target payload as arbitrary JSON."
+        },
+        "controls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApprovalControl"
+          },
+          "default": []
+        }
+      }
+    },
+    "DecisionStatus": {
+      "title": "DecisionStatus",
+      "description": "Outcome of a structured approval decision.",
+      "type": "string",
+      "enum": [
+        "approved",
+        "declined"
+      ]
+    },
+    "DecisionActorKind": {
+      "title": "DecisionActorKind",
+      "description": "Actor category that recorded a decision. Only `owner` decisions are accepted by validation.",
+      "type": "string",
+      "enum": [
+        "owner",
+        "agent",
+        "system"
+      ]
+    },
+    "ApprovedParameters": {
+      "title": "ApprovedParameters",
+      "description": "Owner-selected parameters returned with an approved decision.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "duration_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "memory_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "cpu_millis": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "extra": {
+          "type": "object",
+          "additionalProperties": false,
+          "maxProperties": 0,
+          "default": {},
+          "description": "Reserved extension map; must be empty (validation rejects any populated key)."
+        }
+      }
+    },
+    "StructuredApprovalDecision": {
+      "title": "StructuredApprovalDecision",
+      "description": "Decision returned by an approval backend or callback for a StructuredApprovalRequest.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "approval_id",
+        "request_hash",
+        "decision",
+        "decided_by",
+        "actor_kind",
+        "decided_at",
+        "settled"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1,
+          "type": "integer"
+        },
+        "approval_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "not": {
+            "pattern": "[^A-Za-z0-9_-]"
+          }
+        },
+        "request_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "description": "Lowercase SHA-256 hex digest matching the request's canonical request_hash."
+        },
+        "decision": {
+          "$ref": "#/$defs/DecisionStatus"
+        },
+        "decided_by": {
+          "type": "string"
+        },
+        "actor_kind": {
+          "$ref": "#/$defs/DecisionActorKind"
+        },
+        "decided_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC timestamp. Validators must enforce `format: date-time`."
+        },
+        "settled": {
+          "type": "boolean"
+        },
+        "granted": {
+          "$ref": "#/$defs/ApprovedParameters"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalActionKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "thread_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
