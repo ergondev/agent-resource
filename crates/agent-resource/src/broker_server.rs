@@ -6891,6 +6891,16 @@ async fn handle_scopes_budget(
         Ok(None) => ResourceBudget::default(),
         Err(e) => return scope_store_err_to_api(e).into_response(),
     };
+    // Reject omitting any existing capped dimension on /scopes/budget so a partial
+    // request body can never strip a cap or jump to a higher sealed ceiling.
+    if let Some(removed) = req.budget.omitted_cap_vs(&existing_budget) {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "cap_removal_denied",
+            format!("budget update cannot omit existing cap: {removed}"),
+        )
+        .into_response();
+    }
     // H-A: Route any budget increase through extend_scope (headroom, PSI, step limits,
     // and approval controls). Tighten-only updates use set_budget_with_host.
     if req.budget.increases_over(&existing_budget) {

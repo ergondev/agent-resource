@@ -311,76 +311,110 @@ impl SealStoreEngine {
         Ok(())
     }
 
-    /// Enforces that the sum of additive quotas across leaf/direct descendants under
+    /// Enforces that the sum of additive quotas across descendants under
     /// EVERY sealed ancestor never exceeds that ancestor's sealed ceiling.
     ///
-    /// For a sealed `Project`, sums all immediate `Thread` scopes plus any `MicroTask`
-    /// scopes whose parent `Thread` is NOT itself sealed or present in the store (so
-    /// unsealed intermediate threads cannot bypass the project ceiling via tasks).
+    /// For a sealed `Project`, uses hierarchical tree accounting per thread:
+    /// `thread_demand(d) = max(thread_effective(d), sum_over_tasks(task_effective(d)))`
+    /// (including tasks whose parent thread is sealed or absent from the store).
+    /// This prevents both double-counting a thread together with its tasks and
+    /// under-counting a sealed thread whose tasks exceed the thread's lowered budget.
+    ///
     /// For a sealed `Thread`, sums all `MicroTask` children under that thread.
-    fn validate_descendant_aggregate_for_ancestor(
+    fn validate_descendant_aggregate_for_ancestor_with_overrides(
         &self,
         ancestor: &ResourceScope,
         ceiling: &ResourceBudget,
-        override_scope: Option<(&ResourceScope, &ResourceBudget)>,
+        overrides: &BTreeMap<String, (&ResourceScope, &ResourceBudget)>,
     ) -> Result<(), ScopeStoreError> {
-        let override_key = override_scope.map(|(s, _)| s.path());
         let mut sum_cpu: u128 = 0;
         let mut sum_mem: u128 = 0;
         let mut sum_storage: u128 = 0;
         let mut sum_inodes: u128 = 0;
 
-        let mut add_budget = |b: &ResourceBudget| {
-            sum_cpu = sum_cpu.saturating_add(b.cpu_milli.unwrap_or(0) as u128);
-            sum_mem = sum_mem.saturating_add(b.memory_max_bytes.unwrap_or(0) as u128);
-            sum_storage = sum_storage.saturating_add(b.storage_bytes.unwrap_or(0) as u128);
-            sum_inodes = sum_inodes.saturating_add(b.storage_inodes.unwrap_or(0) as u128);
-        };
-
-        let is_counted_for_ancestor = |sc: &ResourceScope| -> bool {
-            if !sc.is_descendant_of(ancestor) {
-                return false;
-            }
-            match ancestor {
-                ResourceScope::Thread { .. } => sc.parent().as_ref() == Some(ancestor),
-                ResourceScope::Project { .. } => {
-                    match sc {
-                        ResourceScope::Thread { .. } => true,
-                        ResourceScope::MicroTask {
-                            project_id,
-                            thread_id,
-                            ..
-                        } => {
-                            // Count micro-task directly under the project unless its
-                            // parent thread is already tracked as a scope (in which case
-                            // the thread's own budget represents it, or if the thread is
-                            // unsealed we still must not escape the project ceiling).
-                            let parent_thread = ResourceScope::thread(project_id, thread_id);
-                            let parent_key = parent_thread.path();
-                            match self.map.get(&parent_key) {
-                                Some(tr) => !tr.seal.sealed,
-                                None => true,
-                            }
-                        }
-                        ResourceScope::Project { .. } => false,
+        match ancestor {
+            ResourceScope::Thread { .. } => {
+                let mut add_budget = |b: &ResourceBudget| {
+                    sum_cpu = sum_cpu.saturating_add(b.cpu_milli.unwrap_or(0) as u128);
+                    sum_mem = sum_mem.saturating_add(b.memory_max_bytes.unwrap_or(0) as u128);
+                    sum_storage = sum_storage.saturating_add(b.storage_bytes.unwrap_or(0) as u128);
+                    sum_inodes = sum_inodes.saturating_add(b.storage_inodes.unwrap_or(0) as u128);
+                };
+                for (k, rec) in &self.map {
+                    if overrides.contains_key(k) {
+                        continue;
+                    }
+                    if rec.scope.is_descendant_of(ancestor)
+                        && rec.scope.parent().as_ref() == Some(ancestor)
+                    {
+                        add_budget(&rec.budget);
                     }
                 }
-                ResourceScope::MicroTask { .. } => false,
+                for (osc, ob) in overrides.values() {
+                    if osc.is_descendant_of(ancestor) && osc.parent().as_ref() == Some(ancestor) {
+                        add_budget(ob);
+                    }
+                }
             }
-        };
-
-        for (k, rec) in &self.map {
-            if override_key.as_deref() == Some(k.as_str()) {
-                continue;
+            ResourceScope::Project { .. } => {
+                #[derive(Default)]
+                struct ThreadDemand {
+                    thread_cpu: u128,
+                    thread_mem: u128,
+                    thread_storage: u128,
+                    thread_inodes: u128,
+                    tasks_cpu: u128,
+                    tasks_mem: u128,
+                    tasks_storage: u128,
+                    tasks_inodes: u128,
+                }
+                let mut per_thread: BTreeMap<String, ThreadDemand> = BTreeMap::new();
+                let mut record_node = |sc: &ResourceScope, b: &ResourceBudget| {
+                    if !sc.is_descendant_of(ancestor) {
+                        return;
+                    }
+                    match sc {
+                        ResourceScope::Thread { thread_id, .. } => {
+                            let d = per_thread.entry(thread_id.clone()).or_default();
+                            d.thread_cpu = b.cpu_milli.unwrap_or(0) as u128;
+                            d.thread_mem = b.memory_max_bytes.unwrap_or(0) as u128;
+                            d.thread_storage = b.storage_bytes.unwrap_or(0) as u128;
+                            d.thread_inodes = b.storage_inodes.unwrap_or(0) as u128;
+                        }
+                        ResourceScope::MicroTask { thread_id, .. } => {
+                            let d = per_thread.entry(thread_id.clone()).or_default();
+                            d.tasks_cpu =
+                                d.tasks_cpu.saturating_add(b.cpu_milli.unwrap_or(0) as u128);
+                            d.tasks_mem = d
+                                .tasks_mem
+                                .saturating_add(b.memory_max_bytes.unwrap_or(0) as u128);
+                            d.tasks_storage = d
+                                .tasks_storage
+                                .saturating_add(b.storage_bytes.unwrap_or(0) as u128);
+                            d.tasks_inodes = d
+                                .tasks_inodes
+                                .saturating_add(b.storage_inodes.unwrap_or(0) as u128);
+                        }
+                        ResourceScope::Project { .. } => {}
+                    }
+                };
+                for (k, rec) in &self.map {
+                    if overrides.contains_key(k) {
+                        continue;
+                    }
+                    record_node(&rec.scope, &rec.budget);
+                }
+                for (osc, ob) in overrides.values() {
+                    record_node(osc, ob);
+                }
+                for d in per_thread.into_values() {
+                    sum_cpu = sum_cpu.saturating_add(d.thread_cpu.max(d.tasks_cpu));
+                    sum_mem = sum_mem.saturating_add(d.thread_mem.max(d.tasks_mem));
+                    sum_storage = sum_storage.saturating_add(d.thread_storage.max(d.tasks_storage));
+                    sum_inodes = sum_inodes.saturating_add(d.thread_inodes.max(d.tasks_inodes));
+                }
             }
-            if is_counted_for_ancestor(&rec.scope) {
-                add_budget(&rec.budget);
-            }
-        }
-        if let Some((osc, ob)) = override_scope
-            && is_counted_for_ancestor(osc)
-        {
-            add_budget(ob);
+            ResourceScope::MicroTask { .. } => {}
         }
 
         let anc_path = ancestor.path();
@@ -399,6 +433,21 @@ impl SealStoreEngine {
             }
         }
         Ok(())
+    }
+
+    fn validate_descendant_aggregate_for_ancestor(
+        &self,
+        ancestor: &ResourceScope,
+        ceiling: &ResourceBudget,
+        override_scope: Option<(&ResourceScope, &ResourceBudget)>,
+    ) -> Result<(), ScopeStoreError> {
+        let mut overrides = BTreeMap::new();
+        if let Some((sc, b)) = override_scope {
+            overrides.insert(sc.path(), (sc, b));
+        }
+        self.validate_descendant_aggregate_for_ancestor_with_overrides(
+            ancestor, ceiling, &overrides,
+        )
     }
 
     fn validate_sibling_aggregate(
@@ -517,11 +566,40 @@ impl SealStoreEngine {
             .map(|r| r.budget.clone())
             .unwrap_or_default();
 
+        let current_effective =
+            self.resolve_effective_budget(&scope, &current_budget, self_seal.as_ref());
         let effective = self.resolve_effective_budget(&scope, &budget, self_seal.as_ref());
         effective.validate()?;
 
-        // H-A: Validate any initial budget or budget increase against live host headroom/PSI.
-        if previous.is_none() || effective.increases_over(&current_budget) {
+        // Tighten-only guard on cap removal: never allow omitting an existing capped
+        // dimension (Some -> None) or jumping to a higher ancestor/self sealed ceiling.
+        // Explicit raises still validate live host headroom/PSI first so callers receive
+        // HeadroomDenied when telemetry is missing or insufficient.
+        if let Some(ref existing) = previous {
+            if let Some(reason) = budget.omitted_cap_vs(&existing.budget) {
+                return Err(ScopeStoreError::ApprovalRequired(format!(
+                    "budget update cannot omit existing cap: {reason}"
+                )));
+            }
+            if let Some(reason) = effective.omitted_cap_vs(&current_effective) {
+                return Err(ScopeStoreError::ApprovalRequired(format!(
+                    "budget update cannot omit effective cap: {reason}"
+                )));
+            }
+            if effective.increases_over(&current_budget)
+                || effective.increases_over(&current_effective)
+            {
+                self.validate_host_headroom_for_budget(
+                    &scope,
+                    &current_budget,
+                    &effective,
+                    self_seal.as_ref(),
+                    host,
+                    policy,
+                )?;
+            }
+        } else {
+            // H-A: Validate any initial budget against live host headroom/PSI.
             self.validate_host_headroom_for_budget(
                 &scope,
                 &current_budget,
@@ -615,31 +693,46 @@ impl SealStoreEngine {
         let effective_ceiling = self.resolve_effective_budget(&scope, &seal.ceiling, None);
         effective_ceiling.validate()?;
 
-        // H-A: Validate host telemetry/headroom when the first seal on a new scope (or one
-        // with an empty current budget) installs its ceiling as the initial budget.
-        let current_budget = existing_rec
-            .as_ref()
-            .map(|r| r.budget.clone())
-            .unwrap_or_default();
-        if existing_rec.is_none() || current_budget.is_empty() {
-            self.validate_host_headroom_for_budget(
-                &scope,
-                &current_budget,
-                &effective_ceiling,
-                None,
-                host,
-                policy,
-            )?;
-        }
+        // A seal sets a ceiling (upper bound) and does NOT grant a live host resource
+        // budget. Therefore we do not auto-grant `effective_ceiling` into `budget`, do not
+        // bypass step limits, and do not require live host headroom/telemetry to install
+        // or tighten a ceiling (allowing project seals on the stock broker without a node).
+        let _ = (host, policy);
 
         // H2: ALWAYS validate ceiling against all ancestors regardless of `seal.sealed`.
         self.validate_against_ancestors(&scope, &effective_ceiling)?;
         self.validate_sibling_aggregate(&scope, &effective_ceiling)?;
 
-        // M-B: When applying a seal, verify existing descendants' aggregate does not
-        // exceed the new sealed ceiling.
+        let descendant_keys: Vec<String> = self
+            .map
+            .iter()
+            .filter(|(_, rec)| rec.scope.is_descendant_of(&scope))
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        // M-B: When applying a seal, verify existing descendants' aggregate using their
+        // post-clamp budgets does not exceed the new sealed ceiling.
         if seal.sealed {
-            self.validate_descendant_aggregate_for_ancestor(&scope, &effective_ceiling, None)?;
+            let clamped_preview: Vec<(String, ResourceScope, ResourceBudget)> = descendant_keys
+                .iter()
+                .filter_map(|dk| {
+                    let desc = self.map.get(dk)?;
+                    Some((
+                        dk.clone(),
+                        desc.scope.clone(),
+                        desc.budget.clamp_existing_to_ceiling(&effective_ceiling),
+                    ))
+                })
+                .collect();
+            let overrides: BTreeMap<String, (&ResourceScope, &ResourceBudget)> = clamped_preview
+                .iter()
+                .map(|(k, sc, b)| (k.clone(), (sc, b)))
+                .collect();
+            self.validate_descendant_aggregate_for_ancestor_with_overrides(
+                &scope,
+                &effective_ceiling,
+                &overrides,
+            )?;
         }
 
         let mut normalized_seal = seal.clone();
@@ -648,12 +741,6 @@ impl SealStoreEngine {
         // Snapshot previous state of self + descendants for atomic rollback on enforcer error.
         let mut previous_records: Vec<(String, Option<ScopeRecord>)> =
             vec![(key.clone(), existing_rec.clone())];
-        let descendant_keys: Vec<String> = self
-            .map
-            .iter()
-            .filter(|(_, rec)| rec.scope.is_descendant_of(&scope))
-            .map(|(k, _)| k.clone())
-            .collect();
         for dk in &descendant_keys {
             previous_records.push((dk.clone(), self.map.get(dk).cloned()));
         }
@@ -672,7 +759,7 @@ impl SealStoreEngine {
         let record = {
             let entry = self.map.entry(key.clone()).or_insert_with(|| ScopeRecord {
                 scope: scope.clone(),
-                budget: effective_ceiling.clone(),
+                budget: ResourceBudget::default(),
                 seal: normalized_seal.clone(),
                 updated_at: now,
                 revision: 0,
@@ -684,15 +771,8 @@ impl SealStoreEngine {
                 seal_history: Vec::new(),
             });
             entry.seal = normalized_seal.clone();
-            if normalized_seal.sealed {
-                // H2: clamp self budget to the new sealed ceiling (and inherit omitted dims).
-                entry.budget = entry.budget.clamp_to_ceiling(&effective_ceiling);
-            } else if entry.budget.is_empty() {
-                entry.budget = effective_ceiling.clone();
-            } else {
-                // Even when unsealed, keep budget within ancestor seals.
-                entry.budget = entry.budget.resolve_effective(&[&effective_ceiling]);
-            }
+            // Clamp only already-granted budget dimensions; never auto-grant ceiling dims.
+            entry.budget = entry.budget.clamp_existing_to_ceiling(&effective_ceiling);
             entry.updated_at = now;
             entry.revision = entry.revision.saturating_add(1);
             entry.enforcement_status = EnforcementStatus::Pending;
@@ -700,13 +780,17 @@ impl SealStoreEngine {
             entry.clone()
         };
 
-        // H2: when sealing, atomically clamp all descendants so none exceed the new ceiling.
+        // H2: when sealing, atomically clamp all descendants' existing dims so none exceed
+        // the new ceiling (without granting unset dimensions the full ceiling).
         let mut clamped_descendants = Vec::new();
         if normalized_seal.sealed {
             for dk in descendant_keys {
                 if let Some(desc) = self.map.get_mut(&dk) {
-                    let clamped_budget = desc.budget.clamp_to_ceiling(&effective_ceiling);
-                    let clamped_ceiling = desc.seal.ceiling.clamp_to_ceiling(&effective_ceiling);
+                    let clamped_budget = desc.budget.clamp_existing_to_ceiling(&effective_ceiling);
+                    let clamped_ceiling = desc
+                        .seal
+                        .ceiling
+                        .clamp_existing_to_ceiling(&effective_ceiling);
                     if clamped_budget != desc.budget || clamped_ceiling != desc.seal.ceiling {
                         desc.budget = clamped_budget;
                         desc.seal.ceiling = clamped_ceiling;
@@ -1598,22 +1682,62 @@ impl ResourceSealBroker {
         cause: &ScopeStoreError,
     ) {
         let mut drift_errors: Vec<(ResourceScope, String)> = Vec::new();
-        for (_, prev_opt) in &previous {
-            let Some(prev) = prev_opt else {
-                continue;
-            };
-            if let Err(rb_err) = self.enforcer.apply_budget(&prev.scope, &prev.budget).await {
-                let msg = format!("enforcer rollback failed after ({cause}): {rb_err}");
-                eprintln!(
-                    "scope enforcer drift detected on {}: {msg}",
-                    prev.scope.path()
-                );
-                drift_errors.push((prev.scope.clone(), msg));
+        let mut drifted_new_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+
+        for (key, prev_opt) in &previous {
+            match prev_opt {
+                Some(prev) => {
+                    if let Err(rb_err) = self.enforcer.apply_budget(&prev.scope, &prev.budget).await
+                    {
+                        let msg = format!("enforcer rollback failed after ({cause}): {rb_err}");
+                        eprintln!(
+                            "scope enforcer drift detected on {}: {msg}",
+                            prev.scope.path()
+                        );
+                        drift_errors.push((prev.scope.clone(), msg));
+                    }
+                }
+                None => {
+                    let Ok(scope) = ResourceScope::parse_path(key) else {
+                        eprintln!(
+                            "scope enforcer rollback skipped unparseable scope key '{key}' after ({cause})"
+                        );
+                        continue;
+                    };
+                    if let Err(rb_err) = self
+                        .enforcer
+                        .apply_budget(&scope, &ResourceBudget::default())
+                        .await
+                    {
+                        let msg = format!(
+                            "enforcer reset rollback failed on new scope after ({cause}): {rb_err}"
+                        );
+                        eprintln!("scope enforcer drift detected on {key}: {msg}");
+                        drifted_new_keys.insert(key.clone());
+                        drift_errors.push((scope, msg));
+                    }
+                }
             }
         }
-        let _ = self.store.rollback_records(previous).await;
+
+        // Keep brand-new scopes in the store when enforcer reset failed so drift is visible.
+        let to_rollback: Vec<(String, Option<ScopeRecord>)> = previous
+            .into_iter()
+            .filter(|(k, prev)| prev.is_some() || !drifted_new_keys.contains(k))
+            .collect();
+        if !to_rollback.is_empty()
+            && let Err(store_err) = self.store.rollback_records(to_rollback).await
+        {
+            eprintln!("scope store rollback failed after ({cause}): {store_err}");
+        }
         for (scope, msg) in drift_errors {
-            let _ = self.store.mark_drifted(&scope, msg).await;
+            if let Err(drift_err) = self.store.mark_drifted(&scope, msg).await {
+                eprintln!(
+                    "scope store mark_drifted failed on {}: {drift_err}",
+                    scope.path()
+                );
+            }
         }
     }
 
@@ -2115,5 +2239,243 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ScopeStoreError::ParentSealViolation(_)));
+    }
+
+    #[tokio::test]
+    async fn r3_agg_none_dimension_cannot_escape_seal_time_sum() {
+        let br = ResourceSealBroker::in_memory();
+        let h = calm_host();
+        let n = Utc::now();
+        let p = ResourceScope::project("p");
+        for x in ["a", "b", "c"] {
+            br.set_budget_with_host(
+                ResourceScope::thread("p", x),
+                ResourceBudget {
+                    cpu_milli: None,
+                    memory_max_bytes: Some(GIB),
+                    ..Default::default()
+                },
+                &h,
+                n,
+            )
+            .await
+            .unwrap();
+        }
+        let seal = ResourceSeal::sealed(
+            ResourceBudget {
+                cpu_milli: Some(4_000),
+                memory_max_bytes: Some(8 * GIB),
+                ..Default::default()
+            },
+            "owner",
+            "cap",
+            n,
+        );
+        let _ = br.seal_scope_with_host(p.clone(), seal, &h, n).await;
+        let sum: u64 = br
+            .list_scopes(Some(&p))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.scope != p)
+            .map(|r| r.budget.cpu_milli.unwrap_or(0))
+            .sum();
+        assert!(sum <= 4_000, "aggregate {sum} > 4000");
+    }
+
+    #[tokio::test]
+    async fn r3_agg_sealed_thread_tasks_counted_against_project() {
+        let br = ResourceSealBroker::in_memory();
+        let h = calm_host();
+        let n = Utc::now();
+        let p = ResourceScope::project("p");
+        let ta = ResourceScope::thread("p", "a");
+        let tb = ResourceScope::thread("p", "b");
+        br.seal_scope_with_host(
+            p,
+            ResourceSeal::sealed(
+                ResourceBudget {
+                    cpu_milli: Some(4_000),
+                    ..Default::default()
+                },
+                "owner",
+                "cap",
+                n,
+            ),
+            &h,
+            n,
+        )
+        .await
+        .unwrap();
+        br.set_budget_with_host(
+            ta.clone(),
+            ResourceBudget {
+                cpu_milli: Some(4_000),
+                ..Default::default()
+            },
+            &h,
+            n,
+        )
+        .await
+        .unwrap();
+        br.seal_scope_with_host(
+            ta.clone(),
+            ResourceSeal::sealed(
+                ResourceBudget {
+                    cpu_milli: Some(4_000),
+                    ..Default::default()
+                },
+                "owner",
+                "cap",
+                n,
+            ),
+            &h,
+            n,
+        )
+        .await
+        .unwrap();
+        br.set_budget_with_host(
+            ta,
+            ResourceBudget {
+                cpu_milli: Some(10),
+                ..Default::default()
+            },
+            &h,
+            n,
+        )
+        .await
+        .unwrap();
+        br.set_budget_with_host(
+            tb,
+            ResourceBudget {
+                cpu_milli: Some(3_990),
+                ..Default::default()
+            },
+            &h,
+            n,
+        )
+        .await
+        .unwrap();
+        let r = br
+            .set_budget_with_host(
+                ResourceScope::micro_task("p", "a", "k"),
+                ResourceBudget {
+                    cpu_milli: Some(4_000),
+                    ..Default::default()
+                },
+                &h,
+                n,
+            )
+            .await;
+        assert!(
+            matches!(r, Err(ScopeStoreError::ParentSealViolation(_))),
+            "task 4000 + thread b 3990 must be rejected against project 4000"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_agg_unsealed_thread_and_task_not_double_counted() {
+        let br = ResourceSealBroker::in_memory();
+        let h = calm_host();
+        let n = Utc::now();
+        br.seal_scope_with_host(
+            ResourceScope::project("p"),
+            ResourceSeal::sealed(
+                ResourceBudget {
+                    cpu_milli: Some(4_000),
+                    ..Default::default()
+                },
+                "owner",
+                "cap",
+                n,
+            ),
+            &h,
+            n,
+        )
+        .await
+        .unwrap();
+        br.set_budget_with_host(
+            ResourceScope::thread("p", "a"),
+            ResourceBudget {
+                cpu_milli: Some(3_000),
+                ..Default::default()
+            },
+            &h,
+            n,
+        )
+        .await
+        .unwrap();
+        let r = br
+            .set_budget_with_host(
+                ResourceScope::micro_task("p", "a", "k"),
+                ResourceBudget {
+                    cpu_milli: Some(2_000),
+                    ..Default::default()
+                },
+                &h,
+                n,
+            )
+            .await;
+        assert!(
+            r.is_ok(),
+            "legitimate nested task must not be double-counted"
+        );
+    }
+
+    struct FailOnSuffix(&'static str, RecordingResourceSealEnforcer);
+
+    #[async_trait]
+    impl ResourceSealEnforcer for FailOnSuffix {
+        async fn apply_budget(
+            &self,
+            s: &ResourceScope,
+            x: &ResourceBudget,
+        ) -> Result<EnforcerApplyReport, ScopeStoreError> {
+            self.1.apply_budget(s, x).await?;
+            if s.path().ends_with(self.0) {
+                return Err(ScopeStoreError::Enforcer("partial write".into()));
+            }
+            Ok(EnforcerApplyReport::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_new_scope_partial_failure_records_enforcer_drift() {
+        let e = Arc::new(FailOnSuffix(
+            "thread/a",
+            RecordingResourceSealEnforcer::new(),
+        ));
+        let br = ResourceSealBroker::new(
+            Arc::new(MemResourceSealStore::new()),
+            e.clone(),
+            ExtensionHeadroomPolicy::default(),
+        );
+        let ta = ResourceScope::thread("p", "a");
+        let err = br
+            .set_budget_with_host(
+                ta.clone(),
+                ResourceBudget {
+                    cpu_milli: Some(2_000),
+                    ..Default::default()
+                },
+                &calm_host(),
+                Utc::now(),
+            )
+            .await;
+        assert!(err.is_err());
+        // Initial apply + rollback reset attempt both hit the enforcer.
+        assert_eq!(e.1.applied().len(), 2);
+        let rec = br
+            .get_scope(&ta)
+            .await
+            .unwrap()
+            .expect("drifted new scope must remain visible in store");
+        assert!(rec.enforcer_drifted);
+        assert!(
+            rec.drift_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("enforcer reset rollback failed")
+        );
     }
 }

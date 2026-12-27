@@ -97,18 +97,8 @@ async fn h2_sealing_clamps_self_and_children_and_enforces() {
         .await
         .unwrap();
 
-    // M-B: sealing project below existing child budget must fail closed instead of
-    // silently leaving children exceeding the sealed ceiling.
-    let err = b
-        .seal_scope_with_host(p.clone(), seal(mem(GIB)), &h, n)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, ScopeStoreError::ParentSealViolation(_)));
-
-    // Lowering child first allows the seal to succeed and enforces both.
-    b.set_budget_with_host(t.clone(), mem(GIB), &h, n)
-        .await
-        .unwrap();
+    // Sealing project below existing child budget clamps both self and child atomically
+    // and enforces both (since post-clamp aggregate fits within the ceiling).
     let r = b
         .seal_scope_with_host(p.clone(), seal(mem(GIB)), &h, n)
         .await
@@ -488,8 +478,13 @@ async fn m5_unenforced_dimensions_reported_and_removed_cgroup_limits_reset() {
         "100000 100000"
     );
 
-    // Removing cpu_milli resets cpu.max to "max 100000".
-    b.set_budget(s, mem(GIB), n).await.unwrap();
+    // Omitting cpu_milli via set_budget is rejected fail-closed (R3 F1).
+    let err = b.set_budget(s.clone(), mem(GIB), n).await.unwrap_err();
+    assert!(matches!(err, ScopeStoreError::ApprovalRequired(_)));
+
+    // Direct enforcer reset when removing cpu_milli still resets cpu.max to "max 100000".
+    let enforcer = CgroupV2ResourceSealEnforcer::new(d.path(), None);
+    enforcer.apply_budget(&s, &mem(GIB)).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(d.path().join("project/p/cpu.max"))
             .unwrap()
@@ -768,12 +763,19 @@ async fn r2_p5_rollback_restores_kernel_limits_and_marks_drift_on_double_failure
 }
 
 #[tokio::test]
-async fn r2_p6_fresh_seal_rejects_budget_without_headroom() {
+async fn r2_p6_fresh_seal_does_not_grant_budget_without_headroom() {
     let (b, _) = mk();
     let n = Utc::now();
     let t = ResourceScope::thread("p", "t");
+    // A seal sets a ceiling only and does NOT auto-grant a live budget.
+    let rec = b
+        .seal_scope_with_host(t.clone(), seal(mem(u64::MAX)), &calm_host(), n)
+        .await
+        .unwrap();
+    assert!(rec.budget.is_empty());
+    // Attempting to grant the budget without headroom fails closed.
     let err = b
-        .seal_scope_with_host(t, seal(mem(u64::MAX)), &calm_host(), n)
+        .set_budget_with_host(t, mem(u64::MAX), &calm_host(), n)
         .await
         .unwrap_err();
     assert!(matches!(err, ScopeStoreError::HeadroomDenied { .. }));

@@ -8295,4 +8295,157 @@ mod secpoc_regressions {
         });
         format!("http://{addr}")
     }
+
+    async fn serve_r3_pod(host_ok: Arc<AtomicBool>) -> (String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("t");
+        fs::write(&tok, "x").unwrap();
+        let kube = start_mock_kube(Arc::new(Mutex::new(HashMap::from([(
+            "agent-resource/project".to_string(),
+            "alpha".to_string(),
+        )]))))
+        .await;
+        let mut state = minimal_broker_state(&kube, &tok);
+        state.host_resource = Arc::new(move |_| {
+            if !host_ok.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            Some(calm_snap())
+        });
+        (serve_broker(state).await, dir)
+    }
+
+    async fn post_as_pod(b: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let r = reqwest::Client::new()
+            .post(format!("{b}{path}"))
+            .bearer_auth("pod-token")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn r3_budget_omission_cannot_remove_cap() {
+        let ok = Arc::new(AtomicBool::new(true));
+        let (b, _d) = serve_r3_pod(ok.clone()).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope":t,"budget":{"cpu_milli":1000,"memory_max_bytes":1u64<<30}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        ok.store(false, std::sync::atomic::Ordering::SeqCst);
+        let r_omit = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope":t,"budget":{"cpu_milli":1000}}),
+        )
+        .await;
+        assert_ne!(r_omit.0, StatusCode::OK, "cap must not be removed");
+        let r_empty = post_as_pod(&b, "/scopes/budget", json!({"scope":t,"budget":{}})).await;
+        assert_ne!(
+            r_empty.0,
+            StatusCode::OK,
+            "empty budget must not remove caps"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_budget_omission_cannot_jump_to_ceiling() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let r = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope":t,"budget":{"cpu_milli":1000,"memory_max_bytes":1u64<<30}}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope":t,"ceiling":{"cpu_milli":20000,"memory_max_bytes":64u64<<30},"reason":"x"}),
+        )
+        .await;
+        assert_eq!(r.0, StatusCode::OK);
+        let r_explicit = post_as_pod(
+            &b,
+            "/scopes/budget",
+            json!({"scope":t,"budget":{"cpu_milli":20000,"memory_max_bytes":64u64<<30}}),
+        )
+        .await;
+        assert_ne!(r_explicit.0, StatusCode::OK);
+        let r_empty = post_as_pod(&b, "/scopes/budget", json!({"scope":t,"budget":{}})).await;
+        assert_ne!(
+            r_empty.0,
+            StatusCode::OK,
+            "empty budget must not jump to ceiling"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_initial_seal_does_not_bypass_step_limit() {
+        let (b, _d) = serve_r3_pod(Arc::new(AtomicBool::new(true))).await;
+        let t = "project/alpha/thread/thread-1";
+        let big = json!({"cpu_milli":20000,"memory_max_bytes":64u64<<30});
+        let r_budget = post_as_pod(&b, "/scopes/budget", json!({"scope":t,"budget":big})).await;
+        assert_ne!(r_budget.0, StatusCode::OK);
+        let r_seal = post_as_pod(
+            &b,
+            "/scopes/seal",
+            json!({"scope":t,"ceiling":big,"reason":"x"}),
+        )
+        .await;
+        // Seal sets a ceiling only and MUST NOT auto-grant the large live budget.
+        assert_eq!(r_seal.0, StatusCode::OK);
+        assert_eq!(
+            r_seal.1["record"]["budget"],
+            json!({}),
+            "initial seal must not auto-grant a live budget bypassing step limits"
+        );
+        // Subsequent /scopes/budget with the same big request must still be refused.
+        let r_after = post_as_pod(&b, "/scopes/budget", json!({"scope":t,"budget":big})).await;
+        assert_ne!(r_after.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn r3_operator_project_seal_works_with_stock_provider() {
+        use super::super::BrokerMcpExecutor;
+        use agent_resource_broker::mcp_acl::*;
+        use agent_resource_broker::mcp_server::*;
+        let state =
+            minimal_broker_state("http://127.0.0.1:1", std::path::Path::new("/nonexistent"));
+        let ex = BrokerMcpExecutor::new(Arc::new(state));
+        let ctx = McpCallContext::new(
+            McpPrincipal {
+                token_id: "t".into(),
+                trust_zone: TrustZone::InternalService,
+                org: "o".into(),
+                workspace: "w".into(),
+                pod: None,
+                agent: "a".into(),
+            },
+            None,
+        );
+        for (scope, ceiling) in [
+            ("project/alpha-mem", json!({"memory_max_bytes": 1u64<<30})),
+            ("project/alpha-cpu", json!({"cpu_milli": 1000})),
+            ("project/alpha-storage", json!({"storage_bytes": 1u64<<30})),
+        ] {
+            let call = McpToolCall::parse(
+                "scope_seal",
+                json!({"scope":scope,"ceiling":ceiling,"reason":"cap"}),
+            )
+            .unwrap();
+            let out = ex.execute(&ctx, call).await;
+            assert!(
+                !out.is_error,
+                "operator project seal {scope} {ceiling} must succeed on stock provider: {out:?}"
+            );
+        }
+    }
 }

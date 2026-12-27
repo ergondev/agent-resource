@@ -854,8 +854,8 @@ impl ResourceBudget {
         }
     }
 
-    /// Returns `true` if `self` increases any resource dimension (or adds a new dimension
-    /// or relaxes/removes a pressure cap) compared to `previous`.
+    /// Returns `true` if `self` increases, adds, or removes any resource dimension
+    /// (or relaxes/removes a pressure cap) compared to `previous`.
     pub fn increases_over(&self, previous: &Self) -> bool {
         for (cur, prev) in [
             (self.cpu_milli, previous.cpu_milli),
@@ -873,6 +873,7 @@ impl ResourceBudget {
             match (cur, prev) {
                 (Some(c), Some(p)) if c > p => return true,
                 (Some(_), None) => return true,
+                (None, Some(_)) => return true,
                 _ => {}
             }
         }
@@ -963,6 +964,97 @@ impl ResourceBudget {
     /// any dimension present in `ceiling` that is omitted in `self`.
     pub fn clamp_to_ceiling(&self, ceiling: &Self) -> Self {
         self.tighter_of(ceiling)
+    }
+
+    /// Clamps only dimensions already configured on `self` to stay within `ceiling`,
+    /// leaving omitted (`None`) dimensions as `None` so installing a seal ceiling does
+    /// not auto-grant live budget dimensions.
+    pub fn clamp_existing_to_ceiling(&self, ceiling: &Self) -> Self {
+        let clamp_u64 = |cur: Option<u64>, cap: Option<u64>| match (cur, cap) {
+            (Some(x), Some(c)) => Some(x.min(c)),
+            (Some(x), None) => Some(x),
+            (None, _) => None,
+        };
+        let pressure = match (&self.pressure, &ceiling.pressure) {
+            (Some(cur), Some(cap)) => Some(cur.tighter_of(cap)),
+            (Some(cur), None) => Some(*cur),
+            (None, _) => None,
+        };
+        let mut out = Self {
+            cpu_milli: clamp_u64(self.cpu_milli, ceiling.cpu_milli),
+            cpu_weight: clamp_u64(self.cpu_weight, ceiling.cpu_weight),
+            memory_high_bytes: clamp_u64(self.memory_high_bytes, ceiling.memory_high_bytes),
+            memory_max_bytes: clamp_u64(self.memory_max_bytes, ceiling.memory_max_bytes),
+            swap_max_bytes: clamp_u64(self.swap_max_bytes, ceiling.swap_max_bytes),
+            storage_bytes: clamp_u64(self.storage_bytes, ceiling.storage_bytes),
+            storage_inodes: clamp_u64(self.storage_inodes, ceiling.storage_inodes),
+            io_read_bps: clamp_u64(self.io_read_bps, ceiling.io_read_bps),
+            io_write_bps: clamp_u64(self.io_write_bps, ceiling.io_write_bps),
+            io_read_iops: clamp_u64(self.io_read_iops, ceiling.io_read_iops),
+            io_write_iops: clamp_u64(self.io_write_iops, ceiling.io_write_iops),
+            pressure,
+        };
+        if let (Some(high), Some(max)) = (out.memory_high_bytes, out.memory_max_bytes)
+            && high > max
+        {
+            out.memory_high_bytes = Some(max);
+        }
+        out
+    }
+
+    /// Returns a description if `self` omits (`Some -> None`) any dimension that was set
+    /// in `previous` (including omitted pressure caps).
+    pub fn omitted_cap_vs(&self, previous: &Self) -> Option<String> {
+        for (name, prev, cur) in [
+            ("cpu_milli", previous.cpu_milli, self.cpu_milli),
+            ("cpu_weight", previous.cpu_weight, self.cpu_weight),
+            (
+                "memory_high_bytes",
+                previous.memory_high_bytes,
+                self.memory_high_bytes,
+            ),
+            (
+                "memory_max_bytes",
+                previous.memory_max_bytes,
+                self.memory_max_bytes,
+            ),
+            (
+                "swap_max_bytes",
+                previous.swap_max_bytes,
+                self.swap_max_bytes,
+            ),
+            ("storage_bytes", previous.storage_bytes, self.storage_bytes),
+            (
+                "storage_inodes",
+                previous.storage_inodes,
+                self.storage_inodes,
+            ),
+            ("io_read_bps", previous.io_read_bps, self.io_read_bps),
+            ("io_write_bps", previous.io_write_bps, self.io_write_bps),
+            ("io_read_iops", previous.io_read_iops, self.io_read_iops),
+            ("io_write_iops", previous.io_write_iops, self.io_write_iops),
+        ] {
+            if let Some(p) = prev
+                && cur.is_none()
+            {
+                return Some(format!("{name} removed (was {p})"));
+            }
+        }
+        if let Some(ref prev_p) = previous.pressure
+            && !prev_p.is_empty()
+        {
+            match &self.pressure {
+                None => return Some("pressure removed".to_string()),
+                Some(cur_p) => {
+                    if let Some(detail) = cur_p.relaxed_or_removed_vs(prev_p)
+                        && detail.contains("removed")
+                    {
+                        return Some(detail);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Returns a description if `self` relaxes or removes any dimension that was set in `previous`.
