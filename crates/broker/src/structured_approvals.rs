@@ -14,6 +14,7 @@ use agent_resource_core::approval_contract::{
     StructuredApprovalRequest, ValidatedGrant, validate_structured_decision,
 };
 use agent_resource_core::memory_policy::HostMemorySnapshot;
+use agent_resource_core::resource_seal::{ResourceBudget, ResourceScope, ResourceSeal};
 
 use crate::access::AccessKind;
 use crate::approval_backend::SubmissionReceipt;
@@ -654,6 +655,104 @@ pub fn build_pod_exec_request(
             max_secs,
             allow_custom: true,
         }],
+    };
+    finalize_request(req, explicit_approval_id)
+}
+
+/// Extracts only deterministic seal fields (`sealed`, `ceiling`) for hashing and
+/// deduplication so timestamps (`sealed_at`) never break approval redemption.
+fn canonical_seal_target(seal: &ResourceSeal) -> serde_json::Value {
+    json!({
+        "sealed": seal.sealed,
+        "ceiling": seal.ceiling,
+    })
+}
+
+/// Builds a `StructuredApprovalRequest` for unsealing or relaxing a resource scope seal.
+///
+/// Binds `(scope, caller_id, current_seal, target_seal)` into `request_hash` with
+/// `ApprovalGrantScope::OneShot`. Only deterministic seal fields (`sealed`, `ceiling`)
+/// are included so `sealed_at` timestamps never cause `approval_mismatch`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scope_seal_request(
+    subject: ApprovalSubject,
+    caller_id: &str,
+    scope: &ResourceScope,
+    current_seal: &ResourceSeal,
+    target_seal: &ResourceSeal,
+    reason: &str,
+    explicit_approval_id: Option<&str>,
+    now: DateTime<Utc>,
+    approval_window: Duration,
+) -> StructuredApprovalRequest {
+    let scope_path = scope.path();
+    let title = if target_seal.sealed {
+        format!("Relax resource seal on {scope_path}")
+    } else {
+        format!("Unseal resource scope {scope_path}")
+    };
+    let summary = format!(
+        "Caller {caller_id} requested seal change on {scope_path} (sealed: {} -> {})",
+        current_seal.sealed, target_seal.sealed
+    );
+    let req = StructuredApprovalRequest {
+        schema_version: APPROVAL_CONTRACT_VERSION,
+        approval_id: String::new(),
+        request_hash: String::new(),
+        action: ApprovalActionKind::ScopeSeal,
+        grant_scope: ApprovalGrantScope::OneShot,
+        title,
+        summary,
+        reason: reason.to_string(),
+        expires_at: now + TimeDelta::seconds(approval_window.as_secs() as i64),
+        subject,
+        target: json!({
+            "scope": scope_path,
+            "caller": caller_id,
+            "current_seal": canonical_seal_target(current_seal),
+            "target_seal": canonical_seal_target(target_seal),
+        }),
+        controls: Vec::new(),
+    };
+    finalize_request(req, explicit_approval_id)
+}
+
+/// Builds a `StructuredApprovalRequest` for extending a resource scope beyond
+/// automatic headroom or seal limits.
+///
+/// Binds `(scope, caller_id, current_budget, target_budget)` into `request_hash`
+/// with `ApprovalGrantScope::OneShot`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scope_extend_request(
+    subject: ApprovalSubject,
+    caller_id: &str,
+    scope: &ResourceScope,
+    current_budget: &ResourceBudget,
+    target_budget: &ResourceBudget,
+    reason: &str,
+    explicit_approval_id: Option<&str>,
+    now: DateTime<Utc>,
+    approval_window: Duration,
+) -> StructuredApprovalRequest {
+    let scope_path = scope.path();
+    let req = StructuredApprovalRequest {
+        schema_version: APPROVAL_CONTRACT_VERSION,
+        approval_id: String::new(),
+        request_hash: String::new(),
+        action: ApprovalActionKind::ScopeExtend,
+        grant_scope: ApprovalGrantScope::OneShot,
+        title: format!("Extend resource budget on {scope_path}"),
+        summary: format!("Caller {caller_id} requested resource extension on {scope_path}"),
+        reason: reason.to_string(),
+        expires_at: now + TimeDelta::seconds(approval_window.as_secs() as i64),
+        subject,
+        target: json!({
+            "scope": scope_path,
+            "caller": caller_id,
+            "current_budget": current_budget,
+            "target_budget": target_budget,
+        }),
+        controls: Vec::new(),
     };
     finalize_request(req, explicit_approval_id)
 }

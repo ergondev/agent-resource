@@ -62,6 +62,7 @@ Configure the generic HTTP backend or inject a custom `Arc<dyn ApprovalBackend>`
 | `APPROVAL_SELF_TEST_REQUIRED` | `broker`, `agent` | Optional boolean (`true`/`1`, default `true`) controlling whether startup runs approval reader, approval backend, and HMAC secret self-tests. On `broker`, local misconfigurations fail fast and transient reader/backend network outages degrade with metrics when another approval source is healthy. On `agent`, any backend outage stops startup. |
 | `OWNER_DENY_RETENTION_TTL` | `broker` | Retention TTL for cached `Declined` owner decisions in `CallbackDecisionCache` (default `7d` / `604800s`, matching max grant lifetime). |
 | `AGENT_RESOURCE_HOST_LEDGER_PATH` | `agent` | Path to the persistent JSON `FileLedger` for single-use host raise approval claims (defaults to `$XDG_STATE_HOME/agent-resource/host-ledger.json`, `$HOME/.local/state/agent-resource/host-ledger.json`, or `/var/lib/agent-resource/host-ledger.json`). |
+| `RESOURCE_SEAL_STATE_PATH` | `broker` | Optional path to the durable JSON `FileResourceSealStore` file (with sibling `.lock` file) so resource seals and budgets survive broker restarts. When unset, the broker logs a warning and falls back to an in-memory store. |
 
 ### Reliability & Shutdown Configuration
 
