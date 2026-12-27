@@ -900,9 +900,18 @@ impl SealStoreEngine {
                 });
                 entry.budget = new_budget.clone();
                 if entry.seal.sealed && req.owner_approved {
-                    // M-D: take per-dimension max so an approved extension on one dimension
-                    // never lowers untouched dimensions of the sealed ceiling.
-                    entry.seal.ceiling = entry.seal.ceiling.max_per_dimension(new_budget);
+                    // M-D: take per-dimension max only when the approved budget exceeds the
+                    // sealed ceiling, so an owner-approved request inside the ceiling never
+                    // merges unrelated dimensions into an invalid ceiling.
+                    if validate_budget_within_ceiling(
+                        &req.scope.path(),
+                        new_budget,
+                        &entry.seal.ceiling,
+                    )
+                    .is_err()
+                    {
+                        entry.seal.ceiling = entry.seal.ceiling.max_per_dimension(new_budget);
+                    }
                 } else if !entry.seal.sealed {
                     entry.seal.ceiling = new_budget.clone();
                 }
@@ -3065,6 +3074,118 @@ mod tests {
             ExtensionEvaluation::Denied { ref code, .. } if code == "invalid_budget"
         ));
         let rec = broker.get_scope(&t).await.unwrap().unwrap();
+        assert!(rec.seal.ceiling.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn r7_within_ceiling_cpu_extend_keeps_sealed_ceiling_valid() {
+        let broker = ResourceSealBroker::new(
+            Arc::new(MemResourceSealStore::new()),
+            Arc::new(R5RecordingKernel::default()),
+            ExtensionHeadroomPolicy::default(),
+        );
+        let now = Utc::now();
+        let host = calm_host();
+        let t = ResourceScope::thread("p", "t-r7");
+
+        // Establish initial scope budget: memory_max = 2 GiB, cpu = 1000m.
+        let initial = broker
+            .extend_scope(
+                ScopeExtendRequest {
+                    scope: t.clone(),
+                    requested: ResourceBudget {
+                        memory_max_bytes: Some(2 * GIB),
+                        cpu_milli: Some(1_000),
+                        ..Default::default()
+                    },
+                    reason: "initial".into(),
+                    approval_id: None,
+                    owner_approved: false,
+                },
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            initial.evaluation,
+            ExtensionEvaluation::AutoGranted { .. }
+        ));
+
+        // Seal with only memory_high = 8 GiB (no memory_max in ceiling).
+        broker
+            .seal_scope_with_host(
+                t.clone(),
+                ResourceSeal::sealed(
+                    ResourceBudget {
+                        memory_high_bytes: Some(8 * GIB),
+                        ..Default::default()
+                    },
+                    "owner",
+                    "memory_high ceiling only",
+                    now,
+                ),
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+
+        // Request 1100m CPU (unapproved, inside ceiling) -> succeeds and ceiling stays valid.
+        let out_1100 = broker
+            .extend_scope(
+                ScopeExtendRequest {
+                    scope: t.clone(),
+                    requested: ResourceBudget {
+                        cpu_milli: Some(1_100),
+                        ..Default::default()
+                    },
+                    reason: "cpu bump 1100m".into(),
+                    approval_id: None,
+                    owner_approved: false,
+                },
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_1100.evaluation,
+            ExtensionEvaluation::AutoGranted { .. }
+        ));
+        let rec = broker.get_scope(&t).await.unwrap().unwrap();
+        assert_eq!(rec.budget.cpu_milli, Some(1_100));
+        assert_eq!(rec.seal.ceiling.memory_high_bytes, Some(8 * GIB));
+        assert_eq!(rec.seal.ceiling.memory_max_bytes, None);
+        assert!(rec.seal.ceiling.validate().is_ok());
+
+        // Request 1200m CPU (owner_approved, still inside ceiling) -> succeeds and does not
+        // merge memory_max_bytes into the ceiling.
+        let out_1200 = broker
+            .extend_scope(
+                ScopeExtendRequest {
+                    scope: t.clone(),
+                    requested: ResourceBudget {
+                        cpu_milli: Some(1_200),
+                        ..Default::default()
+                    },
+                    reason: "cpu bump 1200m".into(),
+                    approval_id: Some("ap-r7".into()),
+                    owner_approved: true,
+                },
+                &host,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_1200.evaluation,
+            ExtensionEvaluation::AutoGranted { .. }
+        ));
+        let rec = broker.get_scope(&t).await.unwrap().unwrap();
+        assert_eq!(rec.budget.cpu_milli, Some(1_200));
+        assert_eq!(rec.seal.ceiling.memory_high_bytes, Some(8 * GIB));
+        assert_eq!(rec.seal.ceiling.memory_max_bytes, None);
         assert!(rec.seal.ceiling.validate().is_ok());
     }
 }

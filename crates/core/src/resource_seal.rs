@@ -1676,6 +1676,7 @@ pub fn validate_extension_against_seal_and_headroom(
     }
     if let Some(seal) = self_seal
         && seal.sealed
+        && validate_budget_within_ceiling(&scope.path(), &merged, &seal.ceiling).is_err()
         && let Err(e) = seal.ceiling.max_per_dimension(&merged).validate()
     {
         return ExtensionEvaluation::Denied {
@@ -2416,6 +2417,90 @@ mod tests {
         );
         assert!(
             matches!(dec, ExtensionEvaluation::Denied { ref code, .. } if code == "host_io_psi_pressure")
+        );
+    }
+
+    #[test]
+    fn r7_within_ceiling_extension_does_not_reject_disjoint_seal_dimensions() {
+        let now = Utc::now();
+        let thread = ResourceScope::thread("proj-r7", "t-1");
+        let current = ResourceBudget {
+            memory_max_bytes: Some(2 * GIB),
+            cpu_milli: Some(1_000),
+            ..Default::default()
+        };
+        let self_seal = ResourceSeal::sealed(
+            ResourceBudget {
+                memory_high_bytes: Some(8 * GIB),
+                ..Default::default()
+            },
+            "owner",
+            "seal memory_high only",
+            now,
+        );
+        let host = calm_host();
+        let policy = ExtensionHeadroomPolicy::default();
+
+        // Request stays inside the sealed ceiling (ceiling sets only memory_high_bytes).
+        let cpu_bump = ResourceBudget {
+            cpu_milli: Some(1_100),
+            ..Default::default()
+        };
+        let dec = validate_extension_against_seal_and_headroom(
+            &thread,
+            &current,
+            &cpu_bump,
+            Some(&self_seal),
+            &[],
+            &host,
+            &policy,
+            false,
+        );
+        assert!(matches!(dec, ExtensionEvaluation::AutoGranted { .. }));
+
+        // Same request with owner_approved = true also succeeds.
+        let cpu_bump_approved = ResourceBudget {
+            cpu_milli: Some(1_200),
+            ..Default::default()
+        };
+        let dec = validate_extension_against_seal_and_headroom(
+            &thread,
+            &current,
+            &cpu_bump_approved,
+            Some(&self_seal),
+            &[],
+            &host,
+            &policy,
+            true,
+        );
+        assert!(matches!(dec, ExtensionEvaluation::AutoGranted { .. }));
+
+        // Raising memory_high above the sealed memory_max (exceeding the ceiling) still fails.
+        let seal_with_max = ResourceSeal::sealed(
+            ResourceBudget {
+                memory_max_bytes: Some(2 * GIB),
+                ..Default::default()
+            },
+            "owner",
+            "seal memory_max only",
+            now,
+        );
+        let invalid_extend = ResourceBudget {
+            memory_high_bytes: Some(8 * GIB),
+            ..Default::default()
+        };
+        let dec = validate_extension_against_seal_and_headroom(
+            &thread,
+            &current,
+            &invalid_extend,
+            Some(&seal_with_max),
+            &[],
+            &host,
+            &policy,
+            true,
+        );
+        assert!(
+            matches!(dec, ExtensionEvaluation::Denied { ref code, .. } if code == "invalid_budget")
         );
     }
 }
