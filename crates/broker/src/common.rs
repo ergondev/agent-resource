@@ -99,15 +99,25 @@ pub fn redact_url_for_log(raw: &str) -> String {
 
     // Strip userinfo (up to the last `@`) BEFORE splitting on `?` or `#` so passwords
     // containing `?` or `#` (e.g. `http://svc:hun?ter2@host/p`) never leak a prefix.
+    // If `?` or `#` appears before the last `@`, the input is ambiguous between a
+    // password containing `?`/`#` and a query/fragment containing `@` (e.g.
+    // `http://host/api?token=abc@SECRETTAIL`), so fail closed and redact everything
+    // after the scheme.
     let (prefix, remainder) = if let Some(scheme_end) = trimmed.find("://") {
         let scheme = &trimmed[..scheme_end];
         let rest = &trimmed[scheme_end + 3..];
         if let Some(at_pos) = rest.rfind('@') {
+            if rest[..at_pos].contains(['?', '#']) {
+                return format!("{scheme}://<redacted>");
+            }
             (format!("{scheme}://<redacted>@"), &rest[at_pos + 1..])
         } else {
             (format!("{scheme}://"), rest)
         }
     } else if let Some(at_pos) = trimmed.rfind('@') {
+        if trimmed[..at_pos].contains(['?', '#']) {
+            return "<redacted>".to_string();
+        }
         ("<redacted>@".to_string(), &trimmed[at_pos + 1..])
     } else if let Ok(mut parsed) = url::Url::parse(trimmed) {
         if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -187,15 +197,27 @@ mod tests {
         );
         assert_eq!(
             redact_url_for_log("http://svc:hun?ter2@host/p"),
-            "http://<redacted>@host/p"
+            "http://<redacted>"
         );
         assert_eq!(
             redact_url_for_log("http://svc:hun#ter2@host/p?token=secret#frag"),
-            "http://<redacted>@host/p?<redacted>"
+            "http://<redacted>"
         );
         assert_eq!(
             redact_url_for_log("svc:hun?ter#2@host:8080/p?k=v"),
-            "<redacted>@host:8080/p?<redacted>"
+            "<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_log("http://host/api?token=abc@SECRETTAIL"),
+            "http://<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_log("http://host/api#frag@SECRETTAIL"),
+            "http://<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_log("host/api?token=abc@SECRETTAIL"),
+            "<redacted>"
         );
         assert_eq!(redact_url_for_log("not-a-url"), "<invalid-url>");
         assert_eq!(redact_url_for_log(""), "<invalid-url>");
