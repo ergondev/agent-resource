@@ -815,17 +815,17 @@ fn resolve_command_binary(
 }
 
 /// Returns `true` iff `mount` stderr indicates a kernel filesystem corruption rejection
-/// (`EUCLEAN` / "Structure needs cleaning", `EBADMSG` / "Bad message", or bad superblock).
+/// (`EUCLEAN` / "Structure needs cleaning" or `EBADMSG` / "Bad message").
 ///
 /// Used alongside exit code `32` (`MOUNT_EX_FAIL`) to distinguish confirmed filesystem corruption
-/// from transient/userspace failures such as `ENOMEM`, `EBUSY`, permission errors, or signals.
+/// from transient/userspace failures such as `EINVAL` ("wrong fs type, bad option, bad superblock
+/// ..."), `ENOMEM`, `EBUSY`, permission errors, or signals.
 pub(crate) fn is_kernel_corruption_mount_stderr(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("structure needs cleaning")
         || lower.contains("euclean")
         || lower.contains("bad message")
         || lower.contains("ebadmsg")
-        || lower.contains("bad superblock")
 }
 
 fn run_command_with_timeout(
@@ -1099,7 +1099,8 @@ impl<I: MountTableInspector, D: DeviceInspector> XfsMountDriver for LinuxXfsMoun
             )?;
 
         let mut cmd = Command::new(mount_bin);
-        cmd.arg("-t")
+        cmd.env("LC_ALL", "C")
+            .arg("-t")
             .arg("xfs")
             .arg("-o")
             .arg(effective_opts.join(","))
@@ -2269,7 +2270,26 @@ mod tests {
             Err(XfsMountError::MountCommandFailed { .. })
         ));
 
-        // 4. Exit 1 (userspace refusal even with corruption text) -> MountCommandFailed
+        // 4. Exit 32 + generic util-linux EINVAL ("wrong fs type, bad option, bad superblock ...")
+        //    -> MountCommandFailed (NOT Corrupt; EINVAL can come from duplicate UUID or mount options)
+        let stub_einval = write_stub(
+            "mount-einval.sh",
+            "#!/bin/sh\necho 'mount: /mnt: wrong fs type, bad option, bad superblock on /dev/nvme0n1p1, missing codepage or helper program, or other error.' >&2\nexit 32\n",
+        );
+        let drv_einval = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector { entries: vec![] },
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        )
+        .with_mount_binary(&stub_einval);
+        assert!(matches!(
+            drv_einval.mount_xfs(&spec, &policy),
+            Err(XfsMountError::MountCommandFailed { .. })
+        ));
+
+        // 5. Exit 1 (userspace refusal even with corruption text) -> MountCommandFailed
         let stub_exit1 = write_stub(
             "mount-exit1.sh",
             "#!/bin/sh\necho 'Structure needs cleaning' >&2\nexit 1\n",

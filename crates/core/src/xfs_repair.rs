@@ -1678,9 +1678,9 @@ where
     }
 
     /// Attempts a clean XFS journal replay via `mount_xfs` -> `unmount_xfs(lazy: false, force: false)`.
-    /// Distinguishes a genuine kernel mount rejection (`MountCommandFailed`) from spawn, timeout,
-    /// device, verification, I/O, or unmount errors so destructive `-L` is never triggered by
-    /// non-filesystem failures.
+    /// Distinguishes a genuine kernel corruption rejection (`MountRejectedCorrupt`) from generic
+    /// mount errors (`MountCommandFailed`), spawn, timeout, device, verification, I/O, or unmount
+    /// errors so destructive `-L` is never triggered by non-filesystem failures.
     fn try_log_replay(
         &self,
         spec: &HostXfsMountSpec,
