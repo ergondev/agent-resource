@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
@@ -20,6 +21,7 @@ use agent_resource_core::kube::{KubeApi, extract_bearer};
 use agent_resource_core::parse_listen_addr;
 
 use crate::approval_reader::shutdown_signal;
+use crate::{DEFAULT_GRACEFUL_DRAIN_TIMEOUT, parse_env_duration, serve_with_graceful_drain};
 
 const HOST_FIELD_MAX_BODY: usize = 16 << 10;
 
@@ -49,6 +51,7 @@ pub fn host_field_router(state: HostFieldState) -> Router {
     Router::new()
         .route(HOST_FIELD_PATH, get(handle_field))
         .route("/healthz", get(handle_healthz))
+        .route("/readyz", get(handle_readyz))
         .layer(DefaultBodyLimit::max(HOST_FIELD_MAX_BODY))
         .with_state(state)
 }
@@ -59,8 +62,12 @@ pub fn host_field_metrics_router(state: HostFieldState) -> Router {
         .with_state(state)
 }
 
-async fn handle_healthz(State(state): State<HostFieldState>) -> Response {
-    if state.draining.load(Ordering::Relaxed) {
+async fn handle_healthz() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn handle_readyz(State(state): State<HostFieldState>) -> Response {
+    if state.draining.load(Ordering::SeqCst) {
         return (StatusCode::SERVICE_UNAVAILABLE, "draining\n").into_response();
     }
     StatusCode::NO_CONTENT.into_response()
@@ -148,6 +155,7 @@ pub struct HostFieldReaderConfig {
     pub audience: String,
     pub username: String,
     pub listen_addr: SocketAddr,
+    pub drain_timeout: Duration,
 }
 
 impl HostFieldReaderConfig {
@@ -171,11 +179,16 @@ impl HostFieldReaderConfig {
             .unwrap_or_else(|| ":8083".into());
         let listen_addr =
             parse_listen_addr(&listen_raw).map_err(|e| format!("invalid LISTEN address: {e}"))?;
+        let drain_timeout = match get("DRAIN_TIMEOUT") {
+            Some(raw) if !raw.trim().is_empty() => parse_env_duration(&raw, "DRAIN_TIMEOUT")?,
+            _ => DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        };
         Ok(Self {
             source,
             audience,
             username,
             listen_addr,
+            drain_timeout,
         })
     }
 }
@@ -198,10 +211,21 @@ pub async fn run_host_field_reader() -> Result<(), String> {
         draining: draining.clone(),
     };
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let metrics_app = host_field_metrics_router(state.clone());
-    tokio::spawn(async move {
+    let metrics_draining = draining.clone();
+    let metrics_shutdown = shutdown_rx.clone();
+    let metrics_timeout = cfg.drain_timeout;
+    let metrics_handle = tokio::spawn(async move {
         if let Ok(ln) = TcpListener::bind("0.0.0.0:8080").await {
-            let _ = axum::serve(ln, metrics_app).await;
+            let _ = serve_with_graceful_drain(
+                ln,
+                metrics_app,
+                metrics_draining,
+                metrics_shutdown,
+                metrics_timeout,
+            )
+            .await;
         }
     });
 
@@ -209,13 +233,19 @@ pub async fn run_host_field_reader() -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let app = host_field_router(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            draining.store(true, Ordering::Relaxed);
-        })
+    let drain_flag = draining.clone();
+    let tx_signal = shutdown_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        drain_flag.store(true, Ordering::SeqCst);
+        let _ = tx_signal.send(true);
+    });
+    let res = serve_with_graceful_drain(listener, app, draining, shutdown_rx, cfg.drain_timeout)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("serve host-field-reader: {e}"));
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(cfg.drain_timeout, metrics_handle).await;
+    res
 }
 
 #[cfg(test)]
@@ -301,6 +331,17 @@ mod tests {
             r#"agent_host_field_reader_requests_total{source="test-src",result="ok"} 1"#
         ));
         assert!(!mtext.contains("my-secret-val"));
+
+        // /readyz returns 204 before drain and 503 during drain, while /healthz stays 204.
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/readyz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
         let _ = PathBuf::new();
     }
 }

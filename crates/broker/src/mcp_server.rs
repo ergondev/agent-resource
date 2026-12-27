@@ -39,6 +39,9 @@ pub const DEFAULT_MCP_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 pub const DEFAULT_MCP_MUTATING_RATE_LIMIT_REQUESTS: usize = 10;
 /// Default rate limit budget for unauthenticated / pre-auth requests.
 pub const DEFAULT_MCP_UNAUTH_RATE_LIMIT_REQUESTS: usize = 30;
+/// Default bounded timeout for `McpAuthenticator::authenticate` so a hanging
+/// custom authenticator cannot pin pre-auth slots when clients disconnect.
+pub const DEFAULT_MCP_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// JSON-RPC 2.0 error code: parse error.
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
@@ -499,6 +502,14 @@ impl McpToolCall {
 
     /// Returns the full normalized target set that MUST be authorized by ACL.
     pub fn targets(&self) -> Vec<String> {
+        self.targets_with_known_access_kinds(&[])
+    }
+
+    /// Returns the full normalized target set for ACL authorization, canonicalizing
+    /// a bare `access_status` `target` matching a known access kind name (e.g.
+    /// `{"target": "db-read"}`) to `"db-read/*"` so bare-target `Deny` rules
+    /// block it consistently with `{"kind": "db-read"}` and `{"target": "db-read/*"}`.
+    pub fn targets_with_known_access_kinds(&self, known_kinds: &[String]) -> Vec<String> {
         match self {
             Self::ResourceSelf(a) => a.target.iter().cloned().collect(),
             Self::ResourceRaise(a) => a.target.iter().cloned().collect(),
@@ -509,7 +520,29 @@ impl McpToolCall {
             Self::AccessStatus(a) => match (&a.kind, &a.target) {
                 (Some(k), Some(t)) => vec![format!("{k}/{t}")],
                 (Some(k), None) => vec![format!("{k}/*")],
-                (None, Some(t)) => vec![t.clone()],
+                (None, Some(t)) => {
+                    if !t.contains('/') {
+                        if known_kinds.iter().any(|k| k == t) {
+                            vec![format!("{t}/*")]
+                        } else if !known_kinds.is_empty() {
+                            let mut expanded = Vec::with_capacity(known_kinds.len() + 1);
+                            for k in known_kinds {
+                                let candidate = format!("{k}/{t}");
+                                if !expanded.contains(&candidate) {
+                                    expanded.push(candidate);
+                                }
+                            }
+                            if !expanded.contains(t) {
+                                expanded.push(t.clone());
+                            }
+                            expanded
+                        } else {
+                            vec![t.clone()]
+                        }
+                    } else {
+                        vec![t.clone()]
+                    }
+                }
                 (None, None) => Vec::new(),
             },
             Self::AccessGrant(a) => vec![format!("{}/{}", a.kind, a.target)],
@@ -540,12 +573,19 @@ impl McpToolCall {
     /// `target_count` so decoy targets cannot silently hide sensitive targets
     /// beyond the truncation window.
     pub fn audit_target_meta(&self) -> (Option<String>, Option<usize>, Option<String>) {
-        let t = self.targets();
-        if t.is_empty() {
+        Self::audit_target_meta_for(&self.targets())
+    }
+
+    /// Computes `(target_summary, target_count, target_digest)` for a pre-normalized
+    /// target list.
+    pub fn audit_target_meta_for(
+        targets: &[String],
+    ) -> (Option<String>, Option<usize>, Option<String>) {
+        if targets.is_empty() {
             return (None, None, None);
         }
-        let count = t.len();
-        let joined = t.join(",");
+        let count = targets.len();
+        let joined = targets.join(",");
         let digest = if joined.chars().count() > MAX_AUDIT_FIELD_LEN {
             let sum = Sha256::digest(joined.as_bytes());
             Some(format!("sha256:{}", &hex::encode(sum)[..16]))
@@ -894,6 +934,13 @@ impl McpToolExecutionOutput {
 #[async_trait]
 pub trait McpToolExecutor: Send + Sync {
     async fn execute(&self, ctx: &McpCallContext, call: McpToolCall) -> McpToolExecutionOutput;
+
+    /// Optional list of known access kind names used to canonicalize bare
+    /// `access_status` targets (e.g. `{"target": "db-read"}` -> `"db-read/*"`)
+    /// prior to ACL evaluation.
+    fn known_access_kinds(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Configuration and runtime dependencies for the stateless Streamable HTTP MCP server.
@@ -918,7 +965,13 @@ pub struct McpServerState {
     /// if left empty, `X-Forwarded-For` is ignored and all clients arriving via
     /// the proxy share the proxy's peer IP rate-limit bucket.
     pub trusted_proxies: Vec<IpCidr>,
+    /// Additional known access kind names used to canonicalize bare
+    /// `access_status` `target` filters into `<kind>/*` or `<kind>/<target>` before ACL evaluation.
+    pub known_access_kinds: Vec<String>,
     pub max_body_bytes: usize,
+    /// Upper bound on `McpAuthenticator::authenticate` duration so hanging
+    /// authenticators cannot pin pre-auth slots after clients disconnect.
+    pub auth_timeout: Duration,
 }
 
 impl McpServerState {
@@ -952,7 +1005,9 @@ impl McpServerState {
             allow_any_host: false,
             allowed_origins: Vec::new(),
             trusted_proxies: Vec::new(),
+            known_access_kinds: Vec::new(),
             max_body_bytes: DEFAULT_MCP_MAX_BODY_BYTES,
+            auth_timeout: DEFAULT_MCP_AUTH_TIMEOUT,
         }
     }
 
@@ -1013,8 +1068,18 @@ impl McpServerState {
         self
     }
 
+    pub fn with_known_access_kinds(mut self, kinds: Vec<String>) -> Self {
+        self.known_access_kinds = kinds;
+        self
+    }
+
     pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
         self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    pub fn with_auth_timeout(mut self, auth_timeout: Duration) -> Self {
+        self.auth_timeout = auth_timeout;
         self
     }
 }
@@ -1422,19 +1487,17 @@ fn unauth_bucket_key(
     format_peer_bucket(peer)
 }
 
-fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> Response {
-    let (status, code, client_msg, audit_reason) = match err {
+fn auth_error_response_without_audit(err: McpAuthError) -> Response {
+    let (status, code, client_msg) = match err {
         McpAuthError::MissingToken => (
             StatusCode::UNAUTHORIZED,
             "missing_token",
             "authentication required",
-            "missing_token",
         ),
         McpAuthError::InvalidToken | McpAuthError::DuplicateToken => (
             StatusCode::UNAUTHORIZED,
             "invalid_token",
             "invalid credentials",
-            "invalid_token",
         ),
         McpAuthError::InvalidPrincipal(detail) => {
             eprintln!("mcp auth invalid principal: {detail}");
@@ -1442,7 +1505,6 @@ fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> 
                 StatusCode::UNAUTHORIZED,
                 "invalid_principal",
                 "invalid credentials",
-                "invalid_principal",
             )
         }
         McpAuthError::Backend(detail) => {
@@ -1451,13 +1513,22 @@ fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> 
                 StatusCode::SERVICE_UNAVAILABLE,
                 "auth_backend_error",
                 "authentication service unavailable",
-                "auth_backend_error",
             )
         }
     };
+    http_error(status, code, client_msg)
+}
+
+fn auth_error_response(st: &McpServerState, method: &str, err: McpAuthError) -> Response {
+    let audit_reason = match &err {
+        McpAuthError::MissingToken => "missing_token",
+        McpAuthError::InvalidToken | McpAuthError::DuplicateToken => "invalid_token",
+        McpAuthError::InvalidPrincipal(_) => "invalid_principal",
+        McpAuthError::Backend(_) => "auth_backend_error",
+    };
     st.audit
         .emit(McpAuditEvent::auth_denied(method, audit_reason));
-    http_error(status, code, client_msg)
+    auth_error_response_without_audit(err)
 }
 
 async fn authenticate_and_rate_limit(
@@ -1488,24 +1559,54 @@ async fn authenticate_and_rate_limit(
             ));
         }
     };
-    let principal = match st.authenticator.authenticate(headers).await {
-        Ok(p) => match p.validate() {
-            Ok(()) => {
-                drop(permit);
-                p
-            }
-            Err(detail) => {
-                permit.record_failure();
-                return Err(auth_error_response(
-                    st,
-                    method,
-                    McpAuthError::InvalidPrincipal(detail),
-                ));
-            }
-        },
-        Err(err) => {
-            permit.record_failure();
-            return Err(auth_error_response(st, method, err));
+    // Run authentication and permit settlement inside a spawned task so an
+    // HTTP client disconnect mid-authentication cannot drop the failure record
+    // from the rate-limit window or skip the auth_denied audit event.
+    let authenticator = st.authenticator.clone();
+    let audit = st.audit.clone();
+    let headers_owned = headers.clone();
+    let method_owned = method.to_string();
+    let auth_timeout = st.auth_timeout;
+    let auth_handle = tokio::spawn(async move {
+        let (outcome, audit_reason_override) =
+            match tokio::time::timeout(auth_timeout, authenticator.authenticate(&headers_owned))
+                .await
+            {
+                Ok(Ok(p)) => match p.validate() {
+                    Ok(()) => {
+                        drop(permit);
+                        return Ok(p);
+                    }
+                    Err(detail) => (McpAuthError::InvalidPrincipal(detail), None),
+                },
+                Ok(Err(err)) => (err, None),
+                Err(_) => (
+                    McpAuthError::Backend("authentication timed out".to_string()),
+                    Some("auth_timeout"),
+                ),
+            };
+        permit.record_failure();
+        let audit_reason = audit_reason_override.unwrap_or(match &outcome {
+            McpAuthError::MissingToken => "missing_token",
+            McpAuthError::InvalidToken | McpAuthError::DuplicateToken => "invalid_token",
+            McpAuthError::InvalidPrincipal(_) => "invalid_principal",
+            McpAuthError::Backend(_) => "auth_backend_error",
+        });
+        audit.emit(McpAuditEvent::auth_denied(&method_owned, audit_reason));
+        Err(outcome)
+    });
+
+    let principal = match auth_handle.await {
+        Ok(Ok(p)) => p,
+        Ok(Err(err)) => return Err(auth_error_response_without_audit(err)),
+        Err(_) => {
+            // `McpAuthPermit::drop` detects thread panicking and atomically records
+            // the pre-auth failure while releasing the in-flight concurrency slot.
+            return Err(auth_error_response(
+                st,
+                method,
+                McpAuthError::Backend("authentication task panicked".to_string()),
+            ));
         }
     };
     if let Err(limit_err) = st.rate_limiter.check(&principal) {
@@ -1725,8 +1826,11 @@ async fn handle_mcp_post(
                 }
             };
 
-            let targets = call.targets();
-            let (audit_target, audit_target_count, audit_target_digest) = call.audit_target_meta();
+            let mut known_kinds = st.known_access_kinds.clone();
+            known_kinds.extend(st.executor.known_access_kinds());
+            let targets = call.targets_with_known_access_kinds(&known_kinds);
+            let (audit_target, audit_target_count, audit_target_digest) =
+                McpToolCall::audit_target_meta_for(&targets);
 
             // Stricter rate limit bucket for mutating tools.
             if call.is_mutating()
@@ -1831,5 +1935,255 @@ async fn handle_mcp_post(
                 None,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod r1_remediation_tests {
+    use super::*;
+    use crate::mcp_acl::{McpAclEffect, McpAclRule};
+    use tokio::net::TcpListener;
+
+    struct HangingAuth;
+
+    #[async_trait]
+    impl McpAuthenticator for HangingAuth {
+        async fn authenticate(&self, headers: &HeaderMap) -> Result<McpPrincipal, McpAuthError> {
+            let tok = extract_bearer_token(headers)?;
+            if tok == "hang" {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            Ok(McpPrincipal {
+                trust_zone: TrustZone::ExternalAgent,
+                org: "org-a".to_string(),
+                workspace: "ws-a".to_string(),
+                pod: None,
+                agent: "agent-a".to_string(),
+                token_id: "tok-ok".to_string(),
+            })
+        }
+    }
+
+    struct OkExec {
+        kinds: Vec<String>,
+    }
+
+    #[async_trait]
+    impl McpToolExecutor for OkExec {
+        async fn execute(
+            &self,
+            _ctx: &McpCallContext,
+            _call: McpToolCall,
+        ) -> McpToolExecutionOutput {
+            McpToolExecutionOutput::ok(json!({ "ok": true }))
+        }
+
+        fn known_access_kinds(&self) -> Vec<String> {
+            self.kinds.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn hanging_authenticator_times_out_and_releases_auth_slot() {
+        let allow_all = McpAclRule {
+            id: Some("allow".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::ExternalAgent],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        let acl = Arc::new(McpAclPolicy::try_new(vec![allow_all]).unwrap());
+        let state = McpServerState::new(
+            Arc::new(HangingAuth),
+            acl,
+            Arc::new(OkExec { kinds: Vec::new() }),
+        )
+        .with_allow_any_host(true)
+        .with_unauth_rate_limiter(McpRateLimiter::new(1, Duration::from_millis(80)))
+        .with_auth_timeout(Duration::from_millis(50));
+        let app = mcp_router(state);
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": MCP_PROTOCOL_VERSION_2025_06_18 }
+        });
+
+        // Client starts a request with a hanging authenticator and disconnects mid-flight.
+        let _ = client
+            .post(format!("http://{addr}/mcp"))
+            .header(header::AUTHORIZATION, "Bearer hang")
+            .timeout(Duration::from_millis(20))
+            .json(&body)
+            .send()
+            .await;
+
+        // Wait past auth_timeout (50ms) + rate-limit window (80ms) so the slot is freed and cooled down.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+
+        // Subsequent valid caller must NOT be permanently blocked by the disconnected hanging request.
+        let resp = client
+            .post(format!("http://{addr}/mcp"))
+            .header(header::AUTHORIZATION, "Bearer valid")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "valid caller must succeed after hanging auth slot times out and releases"
+        );
+    }
+
+    #[tokio::test]
+    async fn access_status_bare_target_expands_known_kinds_against_deny_rule() {
+        let allow_all = McpAclRule {
+            id: Some("allow".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::ExternalAgent],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        let deny_db_read = McpAclRule {
+            id: Some("deny-db".to_string()),
+            effect: McpAclEffect::Deny,
+            tools: vec!["access_status".to_string()],
+            targets: vec!["db-read/*".to_string()],
+            ..allow_all.clone()
+        };
+        let acl = Arc::new(McpAclPolicy::try_new(vec![allow_all, deny_db_read]).unwrap());
+        let state = McpServerState::new(
+            Arc::new(HangingAuth),
+            acl,
+            Arc::new(OkExec {
+                kinds: vec!["db-read".to_string(), "metrics".to_string()],
+            }),
+        )
+        .with_allow_any_host(true);
+        let app = mcp_router(state);
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "access_status",
+                "arguments": { "target": "prod-db" }
+            }
+        });
+        let resp = client
+            .post(format!("http://{addr}/mcp"))
+            .header(header::AUTHORIZATION, "Bearer valid")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(
+            v["error"]["code"].as_i64(),
+            Some(JSONRPC_FORBIDDEN),
+            "Deny db-read/* must block bare access_status target 'prod-db', got: {v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_authenticator_counts_toward_pre_auth_rate_limit() {
+        struct PanickingAuth;
+        #[async_trait]
+        impl McpAuthenticator for PanickingAuth {
+            async fn authenticate(
+                &self,
+                _headers: &HeaderMap,
+            ) -> Result<McpPrincipal, McpAuthError> {
+                panic!("simulated authenticator panic");
+            }
+        }
+        struct NoopExec;
+        #[async_trait]
+        impl McpToolExecutor for NoopExec {
+            async fn execute(
+                &self,
+                _ctx: &McpCallContext,
+                _call: McpToolCall,
+            ) -> McpToolExecutionOutput {
+                McpToolExecutionOutput::ok(json!({}))
+            }
+        }
+        let allow_all = McpAclRule {
+            id: Some("allow-all".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        let acl = Arc::new(McpAclPolicy::try_new(vec![allow_all]).unwrap());
+        let state = McpServerState::new(Arc::new(PanickingAuth), acl, Arc::new(NoopExec))
+            .with_allow_any_host(true)
+            .with_unauth_rate_limiter(McpRateLimiter::new(1, Duration::from_secs(60)));
+        let app = mcp_router(state);
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        });
+
+        // First call panics inside the spawned authenticator task -> 503 and consumes the 1-slot limit.
+        let r1 = client
+            .post(format!("http://{addr}/mcp"))
+            .header(header::AUTHORIZATION, "Bearer panic-token")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Second call must be rate limited (429), proving the panic recorded a pre-auth failure.
+        let r2 = client
+            .post(format!("http://{addr}/mcp"))
+            .header(header::AUTHORIZATION, "Bearer panic-token")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r2.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "panicking authenticator must count toward pre-auth rate limit"
+        );
     }
 }
