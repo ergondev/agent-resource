@@ -442,19 +442,36 @@ pub async fn dispatch_subcommand(args: &[String]) -> Option<Result<(), String>> 
             Err(e) => Err(format!("ssh-signer-health: {e}")),
         }),
         "schema" => {
-            if args.len() != 3 || args[2] != "approval-contract-v1" {
-                Some(Err("usage: schema approval-contract-v1".to_string()))
+            if args.len() != 3 {
+                Some(Err(
+                    "usage: schema (approval-contract-v1|storage-mount-v1)".to_string()
+                ))
             } else {
-                use std::io::Write as _;
-                let schema =
-                    agent_resource_core::approval_contract::approval_contract_v1_schema_json();
-                let mut stdout = std::io::stdout().lock();
-                Some(
-                    stdout
-                        .write_all(schema.as_bytes())
-                        .and_then(|()| stdout.flush())
-                        .map_err(|e| format!("schema: {e}")),
-                )
+                let schema = match args[2].as_str() {
+                    "approval-contract-v1" => Some(
+                        agent_resource_core::approval_contract::approval_contract_v1_schema_json(),
+                    ),
+                    "storage-mount-v1" => {
+                        Some(agent_resource_core::storage_mount::storage_mount_v1_schema_json())
+                    }
+                    _ => None,
+                };
+                match schema {
+                    Some(schema) => {
+                        use std::io::Write as _;
+                        let mut stdout = std::io::stdout().lock();
+                        Some(
+                            stdout
+                                .write_all(schema.as_bytes())
+                                .and_then(|()| stdout.flush())
+                                .map_err(|e| format!("schema: {e}")),
+                        )
+                    }
+                    None => Some(Err(format!(
+                        "unsupported schema {:?} (expected approval-contract-v1 or storage-mount-v1)",
+                        args[2]
+                    ))),
+                }
             }
         }
         _ => None,

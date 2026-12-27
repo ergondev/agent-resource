@@ -1,0 +1,436 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.github.io/agent-resource/schemas/storage-mount-v1.schema.json",
+  "title": "Agent Resource Storage Mount Contract V1",
+  "description": "Canonical Draft 2020-12 JSON Schema for host XFS storage mount manifests, ephemeral scratch contracts, XFS snapshot manifests, and XFS repair events (schema_version = 1). Validators must enable format assertion (`date-time`) and enforce full semantic validation via `StorageMountManifestV1::validate`.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/StorageMountManifestV1"
+    },
+    {
+      "$ref": "#/$defs/XfsSnapshotManifestV1"
+    },
+    {
+      "$ref": "#/$defs/XfsRepairEventV1"
+    }
+  ],
+  "$defs": {
+    "SafeAbsolutePath": {
+      "title": "SafeAbsolutePath",
+      "description": "Absolute POSIX path rejecting relative paths, `..` traversal segments, NUL bytes, control characters, and trailing newlines.",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
+      "not": {
+        "anyOf": [
+          {
+            "pattern": "(^|/)\\.\\.(/|$)"
+          },
+          {
+            "pattern": "[\\u0000-\\u001f\\u007f]"
+          }
+        ]
+      }
+    },
+    "Identifier": {
+      "title": "Identifier",
+      "description": "Strict ASCII identifier matching ^[A-Za-z0-9._-]{1,128}$ with no trailing newline.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]{1,128}$",
+      "not": {
+        "pattern": "[^A-Za-z0-9._-]"
+      }
+    },
+    "MarkerFilename": {
+      "title": "MarkerFilename",
+      "description": "Single filename without directory separators, traversal, or control characters.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f]+$",
+      "not": {
+        "anyOf": [
+          {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          {
+            "pattern": "[/\\\\\\u0000-\\u001f\\u007f]"
+          }
+        ]
+      }
+    },
+    "MountOption": {
+      "title": "MountOption",
+      "description": "Single mount option token without whitespace, commas, or control characters.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_=]+$",
+      "not": {
+        "pattern": "[^A-Za-z0-9_=]"
+      }
+    },
+    "StorageMountClass": {
+      "title": "StorageMountClass",
+      "description": "Logical storage mount class.",
+      "type": "string",
+      "enum": [
+        "workspace",
+        "scratch_ephemeral",
+        "shared_cache",
+        "artefacts",
+        "relay_socket"
+      ]
+    },
+    "MountAccessMode": {
+      "title": "MountAccessMode",
+      "description": "Requested read/write access mode for a mount.",
+      "type": "string",
+      "enum": [
+        "read_write",
+        "read_only"
+      ]
+    },
+    "MountFilesystem": {
+      "title": "MountFilesystem",
+      "description": "Filesystem type for a mount specification.",
+      "type": "string",
+      "enum": [
+        "xfs",
+        "tmpfs",
+        "bind"
+      ]
+    },
+    "HostXfsMountSpec": {
+      "title": "HostXfsMountSpec",
+      "description": "Specification for a single host-managed mount exposed into a workload.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "device_path",
+        "host_mount_path",
+        "container_mount_path",
+        "class",
+        "access",
+        "filesystem",
+        "mount_options",
+        "ephemeral",
+        "allow_live_snapshot",
+        "allow_auto_repair"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "device_path": {
+          "$ref": "#/$defs/SafeAbsolutePath"
+        },
+        "host_mount_path": {
+          "$ref": "#/$defs/SafeAbsolutePath"
+        },
+        "container_mount_path": {
+          "$ref": "#/$defs/SafeAbsolutePath"
+        },
+        "class": {
+          "$ref": "#/$defs/StorageMountClass"
+        },
+        "access": {
+          "$ref": "#/$defs/MountAccessMode"
+        },
+        "filesystem": {
+          "$ref": "#/$defs/MountFilesystem"
+        },
+        "mount_options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MountOption"
+          }
+        },
+        "ephemeral": {
+          "type": "boolean"
+        },
+        "allow_live_snapshot": {
+          "type": "boolean"
+        },
+        "allow_auto_repair": {
+          "type": "boolean"
+        },
+        "project_quota_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "EphemeralScratchContract": {
+      "title": "EphemeralScratchContract",
+      "description": "Contract declaring volatility, quota, reclaim thresholds, and durable alternatives for ephemeral scratch storage.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mount_path",
+        "env_vars",
+        "marker_filename",
+        "may_disappear_at_any_time",
+        "durable_targets",
+        "volatile_notice"
+      ],
+      "properties": {
+        "mount_path": {
+          "$ref": "#/$defs/SafeAbsolutePath",
+          "default": "/scratch"
+        },
+        "env_vars": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f]"
+            }
+          }
+        },
+        "marker_filename": {
+          "$ref": "#/$defs/MarkerFilename",
+          "default": ".ephemeral-scratch.json"
+        },
+        "may_disappear_at_any_time": {
+          "const": true,
+          "type": "boolean"
+        },
+        "quota_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "reclaim_threshold_pct": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 100
+        },
+        "soft_quota_pct": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 100
+        },
+        "ttl_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "durable_targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SafeAbsolutePath"
+          }
+        },
+        "volatile_notice": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "StorageMountManifestV1": {
+      "title": "StorageMountManifestV1",
+      "description": "Canonical V1 manifest of host-managed storage mounts and ephemeral scratch policy.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "mounts",
+        "scratch",
+        "snapshot_root"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1,
+          "type": "integer"
+        },
+        "mounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HostXfsMountSpec"
+          }
+        },
+        "scratch": {
+          "$ref": "#/$defs/EphemeralScratchContract"
+        },
+        "snapshot_root": {
+          "$ref": "#/$defs/SafeAbsolutePath"
+        }
+      }
+    },
+    "XfsSnapshotBackend": {
+      "title": "XfsSnapshotBackend",
+      "description": "Underlying snapshot mechanism for an XFS volume snapshot.",
+      "type": "string",
+      "enum": [
+        "xfs_reflink",
+        "lvm_thin"
+      ]
+    },
+    "XfsSnapshotManifestV1": {
+      "title": "XfsSnapshotManifestV1",
+      "description": "Manifest describing a point-in-time XFS snapshot.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "snapshot_id",
+        "volume_id",
+        "source_mount_path",
+        "snapshot_path",
+        "backend",
+        "created_at_rfc3339",
+        "size_bytes",
+        "clean_freeze"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1,
+          "type": "integer"
+        },
+        "snapshot_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "volume_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "source_mount_path": {
+          "$ref": "#/$defs/SafeAbsolutePath"
+        },
+        "snapshot_path": {
+          "$ref": "#/$defs/SafeAbsolutePath"
+        },
+        "backend": {
+          "$ref": "#/$defs/XfsSnapshotBackend"
+        },
+        "created_at_rfc3339": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "parent_snapshot_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sha256_manifest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "clean_freeze": {
+          "type": "boolean"
+        }
+      }
+    },
+    "XfsRepairOutcome": {
+      "title": "XfsRepairOutcome",
+      "description": "Outcome recorded for an XFS repair evaluation or run.",
+      "type": "string",
+      "enum": [
+        "skipped_safety_gate",
+        "repaired",
+        "failed",
+        "dry_run"
+      ]
+    },
+    "XfsRepairEventV1": {
+      "title": "XfsRepairEventV1",
+      "description": "Audit event emitted for an XFS repair evaluation or attempt.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event_id",
+        "volume_id",
+        "device_path",
+        "mount_path",
+        "detected_reason",
+        "outcome",
+        "started_at_rfc3339",
+        "finished_at_rfc3339",
+        "duration_ms",
+        "details"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1,
+          "type": "integer"
+        },
+        "event_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "volume_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "device_path": {
+          "$ref": "#/$defs/SafeAbsolutePath"
+        },
+        "mount_path": {
+          "$ref": "#/$defs/SafeAbsolutePath"
+        },
+        "detected_reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "$ref": "#/$defs/XfsRepairOutcome"
+        },
+        "started_at_rfc3339": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "finished_at_rfc3339": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "details": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
