@@ -1071,41 +1071,11 @@ impl LanEgressBroker {
         };
 
         let mut errors = 0usize;
-
-        // List live non-terminal pods in the configured namespace to detect orphaned grants.
-        // If pod listing fails, still sweep expired grants, but do not delete non-expired grants.
-        let pods_path = format!(
-            "/api/v1/namespaces/{}/pods",
-            url_encode_component(&self.namespace)
-        );
-        let live_pods: Option<HashMap<String, String>> = match self
-            .api
-            .do_json::<(), PodListWire>(
-                Method::GET,
-                &pods_path,
-                None,
-                None,
-                Some(Duration::from_secs(10)),
-            )
-            .await
-        {
-            Ok(list) => Some(
-                list.items
-                    .into_iter()
-                    .filter(|p| p.status.phase != "Succeeded" && p.status.phase != "Failed")
-                    .map(|p| (p.metadata.name, p.metadata.uid))
-                    .collect(),
-            ),
-            Err(_) => {
-                errors += 1;
-                let mut m = self.metrics.lock().await;
-                m.sweep_errors += 1;
-                None
-            }
-        };
-
         let mut deleted = 0usize;
-        let mut active = 0usize;
+        let mut non_expired = Vec::new();
+
+        // Phase 1: Delete expired NetworkPolicies immediately before listing pods so a slow
+        // pod-list call can never delay or defeat revoking expired LAN egress grants.
         for item in items {
             let expired = item
                 .metadata
@@ -1114,20 +1084,7 @@ impl LanEgressBroker {
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc) <= now)
                 .unwrap_or(true);
-            let orphaned = if let Some(ref live) = live_pods {
-                let pod_name = item.metadata.annotations.get(&self.labels.ann_pod_name);
-                let pod_uid = item.metadata.annotations.get(&self.labels.ann_pod_uid);
-                match (pod_name, pod_uid) {
-                    (Some(name), Some(uid)) => live.get(name) != Some(uid),
-                    (Some(name), None) => !live.contains_key(name),
-                    _ => true,
-                }
-            } else {
-                false
-            };
-
-            if expired || orphaned {
-                let reason = if expired { "expired" } else { "orphaned" };
+            if expired {
                 match self
                     .api
                     .do_empty::<()>(
@@ -1142,7 +1099,7 @@ impl LanEgressBroker {
                     Ok(()) => {
                         deleted += 1;
                         let mut m = self.metrics.lock().await;
-                        *m.swept.entry(reason.to_string()).or_insert(0) += 1;
+                        *m.swept.entry("expired".to_string()).or_insert(0) += 1;
                     }
                     Err(e) if e.is_status(404) => {}
                     Err(_) => {
@@ -1152,7 +1109,84 @@ impl LanEgressBroker {
                     }
                 }
             } else {
-                active += 1;
+                non_expired.push(item);
+            }
+        }
+
+        // Phase 2: List live non-terminal pods in the configured namespace to detect orphaned
+        // non-expired grants. Skip the pod list when there are no remaining non-expired grants.
+        let mut active = 0usize;
+        if !non_expired.is_empty() {
+            let pods_path = format!(
+                "/api/v1/namespaces/{}/pods",
+                url_encode_component(&self.namespace)
+            );
+            let live_pods: Option<HashMap<String, String>> = match self
+                .api
+                .do_json::<(), PodListWire>(
+                    Method::GET,
+                    &pods_path,
+                    None,
+                    None,
+                    Some(Duration::from_secs(10)),
+                )
+                .await
+            {
+                Ok(list) => Some(
+                    list.items
+                        .into_iter()
+                        .filter(|p| p.status.phase != "Succeeded" && p.status.phase != "Failed")
+                        .map(|p| (p.metadata.name, p.metadata.uid))
+                        .collect(),
+                ),
+                Err(_) => {
+                    errors += 1;
+                    let mut m = self.metrics.lock().await;
+                    m.sweep_errors += 1;
+                    None
+                }
+            };
+
+            for item in non_expired {
+                let orphaned = if let Some(ref live) = live_pods {
+                    let pod_name = item.metadata.annotations.get(&self.labels.ann_pod_name);
+                    let pod_uid = item.metadata.annotations.get(&self.labels.ann_pod_uid);
+                    match (pod_name, pod_uid) {
+                        (Some(name), Some(uid)) => live.get(name) != Some(uid),
+                        (Some(name), None) => !live.contains_key(name),
+                        _ => true,
+                    }
+                } else {
+                    false
+                };
+
+                if orphaned {
+                    match self
+                        .api
+                        .do_empty::<()>(
+                            Method::DELETE,
+                            &self.item_path(&item.metadata.name),
+                            None,
+                            None,
+                            Some(Duration::from_secs(10)),
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            deleted += 1;
+                            let mut m = self.metrics.lock().await;
+                            *m.swept.entry("orphaned".to_string()).or_insert(0) += 1;
+                        }
+                        Err(e) if e.is_status(404) => {}
+                        Err(_) => {
+                            errors += 1;
+                            let mut m = self.metrics.lock().await;
+                            m.sweep_errors += 1;
+                        }
+                    }
+                } else {
+                    active += 1;
+                }
             }
         }
 

@@ -89,31 +89,26 @@ pub fn is_valid_request_id(id: &str) -> bool {
 /// Redacts embedded userinfo (`user:pass@`) and query strings (`?...`) from a URL string
 /// for safe inclusion in error and log messages.
 ///
-/// Handles standard URLs, URLs whose password contains `/` before `@`, scheme-less
-/// authority strings (`user:pass@host:port/path`), and query strings (`?token=secret`).
+/// Handles standard URLs, URLs whose password contains `/`, `?`, or `#` before `@`,
+/// scheme-less authority strings (`user:pass@host:port/path`), and query strings (`?token=secret`).
 pub fn redact_url_for_log(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "<invalid-url>".to_string();
     }
 
-    let (without_frag, _frag) = trimmed
-        .split_once('#')
-        .map_or((trimmed, None), |(l, r)| (l, Some(r)));
-    let (before_query, has_query) = without_frag
-        .split_once('?')
-        .map_or((without_frag, false), |(l, _)| (l, true));
-
-    let redacted_base = if let Some(scheme_end) = before_query.find("://") {
-        let scheme = &before_query[..scheme_end];
-        let rest = &before_query[scheme_end + 3..];
+    // Strip userinfo (up to the last `@`) BEFORE splitting on `?` or `#` so passwords
+    // containing `?` or `#` (e.g. `http://svc:hun?ter2@host/p`) never leak a prefix.
+    let (prefix, remainder) = if let Some(scheme_end) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_end];
+        let rest = &trimmed[scheme_end + 3..];
         if let Some(at_pos) = rest.rfind('@') {
-            format!("{scheme}://<redacted>@{}", &rest[at_pos + 1..])
+            (format!("{scheme}://<redacted>@"), &rest[at_pos + 1..])
         } else {
-            format!("{scheme}://{rest}")
+            (format!("{scheme}://"), rest)
         }
-    } else if let Some(at_pos) = before_query.rfind('@') {
-        format!("<redacted>@{}", &before_query[at_pos + 1..])
+    } else if let Some(at_pos) = trimmed.rfind('@') {
+        ("<redacted>@".to_string(), &trimmed[at_pos + 1..])
     } else if let Ok(mut parsed) = url::Url::parse(trimmed) {
         if !parsed.username().is_empty() || parsed.password().is_some() {
             let _ = parsed.set_username("");
@@ -129,10 +124,17 @@ pub fn redact_url_for_log(raw: &str) -> String {
         return "<invalid-url>".to_string();
     };
 
+    let (without_frag, _) = remainder
+        .split_once('#')
+        .map_or((remainder, None), |(l, r)| (l, Some(r)));
+    let (before_query, has_query) = without_frag
+        .split_once('?')
+        .map_or((without_frag, false), |(l, _)| (l, true));
+
     if has_query {
-        format!("{redacted_base}?<redacted>")
+        format!("{prefix}{before_query}?<redacted>")
     } else {
-        redacted_base
+        format!("{prefix}{before_query}")
     }
 }
 
@@ -182,6 +184,18 @@ mod tests {
         assert_eq!(
             redact_url_for_log("svc:hunter2@host:8080/path?api_key=abc"),
             "<redacted>@host:8080/path?<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_log("http://svc:hun?ter2@host/p"),
+            "http://<redacted>@host/p"
+        );
+        assert_eq!(
+            redact_url_for_log("http://svc:hun#ter2@host/p?token=secret#frag"),
+            "http://<redacted>@host/p?<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_log("svc:hun?ter#2@host:8080/p?k=v"),
+            "<redacted>@host:8080/p?<redacted>"
         );
         assert_eq!(redact_url_for_log("not-a-url"), "<invalid-url>");
         assert_eq!(redact_url_for_log(""), "<invalid-url>");

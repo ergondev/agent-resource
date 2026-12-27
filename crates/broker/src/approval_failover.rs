@@ -330,7 +330,8 @@ impl ApprovalFailover {
                     }
                     Err(e) => {
                         let msg = format!(
-                            "approval reader self-test for node {node:?} ({redacted_url}): {e}"
+                            "approval reader self-test for node {node:?} ({redacted_url}): {}",
+                            e.without_url()
                         );
                         (node, Err((None, msg)))
                     }
@@ -554,8 +555,12 @@ pub async fn fetch_approval_reader(
     since: DateTime<Utc>,
     bearer_token: Option<&str>,
 ) -> Result<Vec<Answer>, String> {
-    let mut url = url::Url::parse(base_url)
-        .map_err(|e| format!("invalid approval reader URL {base_url:?}: {e}"))?;
+    let mut url = url::Url::parse(base_url).map_err(|e| {
+        format!(
+            "invalid approval reader URL {:?}: {e}",
+            crate::common::redact_url_for_log(base_url)
+        )
+    })?;
     url.set_path("/approvals");
     url.query_pairs_mut()
         .append_pair("thread", thread_id)

@@ -530,10 +530,13 @@ impl ApprovalCardSink for HttpApprovalBackend {
         validate_approval_id_for_backend(&req.approval_id)?;
         let url = format!("{}/v1/approvals/requests", self.base_url);
         let builder = self.apply_auth(self.http.post(&url).json(req)).await?;
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| ApprovalBackendError::Http(format!("POST {url}: {e}")))?;
+        let resp = builder.send().await.map_err(|e| {
+            ApprovalBackendError::Http(format!(
+                "POST {}: {}",
+                crate::common::redact_url_for_log(&url),
+                e.without_url()
+            ))
+        })?;
         let status = resp.status();
         let bytes = self.read_bounded_body(resp).await?;
         if !status.is_success() {
@@ -567,10 +570,13 @@ impl ApprovalCardSink for HttpApprovalBackend {
                     .json(&serde_json::json!({ "reason": reason })),
             )
             .await?;
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| ApprovalBackendError::Http(format!("POST {url}: {e}")))?;
+        let resp = builder.send().await.map_err(|e| {
+            ApprovalBackendError::Http(format!(
+                "POST {}: {}",
+                crate::common::redact_url_for_log(&url),
+                e.without_url()
+            ))
+        })?;
         let status = resp.status();
         let bytes = self.read_bounded_body(resp).await?;
         if !status.is_success() {
@@ -598,8 +604,9 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         let builder = self.apply_auth(self.http.get(&url)).await?;
         let resp = builder.send().await.map_err(|e| {
             ApprovalBackendError::Http(format!(
-                "GET {}: {e}",
-                crate::common::redact_url_for_log(&url)
+                "GET {}: {}",
+                crate::common::redact_url_for_log(&url),
+                e.without_url()
             ))
         })?;
         let status = resp.status();
@@ -645,8 +652,9 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         let builder = self.apply_auth(self.http.get(&url)).await?;
         let resp = builder.send().await.map_err(|e| {
             ApprovalBackendError::Http(format!(
-                "GET {}: {e}",
-                crate::common::redact_url_for_log(&url)
+                "GET {}: {}",
+                crate::common::redact_url_for_log(&url),
+                e.without_url()
             ))
         })?;
         let status = resp.status();
@@ -698,8 +706,9 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         let builder = self.apply_auth(self.http.get(&url)).await?;
         let resp = builder.send().await.map_err(|e| {
             ApprovalBackendError::Http(format!(
-                "GET {}: {e}",
-                crate::common::redact_url_for_log(&url)
+                "GET {}: {}",
+                crate::common::redact_url_for_log(&url),
+                e.without_url()
             ))
         })?;
         let status = resp.status();
@@ -730,10 +739,9 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         let health_url = format!("{}/healthz", self.base_url);
         let redacted_health_url = crate::common::redact_url_for_log(&health_url);
         let builder = self.apply_auth(self.http.get(&health_url)).await?;
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| ApprovalBackendError::Http(format!("GET {redacted_health_url}: {e}")))?;
+        let resp = builder.send().await.map_err(|e| {
+            ApprovalBackendError::Http(format!("GET {redacted_health_url}: {}", e.without_url()))
+        })?;
         let status = resp.status();
         let bytes = self.read_bounded_body(resp).await?;
         if status.is_success() {
@@ -754,10 +762,9 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
             let l_url = lineage_url.to_string();
             let redacted_l_url = crate::common::redact_url_for_log(&l_url);
             let l_builder = self.apply_auth(self.http.get(&l_url)).await?;
-            let l_resp = l_builder
-                .send()
-                .await
-                .map_err(|e| ApprovalBackendError::Http(format!("GET {redacted_l_url}: {e}")))?;
+            let l_resp = l_builder.send().await.map_err(|e| {
+                ApprovalBackendError::Http(format!("GET {redacted_l_url}: {}", e.without_url()))
+            })?;
             let l_status = l_resp.status();
             let l_bytes = self.read_bounded_body(l_resp).await?;
             if l_status.is_success() {
@@ -2225,6 +2232,82 @@ mod tests {
         assert!(
             !bad_err.contains("hunter/2"),
             "secret leaked in parse error: {bad_err}"
+        );
+
+        // Query string in base URL must not leak via reqwest error formatting.
+        let query_backend = HttpApprovalBackend::new_with_options(
+            format!("http://svc:hunter2@{dead_addr}/api?token=SECRETQ"),
+            None,
+            true,
+        )
+        .unwrap();
+        let st_err = query_backend.self_test().await.unwrap_err().to_string();
+        assert!(
+            !st_err.contains("hunter2"),
+            "password leaked in self_test: {st_err}"
+        );
+        assert!(
+            !st_err.contains("SECRETQ"),
+            "query leaked in self_test: {st_err}"
+        );
+        assert!(
+            st_err.contains("<redacted>@"),
+            "expected userinfo redaction: {st_err}"
+        );
+        assert!(
+            st_err.contains("?<redacted>"),
+            "expected query redaction: {st_err}"
+        );
+
+        // `cancel` and `submit` must also redact credentials and query strings.
+        let cancel_err = query_backend
+            .cancel("appr-redact-1", "test")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !cancel_err.contains("hunter2"),
+            "password leaked in cancel: {cancel_err}"
+        );
+        assert!(
+            !cancel_err.contains("SECRETQ"),
+            "query leaked in cancel: {cancel_err}"
+        );
+        assert!(
+            cancel_err.contains("<redacted>@"),
+            "expected redaction in cancel: {cancel_err}"
+        );
+
+        let req = StructuredApprovalRequest {
+            schema_version: APPROVAL_CONTRACT_VERSION,
+            approval_id: "appr-redact-2".to_string(),
+            request_hash: String::new(),
+            action: ApprovalActionKind::PodRaise,
+            grant_scope: ApprovalGrantScope::OneShot,
+            title: "Pod raise".to_string(),
+            summary: "Raise pod".to_string(),
+            reason: "test".to_string(),
+            expires_at: Utc::now() + TimeDelta::minutes(5),
+            subject: ApprovalSubject {
+                node: "node-1".to_string(),
+                ..Default::default()
+            },
+            target: serde_json::json!({}),
+            controls: vec![],
+        }
+        .with_computed_hash();
+        let submit_err = query_backend.submit(&req).await.unwrap_err().to_string();
+        assert!(
+            !submit_err.contains("hunter2"),
+            "password leaked in submit: {submit_err}"
+        );
+        assert!(
+            !submit_err.contains("SECRETQ"),
+            "query leaked in submit: {submit_err}"
+        );
+        assert!(
+            submit_err.contains("<redacted>@"),
+            "expected redaction in submit: {submit_err}"
         );
     }
 }

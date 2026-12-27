@@ -423,11 +423,23 @@ pub async fn run_startup_self_test_with_reap(
     metrics: &ExpiryReaperMetrics,
     reap_timeout: Duration,
 ) -> Result<(), String> {
-    let _ = tokio::time::timeout(
+    if tokio::time::timeout(
         reap_timeout,
         run_expiry_reap_once(thread_grants, ssh, lan_egress, metrics, Utc::now()),
     )
-    .await;
+    .await
+    .is_err()
+    {
+        metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "level": "warn",
+                "event": "startup_expiry_reap_timeout",
+                "timeout_ms": reap_timeout.as_millis() as u64,
+            })
+        );
+    }
     run_approval_self_test(approvals, backend, callback_hmac_secret_file).await
 }
 
