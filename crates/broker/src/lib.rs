@@ -13,6 +13,7 @@ pub mod ledger;
 pub mod mcp_acl;
 pub mod mcp_server;
 pub mod podraise;
+pub mod project_access;
 pub mod resource_seal;
 pub mod secret_gate;
 pub mod signer;

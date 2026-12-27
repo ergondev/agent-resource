@@ -444,13 +444,17 @@ pub async fn dispatch_subcommand(args: &[String]) -> Option<Result<(), String>> 
         "schema" => {
             if args.len() != 3 {
                 Some(Err(
-                    "usage: schema (approval-contract-v1|storage-mount-v1)".to_string()
+                    "usage: schema <approval-contract-v1|project-access-v1|storage-mount-v1>"
+                        .to_string(),
                 ))
             } else {
                 let schema = match args[2].as_str() {
                     "approval-contract-v1" => Some(
                         agent_resource_core::approval_contract::approval_contract_v1_schema_json(),
                     ),
+                    "project-access-v1" => {
+                        Some(agent_resource_core::project_access::project_access_v1_schema_json())
+                    }
                     "storage-mount-v1" => {
                         Some(agent_resource_core::storage_mount::storage_mount_v1_schema_json())
                     }
@@ -468,7 +472,7 @@ pub async fn dispatch_subcommand(args: &[String]) -> Option<Result<(), String>> 
                         )
                     }
                     None => Some(Err(format!(
-                        "unsupported schema {:?} (expected approval-contract-v1 or storage-mount-v1)",
+                        "unsupported schema {:?} (expected approval-contract-v1, project-access-v1, or storage-mount-v1)",
                         args[2]
                     ))),
                 }

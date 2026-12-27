@@ -28,6 +28,7 @@ pub mod pods;
 pub mod podstorage;
 pub mod procgroups;
 pub mod proctree;
+pub mod project_access;
 pub mod resource_seal;
 pub mod storage_mount;
 #[cfg(feature = "t3-state")]
