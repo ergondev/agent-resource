@@ -30,10 +30,6 @@ pub const DEFAULT_CALLBACK_CACHE_CAPACITY: usize = 2048;
 pub const MIN_OWNER_DENY_RETENTION: usize = 1000;
 /// Default maximum number of cached `Declined` decisions in `CallbackDecisionCache`.
 pub const DEFAULT_OWNER_DENY_CACHE_CAPACITY: usize = 1024;
-/// Default maximum number of cached `Declined` decisions retained per thread before
-/// per-thread eviction kicks in, preventing a single noisy thread from evicting
-/// another thread's declines.
-pub const DEFAULT_MAX_DENIES_PER_THREAD: usize = 64;
 /// Default TTL for cached non-decline (`Approved`) callback decisions (30 minutes).
 pub const DEFAULT_CALLBACK_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Default retention TTL for cached `Declined` owner decisions (7 days, matching
@@ -600,10 +596,12 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
             encode_path_segment(approval_id)
         );
         let builder = self.apply_auth(self.http.get(&url)).await?;
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| ApprovalBackendError::Http(format!("GET {url}: {e}")))?;
+        let resp = builder.send().await.map_err(|e| {
+            ApprovalBackendError::Http(format!(
+                "GET {}: {e}",
+                crate::common::redact_url_for_log(&url)
+            ))
+        })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -645,10 +643,12 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
             encode_path_segment(approval_id)
         );
         let builder = self.apply_auth(self.http.get(&url)).await?;
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| ApprovalBackendError::Http(format!("GET {url}: {e}")))?;
+        let resp = builder.send().await.map_err(|e| {
+            ApprovalBackendError::Http(format!(
+                "GET {}: {e}",
+                crate::common::redact_url_for_log(&url)
+            ))
+        })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -696,10 +696,12 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         }
         let url = parsed.to_string();
         let builder = self.apply_auth(self.http.get(&url)).await?;
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| ApprovalBackendError::Http(format!("GET {url}: {e}")))?;
+        let resp = builder.send().await.map_err(|e| {
+            ApprovalBackendError::Http(format!(
+                "GET {}: {e}",
+                crate::common::redact_url_for_log(&url)
+            ))
+        })?;
         let status = resp.status();
         let bytes = self.read_bounded_body(resp).await?;
         if !status.is_success() {
@@ -726,11 +728,12 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
         let _ = self.read_bearer_token().await?;
 
         let health_url = format!("{}/healthz", self.base_url);
+        let redacted_health_url = crate::common::redact_url_for_log(&health_url);
         let builder = self.apply_auth(self.http.get(&health_url)).await?;
         let resp = builder
             .send()
             .await
-            .map_err(|e| ApprovalBackendError::Http(format!("GET {health_url}: {e}")))?;
+            .map_err(|e| ApprovalBackendError::Http(format!("GET {redacted_health_url}: {e}")))?;
         let status = resp.status();
         let bytes = self.read_bounded_body(resp).await?;
         if status.is_success() {
@@ -749,11 +752,12 @@ impl ApprovalDecisionSource for HttpApprovalBackend {
                 .append_pair("since", &Utc::now().to_rfc3339())
                 .append_pair("deny_only", "true");
             let l_url = lineage_url.to_string();
+            let redacted_l_url = crate::common::redact_url_for_log(&l_url);
             let l_builder = self.apply_auth(self.http.get(&l_url)).await?;
             let l_resp = l_builder
                 .send()
                 .await
-                .map_err(|e| ApprovalBackendError::Http(format!("GET {l_url}: {e}")))?;
+                .map_err(|e| ApprovalBackendError::Http(format!("GET {redacted_l_url}: {e}")))?;
             let l_status = l_resp.status();
             let l_bytes = self.read_bounded_body(l_resp).await?;
             if l_status.is_success() {
@@ -2191,6 +2195,36 @@ mod tests {
         assert!(
             cache.deny_evictions_total() > 0,
             "eviction counter must increment when declines are evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_approval_backend_self_test_redacts_credentials_and_query_in_error() {
+        let dead_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_ln.local_addr().unwrap();
+        drop(dead_ln);
+
+        // Percent-encoded slash in userinfo passes URL parsing and must be redacted on connect error.
+        let backend = HttpApprovalBackend::new_with_options(
+            format!("http://svc:hunter%2F2@{dead_addr}/api"),
+            None,
+            true,
+        )
+        .unwrap();
+        let err = backend.self_test().await.unwrap_err().to_string();
+        assert!(!err.contains("hunter"), "secret leaked in error: {err}");
+        assert!(err.contains("<redacted>@"), "expected redaction in: {err}");
+
+        // Raw slash in userinfo fails URL parsing and must not leak credentials.
+        let bad = HttpApprovalBackend::new_with_options(
+            format!("http://svc:hunter/2@{dead_addr}/api"),
+            None,
+            true,
+        );
+        let bad_err = bad.unwrap_err().to_string();
+        assert!(
+            !bad_err.contains("hunter/2"),
+            "secret leaked in parse error: {bad_err}"
         );
     }
 }

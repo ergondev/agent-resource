@@ -86,6 +86,56 @@ pub fn is_valid_request_id(id: &str) -> bool {
     REQUEST_ID_RE.is_match(id)
 }
 
+/// Redacts embedded userinfo (`user:pass@`) and query strings (`?...`) from a URL string
+/// for safe inclusion in error and log messages.
+///
+/// Handles standard URLs, URLs whose password contains `/` before `@`, scheme-less
+/// authority strings (`user:pass@host:port/path`), and query strings (`?token=secret`).
+pub fn redact_url_for_log(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "<invalid-url>".to_string();
+    }
+
+    let (without_frag, _frag) = trimmed
+        .split_once('#')
+        .map_or((trimmed, None), |(l, r)| (l, Some(r)));
+    let (before_query, has_query) = without_frag
+        .split_once('?')
+        .map_or((without_frag, false), |(l, _)| (l, true));
+
+    let redacted_base = if let Some(scheme_end) = before_query.find("://") {
+        let scheme = &before_query[..scheme_end];
+        let rest = &before_query[scheme_end + 3..];
+        if let Some(at_pos) = rest.rfind('@') {
+            format!("{scheme}://<redacted>@{}", &rest[at_pos + 1..])
+        } else {
+            format!("{scheme}://{rest}")
+        }
+    } else if let Some(at_pos) = before_query.rfind('@') {
+        format!("<redacted>@{}", &before_query[at_pos + 1..])
+    } else if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        parsed.set_fragment(None);
+        if parsed.query().is_some() {
+            parsed.set_query(None);
+            return format!("{}?<redacted>", parsed.as_str());
+        }
+        return parsed.to_string();
+    } else {
+        return "<invalid-url>".to_string();
+    };
+
+    if has_query {
+        format!("{redacted_base}?<redacted>")
+    } else {
+        redacted_base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +159,31 @@ mod tests {
         assert!(!is_valid_request_id("short"));
         assert!(!is_valid_request_id("has space 1234"));
         assert!(!is_valid_request_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn redact_url_for_log_strips_userinfo_slash_passwords_and_queries() {
+        assert_eq!(
+            redact_url_for_log("svc:hunter2@host:8080"),
+            "<redacted>@host:8080"
+        );
+        assert_eq!(
+            redact_url_for_log("http://svc:hunter/2@host/path"),
+            "http://<redacted>@host/path"
+        );
+        assert_eq!(
+            redact_url_for_log("https://example.com/healthz?token=secret"),
+            "https://example.com/healthz?<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_log("http://svc:hunter/2@host/path?token=secret#frag"),
+            "http://<redacted>@host/path?<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_log("svc:hunter2@host:8080/path?api_key=abc"),
+            "<redacted>@host:8080/path?<redacted>"
+        );
+        assert_eq!(redact_url_for_log("not-a-url"), "<invalid-url>");
+        assert_eq!(redact_url_for_log(""), "<invalid-url>");
     }
 }

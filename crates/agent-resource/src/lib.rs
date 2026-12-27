@@ -120,28 +120,11 @@ pub fn is_loopback_url(url: &url::Url) -> bool {
     }
 }
 
-/// Redacts embedded userinfo (`user:pass@`) from a URL string for safe error/log messages.
+pub use agent_resource_broker::common::redact_url_for_log;
+
+/// Redacts embedded userinfo (`user:pass@`) and query strings from a URL string for safe error/log messages.
 pub fn redact_url_for_error(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Ok(mut parsed) = url::Url::parse(trimmed) {
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-        }
-        return parsed.to_string();
-    }
-    // Fallback for unparseable URLs: strip any `<scheme>://<userinfo>@` prefix.
-    if let Some(scheme_end) = trimmed.find("://") {
-        let scheme = &trimmed[..scheme_end];
-        let rest = &trimmed[scheme_end + 3..];
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        if let Some(at_pos) = authority.rfind('@') {
-            return format!("{scheme}://<redacted>@{}", &rest[at_pos + 1..]);
-        }
-        return format!("{scheme}://{authority}");
-    }
-    "<invalid-url>".to_string()
+    redact_url_for_log(raw)
 }
 
 /// Fail-fast HTTP(S) URL validator for environment variables.

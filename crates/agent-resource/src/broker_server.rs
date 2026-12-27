@@ -362,30 +362,73 @@ pub async fn run_approval_self_test(
             ));
         }
     }
-    let mut failover_healthy = false;
+    let mut failover_report = None;
     if let Some(failover) = approvals {
-        failover
+        let report = failover
             .self_test()
             .await
             .map_err(|e| format!("approval reader self-test failed: {e}"))?;
-        failover_healthy = true;
+        failover_report = Some(report);
     }
-    if let Some(b) = backend
-        && let Err(err) = b.self_test().await
-    {
-        if matches!(err, ApprovalBackendError::Unconfigured(_)) || !failover_healthy {
-            return Err(format!("approval backend self-test failed: {err}"));
+    let failover_healthy = failover_report
+        .as_ref()
+        .is_some_and(|r| r.has_healthy_source());
+    let mut backend_healthy = false;
+    if let Some(b) = backend {
+        match b.self_test().await {
+            Ok(()) => backend_healthy = true,
+            Err(err) => {
+                if matches!(err, ApprovalBackendError::Unconfigured(_)) || !failover_healthy {
+                    return Err(format!("approval backend self-test failed: {err}"));
+                }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "level": "warn",
+                        "event": "approval_backend_self_test_degraded",
+                        "error": err.to_string(),
+                    })
+                );
+            }
         }
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "level": "warn",
-                "event": "approval_backend_self_test_degraded",
-                "error": err.to_string(),
-            })
-        );
+    }
+    if let Some(report) = failover_report
+        && !report.errors.is_empty()
+        && !report.has_healthy_source()
+        && !backend_healthy
+    {
+        return Err(format!(
+            "approval reader self-test failed: {}",
+            report.errors.join("; ")
+        ));
     }
     Ok(())
+}
+
+/// Default timeout for the single synchronous startup expiry-reap sweep executed
+/// before approval self-tests.
+pub const DEFAULT_STARTUP_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs one bounded expiry-reap pass before executing [`run_approval_self_test`] so
+/// expired grants (including LAN egress NetworkPolicies) are swept at least once
+/// even when startup self-tests fail immediately during crash-loops.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_startup_self_test_with_reap(
+    approvals: Option<&ApprovalFailover>,
+    backend: Option<&dyn ApprovalBackend>,
+    callback_hmac_secret_file: Option<&Path>,
+    thread_grants: &dyn ThreadGrantStore,
+    ssh: Option<&SshBroker>,
+    lan_egress: Option<&LanEgressBroker>,
+    metrics: &ExpiryReaperMetrics,
+    reap_timeout: Duration,
+) -> Result<(), String> {
+    let _ = tokio::time::timeout(
+        reap_timeout,
+        run_expiry_reap_once(thread_grants, ssh, lan_egress, metrics, Utc::now()),
+    )
+    .await;
+    run_approval_self_test(approvals, backend, callback_hmac_secret_file).await
 }
 
 #[derive(Clone)]
@@ -2165,6 +2208,14 @@ async fn handle_metrics(State(st): State<BrokerState>) -> impl IntoResponse {
     out.push_str("# TYPE agent_resource_broker_ready gauge\n");
     out.push_str(&format!("agent_resource_broker_ready {up}\n"));
     out.push_str(&st.expiry_reaper_metrics.render_prometheus());
+    out.push_str(
+        "# HELP agent_approval_deny_evictions_total Owner deny decisions evicted from CallbackDecisionCache due to capacity limits.\n",
+    );
+    out.push_str("# TYPE agent_approval_deny_evictions_total counter\n");
+    out.push_str(&format!(
+        "agent_approval_deny_evictions_total {}\n",
+        st.approval_callback_cache.deny_evictions_total()
+    ));
     out.push_str(&st.telemetry.render_prometheus());
     if let Some(ref ssh) = st.ssh {
         ssh.write_metrics(&mut out);
@@ -6796,10 +6847,15 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
     );
 
     if cfg.approval_self_test_required
-        && let Err(err) = run_approval_self_test(
+        && let Err(err) = run_startup_self_test_with_reap(
             approvals.as_deref(),
             approval_backend.as_deref(),
             approval_callback_hmac_secret_file.as_deref(),
+            thread_grants.as_ref(),
+            ssh.as_deref(),
+            lan_egress.as_deref(),
+            expiry_reaper_metrics.as_ref(),
+            DEFAULT_STARTUP_REAP_TIMEOUT,
         )
         .await
     {
@@ -7454,6 +7510,162 @@ mod tests {
         assert!(
             metrics.errors_total.load(Ordering::Relaxed) >= 1,
             "failed NetworkPolicy delete must increment ExpiryReaperMetrics::errors_total"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_self_test_runs_bounded_reap_even_on_immediate_failure() {
+        use agent_resource_broker::thread_grants::MemThreadGrantStore;
+
+        let store = MemThreadGrantStore::default();
+        let metrics = ExpiryReaperMetrics::default();
+        let dir = tempfile::tempdir().unwrap();
+        let missing_secret = dir.path().join("does-not-exist");
+
+        let res = run_startup_self_test_with_reap(
+            None,
+            None,
+            Some(&missing_secret),
+            &store,
+            None,
+            None,
+            &metrics,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(res.is_err(), "missing HMAC secret must fail immediately");
+        assert!(
+            metrics.runs_total.load(Ordering::Relaxed) >= 1,
+            "expiry reaper must run at least once even when startup self-test fails immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_self_test_rejects_noop_mirror_when_all_sources_unhealthy() {
+        let dead_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_ln.local_addr().unwrap();
+        drop(dead_ln);
+
+        let auth_app = Router::new().route("/healthz", get(|| async { StatusCode::UNAUTHORIZED }));
+        let auth_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = auth_ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(auth_ln, auth_app).await;
+        });
+
+        let ok_app = Router::new().route("/healthz", get(|| async { StatusCode::OK }));
+        let ok_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ok_ln, ok_app).await;
+        });
+
+        let dead_backend =
+            HttpApprovalBackend::new_with_options(format!("http://{dead_addr}"), None, true)
+                .unwrap();
+        let ok_backend =
+            HttpApprovalBackend::new_with_options(format!("http://{ok_addr}"), None, true).unwrap();
+
+        let mut dead_readers = HashMap::new();
+        dead_readers.insert("node-a".to_string(), format!("http://{dead_addr}"));
+        let failover_dead = ApprovalFailover::new(
+            Some(Arc::new(NoopApprovalMirror)),
+            dead_readers,
+            reqwest::Client::new(),
+        );
+
+        let mut unauth_readers = HashMap::new();
+        unauth_readers.insert("node-a".to_string(), format!("http://{auth_addr}"));
+        let failover_unauth = ApprovalFailover::new(
+            Some(Arc::new(NoopApprovalMirror)),
+            unauth_readers,
+            reqwest::Client::new(),
+        );
+
+        // (a) all readers down + NoopApprovalMirror + backend down -> FAIL
+        assert!(
+            run_approval_self_test(Some(&failover_dead), Some(&dead_backend), None)
+                .await
+                .is_err(),
+            "(a) must fail when all readers and backend are down with NoopApprovalMirror"
+        );
+
+        // (b) all readers returning 401/403 + NoopApprovalMirror -> FAIL
+        assert!(
+            run_approval_self_test(Some(&failover_unauth), None, None)
+                .await
+                .is_err(),
+            "(b) must fail when all readers return 401/403 with NoopApprovalMirror"
+        );
+
+        // (c) backend healthy + all readers down -> SUCCEED (degraded)
+        assert!(
+            run_approval_self_test(Some(&failover_dead), Some(&ok_backend), None)
+                .await
+                .is_ok(),
+            "(c) must succeed in degraded mode when backend is healthy even if all readers are down"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_exports_deny_evictions_total() {
+        use agent_resource_broker::ledger::MemLedger;
+        use agent_resource_broker::thread_grants::MemThreadGrantStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("token");
+        std::fs::write(&tok, "fake-k8s-token").unwrap();
+        let api = Arc::new(KubeApi::new(
+            "http://127.0.0.1:9".to_string(),
+            tok,
+            reqwest::Client::new(),
+        ));
+        let pods = Arc::new(PodRaiser::new(api.clone(), "agents"));
+        let ledger: Arc<dyn Ledger> = Arc::new(MemLedger::default());
+        let state = BrokerState {
+            pods,
+            ledger,
+            thread_grants: Arc::new(MemThreadGrantStore::default()),
+            approval_window: Duration::from_secs(60),
+            approvals: None,
+            approval_backend: None,
+            approval_callback_hmac_secret_file: None,
+            approval_callback_cache: CallbackDecisionCache::default(),
+            approval_callback_replay: CallbackReplayCache::default(),
+            submitted_requests: SubmittedRequestStore::default(),
+            secret_gate: None,
+            access: None,
+            access_label: "agents.ergon.dev/access".to_string(),
+            access_annotation: "agents.ergon.dev/access".to_string(),
+            lan_egress: None,
+            delegation: None,
+            ssh: None,
+            exec: None,
+            telemetry: Arc::new(PodTelemetry::new()),
+            thread_root_limiter: Arc::new(Mutex::new(ThreadRootRateLimiter::default())),
+            draining: Arc::new(AtomicBool::new(false)),
+            auto_raise: AutoRaisePolicy::default(),
+            soft_overhead: SoftOverheadPolicy::default(),
+            host_pressure: Arc::new(|_| None),
+            extra_metrics: None,
+            mcp: None,
+            expiry_reaper_metrics: Arc::new(ExpiryReaperMetrics::default()),
+        };
+        let app = broker_router(state);
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let resp = reqwest::get(format!("http://{addr}/metrics"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = resp.text().await.unwrap();
+        assert!(
+            text.contains("agent_approval_deny_evictions_total 0"),
+            "/metrics must export agent_approval_deny_evictions_total, got:\n{text}"
         );
     }
 }

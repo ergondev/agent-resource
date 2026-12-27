@@ -1600,6 +1600,8 @@ async fn authenticate_and_rate_limit(
         Ok(Ok(p)) => p,
         Ok(Err(err)) => return Err(auth_error_response_without_audit(err)),
         Err(_) => {
+            // `McpAuthPermit::drop` detects thread panicking and atomically records
+            // the pre-auth failure while releasing the in-flight concurrency slot.
             return Err(auth_error_response(
                 st,
                 method,
@@ -2105,6 +2107,83 @@ mod r1_remediation_tests {
             v["error"]["code"].as_i64(),
             Some(JSONRPC_FORBIDDEN),
             "Deny db-read/* must block bare access_status target 'prod-db', got: {v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_authenticator_counts_toward_pre_auth_rate_limit() {
+        struct PanickingAuth;
+        #[async_trait]
+        impl McpAuthenticator for PanickingAuth {
+            async fn authenticate(
+                &self,
+                _headers: &HeaderMap,
+            ) -> Result<McpPrincipal, McpAuthError> {
+                panic!("simulated authenticator panic");
+            }
+        }
+        struct NoopExec;
+        #[async_trait]
+        impl McpToolExecutor for NoopExec {
+            async fn execute(
+                &self,
+                _ctx: &McpCallContext,
+                _call: McpToolCall,
+            ) -> McpToolExecutionOutput {
+                McpToolExecutionOutput::ok(json!({}))
+            }
+        }
+        let allow_all = McpAclRule {
+            id: Some("allow-all".to_string()),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec![TrustZone::InClusterPod],
+            orgs: vec!["*".to_string()],
+            workspaces: vec!["*".to_string()],
+            pods: vec!["*".to_string()],
+            agents: vec!["*".to_string()],
+            tools: vec!["*".to_string()],
+            targets: vec!["*".to_string()],
+        };
+        let acl = Arc::new(McpAclPolicy::try_new(vec![allow_all]).unwrap());
+        let state = McpServerState::new(Arc::new(PanickingAuth), acl, Arc::new(NoopExec))
+            .with_allow_any_host(true)
+            .with_unauth_rate_limiter(McpRateLimiter::new(1, Duration::from_secs(60)));
+        let app = mcp_router(state);
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ln, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        });
+
+        // First call panics inside the spawned authenticator task -> 503 and consumes the 1-slot limit.
+        let r1 = client
+            .post(format!("http://{addr}/mcp"))
+            .header(header::AUTHORIZATION, "Bearer panic-token")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Second call must be rate limited (429), proving the panic recorded a pre-auth failure.
+        let r2 = client
+            .post(format!("http://{addr}/mcp"))
+            .header(header::AUTHORIZATION, "Bearer panic-token")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r2.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "panicking authenticator must count toward pre-auth rate limit"
         );
     }
 }

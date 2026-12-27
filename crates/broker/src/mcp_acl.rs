@@ -479,7 +479,7 @@ pub struct McpAclRule {
 }
 
 fn is_integer_or_hex_ip(raw: &str) -> bool {
-    let s = raw.strip_suffix('.').unwrap_or(raw);
+    let s = raw.trim_end_matches('.');
     if s.is_empty() {
         return false;
     }
@@ -511,9 +511,13 @@ fn is_numeric_hex_or_x_label(label: &str) -> bool {
 }
 
 fn is_malformed_dotted_ipv4(raw: &str) -> bool {
-    let s = raw.strip_suffix('.').unwrap_or(raw);
-    if !s.contains('.') || s.parse::<Ipv4Addr>().is_ok() {
+    let s = raw.trim_end_matches('.');
+    let had_trailing_dot = s.len() != raw.len();
+    if s.is_empty() || !s.contains('.') {
         return false;
+    }
+    if s.parse::<Ipv4Addr>().is_ok() {
+        return had_trailing_dot;
     }
     if s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return true;
@@ -1173,10 +1177,17 @@ impl Drop for McpAuthPermit {
         if self.settled {
             return;
         }
+        // If the spawned auth task panicked while holding this permit, count it
+        // toward the pre-auth rate limit as well as releasing the in-flight slot.
+        let panicked = std::thread::panicking();
+        let now = Instant::now();
         let notify = {
             let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = inner.map.get_mut(&self.key) {
                 entry.in_flight = entry.in_flight.saturating_sub(1);
+                if panicked {
+                    entry.timestamps.push_back(now);
+                }
                 let n = Arc::clone(&entry.notify);
                 if entry.timestamps.is_empty() && entry.in_flight == 0 {
                     inner.map.remove(&self.key);
@@ -2463,6 +2474,12 @@ mod tests {
             "0x0a000005.",
             "db-read/0x0a.0.0.5",
             "db-read/0x0a000005.",
+            "10.0.0.5.",
+            "db-read/10.0.0.5.",
+            "10.0.0.5..",
+            "db-read/10.0.0.5..",
+            "0x0a000005..",
+            "db-read/0x0a000005..",
         ] {
             let deny = McpAclRule {
                 id: Some("bad-deny".to_string()),
