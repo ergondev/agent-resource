@@ -2,10 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ergondev.github.io/agent-resource/schemas/approval-contract-v1.schema.json",
   "title": "Agent Resource Approval Contract V1",
-  "description": "Canonical Draft 2020-12 JSON Schema for structured approval requests and decisions (schema_version = 1).",
+  "description": "Canonical Draft 2020-12 JSON Schema for structured approval requests and decisions (schema_version = 1). Validators must enable format assertion (`date-time`) and enforce full semantic validation via `validate_structured_decision`.",
   "oneOf": [
-    { "$ref": "#/$defs/StructuredApprovalRequest" },
-    { "$ref": "#/$defs/StructuredApprovalDecision" }
+    {
+      "$ref": "#/$defs/StructuredApprovalRequest"
+    },
+    {
+      "$ref": "#/$defs/StructuredApprovalDecision"
+    }
   ],
   "$defs": {
     "ApprovalActionKind": {
@@ -100,20 +104,28 @@
       "properties": {
         "host_total_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "host_available_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "host_reserve_ratio": {
           "type": "number"
         },
         "psi_some_avg60": {
-          "type": ["number", "null"]
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "psi_full_avg60": {
-          "type": ["number", "null"]
+          "type": [
+            "number",
+            "null"
+          ]
         }
       }
     },
@@ -145,20 +157,24 @@
           "type": "array",
           "items": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "maximum": 18446744073709551615
           }
         },
         "requested_secs": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "min_secs": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "max_secs": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "allow_custom": {
           "type": "boolean",
@@ -193,28 +209,37 @@
         },
         "current_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "requested_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "min_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "max_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "step_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "headroom": {
           "anyOf": [
-            { "$ref": "#/$defs/MemoryHeadroomHint" },
-            { "type": "null" }
+            {
+              "$ref": "#/$defs/MemoryHeadroomHint"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       }
@@ -246,23 +271,28 @@
         },
         "current_milli": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "requested_milli": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "min_milli": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "max_milli": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "step_milli": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 18446744073709551615
         }
       }
     },
@@ -270,9 +300,15 @@
       "title": "ApprovalControl",
       "description": "Interactive parameter control rendered by an approval UI, tagged by `type`.",
       "oneOf": [
-        { "$ref": "#/$defs/DurationSelectControl" },
-        { "$ref": "#/$defs/MemorySliderControl" },
-        { "$ref": "#/$defs/CpuSliderControl" }
+        {
+          "$ref": "#/$defs/DurationSelectControl"
+        },
+        {
+          "$ref": "#/$defs/MemorySliderControl"
+        },
+        {
+          "$ref": "#/$defs/CpuSliderControl"
+        }
       ]
     },
     "StructuredApprovalRequest": {
@@ -301,11 +337,15 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "not": {
+            "pattern": "[^A-Za-z0-9_-]"
+          }
         },
         "request_hash": {
           "type": "string",
           "pattern": "^([0-9a-f]{64})?$",
+          "maxLength": 64,
           "description": "Lowercase SHA-256 hex digest of canonicalized (schema_version, action, grant_scope, subject, target, controls). May be empty before hash computation."
         },
         "action": {
@@ -326,7 +366,8 @@
         },
         "expires_at": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "RFC 3339 UTC timestamp. Validators must enforce `format: date-time`."
         },
         "subject": {
           "$ref": "#/$defs/ApprovalSubject"
@@ -369,22 +410,35 @@
       "additionalProperties": false,
       "properties": {
         "duration_seconds": {
-          "type": ["integer", "null"],
-          "minimum": 0
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "memory_bytes": {
-          "type": ["integer", "null"],
-          "minimum": 0
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "cpu_millis": {
-          "type": ["integer", "null"],
-          "minimum": 0
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "extra": {
           "type": "object",
-          "additionalProperties": true,
+          "additionalProperties": false,
+          "maxProperties": 0,
           "default": {},
-          "description": "Additional key-value parameters. Validation rejects any populated entry in `extra`."
+          "description": "Reserved extension map; must be empty (validation rejects any populated key)."
         }
       }
     },
@@ -412,11 +466,15 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "not": {
+            "pattern": "[^A-Za-z0-9_-]"
+          }
         },
         "request_hash": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
           "description": "Lowercase SHA-256 hex digest matching the request's canonical request_hash."
         },
         "decision": {
@@ -430,7 +488,8 @@
         },
         "decided_at": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "RFC 3339 UTC timestamp. Validators must enforce `format: date-time`."
         },
         "settled": {
           "type": "boolean"
@@ -440,20 +499,32 @@
         },
         "reason": {
           "anyOf": [
-            { "type": "string" },
-            { "type": "null" }
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "action": {
           "anyOf": [
-            { "$ref": "#/$defs/ApprovalActionKind" },
-            { "type": "null" }
+            {
+              "$ref": "#/$defs/ApprovalActionKind"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "thread_id": {
           "anyOf": [
-            { "type": "string" },
-            { "type": "null" }
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       }

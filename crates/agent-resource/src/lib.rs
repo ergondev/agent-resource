@@ -176,11 +176,16 @@ pub async fn dispatch_subcommand(args: &[String]) -> Option<Result<(), String>> 
             if args.len() != 3 || args[2] != "approval-contract-v1" {
                 Some(Err("usage: schema approval-contract-v1".to_string()))
             } else {
-                print!(
-                    "{}",
-                    agent_resource_core::approval_contract::approval_contract_v1_schema_json()
-                );
-                Some(Ok(()))
+                use std::io::Write as _;
+                let schema =
+                    agent_resource_core::approval_contract::approval_contract_v1_schema_json();
+                let mut stdout = std::io::stdout().lock();
+                Some(
+                    stdout
+                        .write_all(schema.as_bytes())
+                        .and_then(|()| stdout.flush())
+                        .map_err(|e| format!("schema: {e}")),
+                )
             }
         }
         _ => None,

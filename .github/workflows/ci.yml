@@ -46,7 +46,7 @@ jobs:
             CHANGED=$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}")
           fi
 
-          if grep -Eq '^(Cargo\.toml|Cargo\.lock|crates/|\.github/workflows/ci\.yml)' <<< "$CHANGED"; then
+          if grep -Eq '^(Cargo\.toml|Cargo\.lock|crates/|schemas/|\.github/workflows/ci\.yml)' <<< "$CHANGED"; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"

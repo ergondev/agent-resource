@@ -39,6 +39,7 @@ x509-parser = { version = "0.17", optional = true }
 
 [dev-dependencies]
 axum = "0.8"
+jsonschema = "0.29"
 rcgen = "0.13"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }

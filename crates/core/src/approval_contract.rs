@@ -10,7 +10,7 @@ pub const APPROVAL_CONTRACT_VERSION: u32 = 1;
 
 /// Canonical Draft 2020-12 JSON Schema describing the Approval Contract V1 wire types.
 pub const APPROVAL_CONTRACT_V1_SCHEMA_JSON: &str =
-    include_str!("../../../schemas/approval-contract-v1.schema.json");
+    include_str!("../schemas/approval-contract-v1.schema.json");
 
 /// Returns the canonical Draft 2020-12 JSON Schema for Approval Contract V1.
 pub fn approval_contract_v1_schema_json() -> &'static str {
@@ -1188,7 +1188,7 @@ mod tests {
                 duration_seconds: Some(900),
                 memory_bytes: Some(16 << 30),
                 cpu_millis: Some(4_000),
-                extra: BTreeMap::from([("note".to_string(), json!("ok"))]),
+                extra: BTreeMap::new(),
             },
             reason: Some("approved".to_string()),
             action: Some(ApprovalActionKind::PodRaise),
@@ -1199,7 +1199,8 @@ mod tests {
         assert_object_keys_match_schema_def(&schema, "StructuredApprovalDecision", &dec_val);
         assert_object_keys_match_schema_def(&schema, "ApprovedParameters", &dec_val["granted"]);
 
-        // Ensure every declared property is actually exercised by the full samples above.
+        // Ensure every declared property is actually exercised by the full samples above,
+        // except `ApprovedParameters.extra` which is closed (`maxProperties: 0`) and skipped when empty.
         for (def_name, val) in [
             ("StructuredApprovalRequest", &req_val),
             ("ApprovalSubject", &req_val["subject"]),
@@ -1213,11 +1214,143 @@ mod tests {
             let props = schema["$defs"][def_name]["properties"].as_object().unwrap();
             let obj = val.as_object().unwrap();
             for prop_name in props.keys() {
+                if def_name == "ApprovedParameters" && prop_name == "extra" {
+                    continue;
+                }
                 assert!(
                     obj.contains_key(prop_name),
                     "schema property $defs.{def_name}.properties.{prop_name} was not exercised by sample"
                 );
             }
         }
+    }
+
+    #[test]
+    fn approval_contract_v1_schema_root_copy_matches_crate_embedded_schema() {
+        let root_schema = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../schemas/approval-contract-v1.schema.json"),
+        )
+        .expect("root schemas/approval-contract-v1.schema.json must exist");
+        assert_eq!(
+            root_schema, APPROVAL_CONTRACT_V1_SCHEMA_JSON,
+            "root schemas/approval-contract-v1.schema.json drifted from crates/core/schemas/approval-contract-v1.schema.json"
+        );
+    }
+
+    #[test]
+    fn approval_contract_v1_schema_enforces_strictness_and_draft_2020_12_validation() {
+        let schema: serde_json::Value = serde_json::from_str(approval_contract_v1_schema_json())
+            .expect("schema JSON must parse");
+
+        // Every object $def must be closed (`additionalProperties: false`).
+        for def_name in [
+            "ApprovalSubject",
+            "MemoryHeadroomHint",
+            "DurationSelectControl",
+            "MemorySliderControl",
+            "CpuSliderControl",
+            "StructuredApprovalRequest",
+            "ApprovedParameters",
+            "StructuredApprovalDecision",
+        ] {
+            assert_eq!(
+                schema["$defs"][def_name]["additionalProperties"],
+                json!(false),
+                "$defs.{def_name} must set additionalProperties: false"
+            );
+        }
+        assert_eq!(
+            schema["$defs"]["ApprovedParameters"]["properties"]["extra"]["additionalProperties"],
+            json!(false),
+            "ApprovedParameters.extra must be closed"
+        );
+        assert_eq!(
+            schema["$defs"]["ApprovedParameters"]["properties"]["extra"]["maxProperties"],
+            json!(0),
+            "ApprovedParameters.extra must enforce maxProperties: 0"
+        );
+
+        // Compile real Draft 2020-12 validator with format validation enabled.
+        let validator = jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .expect("schema must compile as Draft 2020-12");
+
+        let now = Utc::now();
+        let req = sample_request(now);
+        let dec = sample_decision(&req, now);
+        let req_val = serde_json::to_value(&req).unwrap();
+        let dec_val = serde_json::to_value(&dec).unwrap();
+
+        // Valid request and valid decision must pass.
+        assert!(
+            validator.is_valid(&req_val),
+            "valid request rejected: {:?}",
+            validator.iter_errors(&req_val).collect::<Vec<_>>()
+        );
+        assert!(
+            validator.is_valid(&dec_val),
+            "valid decision rejected: {:?}",
+            validator.iter_errors(&dec_val).collect::<Vec<_>>()
+        );
+
+        // Populated `granted.extra` must be rejected (M1).
+        let mut smuggled_extra = dec_val.clone();
+        smuggled_extra["granted"]["extra"] = json!({"root": true});
+        assert!(
+            !validator.is_valid(&smuggled_extra),
+            "populated granted.extra must be rejected"
+        );
+
+        // Unknown top-level / nested fields must be rejected.
+        let mut unknown_top = dec_val.clone();
+        unknown_top["unexpected"] = json!(true);
+        assert!(!validator.is_valid(&unknown_top));
+
+        let mut unknown_granted = dec_val.clone();
+        unknown_granted["granted"]["root"] = json!(true);
+        assert!(!validator.is_valid(&unknown_granted));
+
+        // Wrong schema_version or missing required fields must be rejected.
+        let mut wrong_ver = dec_val.clone();
+        wrong_ver["schema_version"] = json!(2);
+        assert!(!validator.is_valid(&wrong_ver));
+
+        let mut missing_req = dec_val.clone();
+        missing_req.as_object_mut().unwrap().remove("settled");
+        assert!(!validator.is_valid(&missing_req));
+
+        // Trailing newline in approval_id or request_hash must be rejected (L1).
+        let mut newline_id = dec_val.clone();
+        newline_id["approval_id"] = json!("appr-1\n");
+        assert!(
+            !validator.is_valid(&newline_id),
+            "approval_id with trailing newline must be rejected"
+        );
+
+        let mut newline_hash = dec_val.clone();
+        newline_hash["request_hash"] = json!(format!("{}\n", req.request_hash));
+        assert!(
+            !validator.is_valid(&newline_hash),
+            "request_hash with trailing newline must be rejected"
+        );
+
+        // u64 overflow (2^64) must be rejected (L2).
+        let mut overflow_dur = dec_val.clone();
+        overflow_dur["granted"]["duration_seconds"] =
+            serde_json::from_str("18446744073709551616").unwrap();
+        assert!(
+            !validator.is_valid(&overflow_dur),
+            "u64 overflow in duration_seconds must be rejected"
+        );
+
+        // Invalid date-time must be rejected when format validation is enabled (L2).
+        let mut bad_date = dec_val;
+        bad_date["decided_at"] = json!("never");
+        assert!(
+            !validator.is_valid(&bad_date),
+            "invalid date-time must be rejected"
+        );
     }
 }
