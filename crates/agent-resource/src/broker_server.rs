@@ -74,7 +74,8 @@ use agent_resource_broker::ssh::{
 use agent_resource_broker::ssh_tee::ShadowTee;
 use agent_resource_broker::storage_lifecycle::{
     CreateSnapshotRequest, DisabledStorageLifecycleBackend, PruneSnapshotsRequest,
-    RepairVolumeRequest, StorageLifecycleBackend, validate_volume_id,
+    RepairVolumeRequest, SnapshotRateLimiter, StorageCallerIdentity, StorageLifecycleBackend,
+    StorageLifecycleError, validate_volume_id,
 };
 use agent_resource_broker::structured_approvals::{
     approval_required_response, build_access_grant_request, build_lan_egress_request,
@@ -509,6 +510,7 @@ pub struct BrokerState {
     pub resource_seals: Arc<ResourceSealBroker>,
     pub project_access: Arc<ProjectAccessEngine>,
     pub storage_lifecycle: Arc<dyn StorageLifecycleBackend>,
+    pub snapshot_rate_limiter: Arc<Mutex<SnapshotRateLimiter>>,
     pub extra_metrics: Option<ExtraMetricsFn>,
     pub mcp: Option<McpServerState>,
     pub expiry_reaper_metrics: Arc<ExpiryReaperMetrics>,
@@ -2701,18 +2703,7 @@ impl BrokerMcpExecutor {
                 );
             }
         };
-        let policy: HostMountPolicy = match args.policy {
-            Some(p) => match serde_json::from_value(p) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    return McpToolExecutionOutput::err(
-                        "invalid_storage_mount",
-                        format!("invalid HostMountPolicy: {e}"),
-                    );
-                }
-            },
-            None => HostMountPolicy::default(),
-        };
+        let policy = HostMountPolicy::default();
         match spec.validate(&policy) {
             Ok(()) => McpToolExecutionOutput::ok(serde_json::json!({
                 "valid": true,
@@ -2725,16 +2716,28 @@ impl BrokerMcpExecutor {
 
     async fn exec_resource_storage_snapshots_list(
         &self,
-        _ctx: &McpCallContext,
+        ctx: &McpCallContext,
         args: ResourceStorageSnapshotsListArgs,
     ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        if let Err(err) = ensure_storage_lifecycle_enabled(&self.state) {
+            return api_error_to_mcp(err);
+        }
         if let Err(e) = validate_volume_id(&args.volume_id) {
             return api_error_to_mcp(e.to_api_error());
         }
+        let caller = match authorize_storage_volume(&self.state, &id, &args.volume_id, false).await
+        {
+            Ok(c) => c,
+            Err(e) => return api_error_to_mcp(e),
+        };
         match self
             .state
             .storage_lifecycle
-            .list_snapshots(&args.volume_id)
+            .list_snapshots(&caller, &args.volume_id)
             .await
         {
             Ok(snapshots) => McpToolExecutionOutput::ok(serde_json::json!({
@@ -2747,16 +2750,28 @@ impl BrokerMcpExecutor {
 
     async fn exec_resource_storage_volume_health(
         &self,
-        _ctx: &McpCallContext,
+        ctx: &McpCallContext,
         args: ResourceStorageVolumeHealthArgs,
     ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        if let Err(err) = ensure_storage_lifecycle_enabled(&self.state) {
+            return api_error_to_mcp(err);
+        }
         if let Err(e) = validate_volume_id(&args.volume_id) {
             return api_error_to_mcp(e.to_api_error());
         }
+        let caller = match authorize_storage_volume(&self.state, &id, &args.volume_id, false).await
+        {
+            Ok(c) => c,
+            Err(e) => return api_error_to_mcp(e),
+        };
         match self
             .state
             .storage_lifecycle
-            .check_volume_health(&args.volume_id)
+            .check_volume_health(&caller, &args.volume_id)
             .await
         {
             Ok(report) => match serde_json::to_value(&report) {
@@ -2769,20 +2784,44 @@ impl BrokerMcpExecutor {
 
     async fn exec_resource_storage_snapshot_create(
         &self,
-        _ctx: &McpCallContext,
+        ctx: &McpCallContext,
         args: ResourceStorageSnapshotCreateArgs,
     ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        if let Err(err) = ensure_storage_lifecycle_enabled(&self.state) {
+            return api_error_to_mcp(err);
+        }
         let req = CreateSnapshotRequest {
             volume_id: args.volume_id,
             label: args.label,
             backend: args.backend,
-            source_mount_path: args.source_mount_path,
             parent_snapshot_id: args.parent_snapshot_id,
         };
         if let Err(e) = req.validate() {
             return api_error_to_mcp(e.to_api_error());
         }
-        match self.state.storage_lifecycle.create_snapshot(req).await {
+        let caller = match authorize_storage_volume(&self.state, &id, &req.volume_id, true).await {
+            Ok(c) => c,
+            Err(e) => return api_error_to_mcp(e),
+        };
+        if let Err(e) = check_snapshot_rate_limit(&self.state, &caller, &req.volume_id).await {
+            return api_error_to_mcp(e);
+        }
+        let backend = Arc::clone(&self.state.storage_lifecycle);
+        let task = tokio::spawn(async move { backend.create_snapshot(&caller, req).await });
+        let result = match task.await {
+            Ok(res) => res,
+            Err(join_err) => {
+                eprintln!("mcp storage create_snapshot task failed: {join_err}");
+                Err(StorageLifecycleError::Backend(
+                    "snapshot task join error".to_string(),
+                ))
+            }
+        };
+        match result {
             Ok(record) => match serde_json::to_value(&record) {
                 Ok(val) => McpToolExecutionOutput::ok(val),
                 Err(e) => McpToolExecutionOutput::err("internal_error", e.to_string()),
@@ -2796,20 +2835,37 @@ impl BrokerMcpExecutor {
         ctx: &McpCallContext,
         args: ResourceStorageSnapshotsPruneArgs,
     ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        if let Err(err) = ensure_storage_lifecycle_enabled(&self.state) {
+            return api_error_to_mcp(err);
+        }
         let req = PruneSnapshotsRequest {
             volume_id: args.volume_id,
             keep_count: args.keep_count,
             max_age_secs: args.max_age_secs,
             snapshot_ids: args.snapshot_ids,
+            allow_delete_all: args.allow_delete_all,
             dry_run: args.dry_run,
             reason: args.reason,
         };
         if let Err(e) = req.validate() {
             return api_error_to_mcp(e.to_api_error());
         }
+        let caller = match authorize_storage_volume(&self.state, &id, &req.volume_id, true).await {
+            Ok(c) => c,
+            Err(e) => return api_error_to_mcp(e),
+        };
         let now = Utc::now();
-        let caller_id = format!("agent/{}", ctx.principal.agent);
-        let subject = scope_approval_subject_for_mcp(&ctx.principal, &ctx.principal.workspace);
+        let caller_id = caller.principal.clone();
+        let lineage = if id.caller.thread.is_empty() {
+            Vec::new()
+        } else {
+            vec![id.caller.thread.clone()]
+        };
+        let subject = scope_approval_subject_for_pod(&id.caller, &caller.project_id, lineage);
         let reason_text = req.reason.as_deref().unwrap_or("prune volume snapshots");
         let approval_req = build_storage_snapshots_prune_request(
             subject.clone(),
@@ -2818,6 +2874,7 @@ impl BrokerMcpExecutor {
             req.keep_count,
             req.max_age_secs,
             &req.snapshot_ids,
+            req.allow_delete_all,
             req.dry_run,
             reason_text,
             args.approval_id.as_deref(),
@@ -2843,7 +2900,18 @@ impl BrokerMcpExecutor {
         {
             return api_error_to_mcp(api_err);
         }
-        match self.state.storage_lifecycle.prune_snapshots(req).await {
+        let backend = Arc::clone(&self.state.storage_lifecycle);
+        let task = tokio::spawn(async move { backend.prune_snapshots(&caller, req).await });
+        let result = match task.await {
+            Ok(res) => res,
+            Err(join_err) => {
+                eprintln!("mcp storage prune_snapshots task failed: {join_err}");
+                Err(StorageLifecycleError::Backend(
+                    "prune task join error".to_string(),
+                ))
+            }
+        };
+        match result {
             Ok(res) => match serde_json::to_value(&res) {
                 Ok(val) => McpToolExecutionOutput::ok(val),
                 Err(e) => McpToolExecutionOutput::err("internal_error", e.to_string()),
@@ -2857,6 +2925,13 @@ impl BrokerMcpExecutor {
         ctx: &McpCallContext,
         args: ResourceStorageVolumeRepairArgs,
     ) -> McpToolExecutionOutput {
+        let id = match self.require_verified_pod(ctx, None).await {
+            Ok(id) => id,
+            Err(out) => return *out,
+        };
+        if let Err(err) = ensure_storage_lifecycle_enabled(&self.state) {
+            return api_error_to_mcp(err);
+        }
         let req = RepairVolumeRequest {
             volume_id: args.volume_id,
             dry_run: args.dry_run,
@@ -2866,9 +2941,18 @@ impl BrokerMcpExecutor {
         if let Err(e) = req.validate() {
             return api_error_to_mcp(e.to_api_error());
         }
+        let caller = match authorize_storage_volume(&self.state, &id, &req.volume_id, true).await {
+            Ok(c) => c,
+            Err(e) => return api_error_to_mcp(e),
+        };
         let now = Utc::now();
-        let caller_id = format!("agent/{}", ctx.principal.agent);
-        let subject = scope_approval_subject_for_mcp(&ctx.principal, &ctx.principal.workspace);
+        let caller_id = caller.principal.clone();
+        let lineage = if id.caller.thread.is_empty() {
+            Vec::new()
+        } else {
+            vec![id.caller.thread.clone()]
+        };
+        let subject = scope_approval_subject_for_pod(&id.caller, &caller.project_id, lineage);
         let reason_text = req.reason.as_deref().unwrap_or("offline volume repair");
         let approval_req = build_storage_volume_repair_request(
             subject.clone(),
@@ -2900,7 +2984,18 @@ impl BrokerMcpExecutor {
         {
             return api_error_to_mcp(api_err);
         }
-        match self.state.storage_lifecycle.repair_volume(req).await {
+        let backend = Arc::clone(&self.state.storage_lifecycle);
+        let task = tokio::spawn(async move { backend.repair_volume(&caller, req).await });
+        let result = match task.await {
+            Ok(res) => res,
+            Err(join_err) => {
+                eprintln!("mcp storage repair_volume task failed: {join_err}");
+                Err(StorageLifecycleError::Backend(
+                    "repair task join error".to_string(),
+                ))
+            }
+        };
+        match result {
             Ok(res) => match serde_json::to_value(&res) {
                 Ok(val) => McpToolExecutionOutput::ok(val),
                 Err(e) => McpToolExecutionOutput::err("internal_error", e.to_string()),
@@ -7342,8 +7437,6 @@ async fn handle_project_access_evaluate(
 #[serde(deny_unknown_fields)]
 struct ValidateStorageMountBody {
     spec: HostXfsMountSpec,
-    #[serde(default)]
-    policy: Option<HostMountPolicy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -7353,8 +7446,6 @@ struct CreateSnapshotBody {
     label: Option<String>,
     #[serde(default)]
     backend: Option<XfsSnapshotBackend>,
-    #[serde(default)]
-    source_mount_path: Option<String>,
     #[serde(default)]
     parent_snapshot_id: Option<String>,
 }
@@ -7368,6 +7459,8 @@ struct PruneSnapshotsBody {
     max_age_secs: Option<u64>,
     #[serde(default)]
     snapshot_ids: Vec<String>,
+    #[serde(default)]
+    allow_delete_all: bool,
     #[serde(default)]
     dry_run: bool,
     #[serde(default)]
@@ -7389,6 +7482,57 @@ struct RepairVolumeBody {
     approval_id: Option<String>,
 }
 
+fn ensure_storage_lifecycle_enabled(st: &BrokerState) -> Result<(), ApiError> {
+    if !st.storage_lifecycle.is_enabled() {
+        return Err(StorageLifecycleError::Disabled(
+            "no storage lifecycle backend is configured on this broker".to_string(),
+        )
+        .to_api_error());
+    }
+    Ok(())
+}
+
+async fn authorize_storage_volume(
+    st: &BrokerState,
+    id: &IdentifiedPod,
+    volume_id: &str,
+    mutating: bool,
+) -> Result<StorageCallerIdentity, ApiError> {
+    let Some(project_id) = pod_bound_project(id).map(str::to_string) else {
+        return Err(StorageLifecycleError::Forbidden(
+            "caller pod is missing a verified or unambiguous project binding".to_string(),
+        )
+        .to_api_error());
+    };
+    let caller = StorageCallerIdentity {
+        pod_uid: id.caller.uid.clone(),
+        pod_name: id.caller.pod.clone(),
+        namespace: st.pods.namespace.clone(),
+        project_id,
+        principal: format!("pod/{}", id.caller.pod),
+    };
+    st.storage_lifecycle
+        .authorize_volume(&caller, volume_id, mutating)
+        .await
+        .map_err(|e| e.to_api_error())?;
+    Ok(caller)
+}
+
+async fn check_snapshot_rate_limit(
+    st: &BrokerState,
+    caller: &StorageCallerIdentity,
+    volume_id: &str,
+) -> Result<(), ApiError> {
+    let mut lim = st.snapshot_rate_limiter.lock().await;
+    if !lim.allow(caller, volume_id, std::time::Instant::now()) {
+        return Err(StorageLifecycleError::RateLimited(format!(
+            "snapshot creation rate limit exceeded for volume '{volume_id}'"
+        ))
+        .to_api_error());
+    }
+    Ok(())
+}
+
 async fn handle_storage_mount_validate(
     State(st): State<BrokerState>,
     headers: HeaderMap,
@@ -7397,7 +7541,7 @@ async fn handle_storage_mount_validate(
     if let Err(e) = identify_caller(&st, &headers).await {
         return e.into_response();
     }
-    let policy = body.policy.unwrap_or_default();
+    let policy = HostMountPolicy::default();
     match body.spec.validate(&policy) {
         Ok(()) => (
             StatusCode::OK,
@@ -7422,13 +7566,25 @@ async fn handle_storage_snapshots_list(
     headers: HeaderMap,
     axum::extract::Path(volume_id): axum::extract::Path<String>,
 ) -> Response {
-    if let Err(e) = identify_caller(&st, &headers).await {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = ensure_storage_lifecycle_enabled(&st) {
         return e.into_response();
     }
     if let Err(e) = validate_volume_id(&volume_id) {
         return e.to_api_error().into_response();
     }
-    match st.storage_lifecycle.list_snapshots(&volume_id).await {
+    let caller = match authorize_storage_volume(&st, &id, &volume_id, false).await {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match st
+        .storage_lifecycle
+        .list_snapshots(&caller, &volume_id)
+        .await
+    {
         Ok(snapshots) => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -7447,20 +7603,41 @@ async fn handle_storage_snapshot_create(
     axum::extract::Path(volume_id): axum::extract::Path<String>,
     Json(body): Json<CreateSnapshotBody>,
 ) -> Response {
-    if let Err(e) = identify_caller(&st, &headers).await {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = ensure_storage_lifecycle_enabled(&st) {
         return e.into_response();
     }
     let req = CreateSnapshotRequest {
         volume_id,
         label: body.label,
         backend: body.backend,
-        source_mount_path: body.source_mount_path,
         parent_snapshot_id: body.parent_snapshot_id,
     };
     if let Err(e) = req.validate() {
         return e.to_api_error().into_response();
     }
-    match st.storage_lifecycle.create_snapshot(req).await {
+    let caller = match authorize_storage_volume(&st, &id, &req.volume_id, true).await {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = check_snapshot_rate_limit(&st, &caller, &req.volume_id).await {
+        return e.into_response();
+    }
+    let backend = Arc::clone(&st.storage_lifecycle);
+    let task = tokio::spawn(async move { backend.create_snapshot(&caller, req).await });
+    let result = match task.await {
+        Ok(res) => res,
+        Err(join_err) => {
+            eprintln!("storage create_snapshot task failed: {join_err}");
+            Err(StorageLifecycleError::Backend(
+                "snapshot task join error".to_string(),
+            ))
+        }
+    };
+    match result {
         Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
         Err(e) => e.to_api_error().into_response(),
     }
@@ -7476,26 +7653,33 @@ async fn handle_storage_snapshots_prune(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
+    if let Err(e) = ensure_storage_lifecycle_enabled(&st) {
+        return e.into_response();
+    }
     let req = PruneSnapshotsRequest {
         volume_id,
         keep_count: body.keep_count,
         max_age_secs: body.max_age_secs,
         snapshot_ids: body.snapshot_ids,
+        allow_delete_all: body.allow_delete_all,
         dry_run: body.dry_run,
         reason: body.reason,
     };
     if let Err(e) = req.validate() {
         return e.to_api_error().into_response();
     }
+    let caller = match authorize_storage_volume(&st, &id, &req.volume_id, true).await {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
     let now = Utc::now();
-    let caller_id = format!("pod/{}", id.caller.pod);
-    let namespace = pod_bound_project(&id).unwrap_or("default");
+    let caller_id = caller.principal.clone();
     let lineage = if id.caller.thread.is_empty() {
         Vec::new()
     } else {
         vec![id.caller.thread.clone()]
     };
-    let subject = scope_approval_subject_for_pod(&id.caller, namespace, lineage);
+    let subject = scope_approval_subject_for_pod(&id.caller, &caller.project_id, lineage);
     let reason_text = req.reason.as_deref().unwrap_or("prune volume snapshots");
     let approval_req = build_storage_snapshots_prune_request(
         subject.clone(),
@@ -7504,6 +7688,7 @@ async fn handle_storage_snapshots_prune(
         req.keep_count,
         req.max_age_secs,
         &req.snapshot_ids,
+        req.allow_delete_all,
         req.dry_run,
         reason_text,
         body.approval_id.as_deref(),
@@ -7533,7 +7718,18 @@ async fn handle_storage_snapshots_prune(
     {
         return api_err.into_response();
     }
-    match st.storage_lifecycle.prune_snapshots(req).await {
+    let backend = Arc::clone(&st.storage_lifecycle);
+    let task = tokio::spawn(async move { backend.prune_snapshots(&caller, req).await });
+    let result = match task.await {
+        Ok(res) => res,
+        Err(join_err) => {
+            eprintln!("storage prune_snapshots task failed: {join_err}");
+            Err(StorageLifecycleError::Backend(
+                "prune task join error".to_string(),
+            ))
+        }
+    };
+    match result {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(e) => e.to_api_error().into_response(),
     }
@@ -7544,13 +7740,25 @@ async fn handle_storage_volume_health(
     headers: HeaderMap,
     axum::extract::Path(volume_id): axum::extract::Path<String>,
 ) -> Response {
-    if let Err(e) = identify_caller(&st, &headers).await {
+    let id = match identify_caller(&st, &headers).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = ensure_storage_lifecycle_enabled(&st) {
         return e.into_response();
     }
     if let Err(e) = validate_volume_id(&volume_id) {
         return e.to_api_error().into_response();
     }
-    match st.storage_lifecycle.check_volume_health(&volume_id).await {
+    let caller = match authorize_storage_volume(&st, &id, &volume_id, false).await {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match st
+        .storage_lifecycle
+        .check_volume_health(&caller, &volume_id)
+        .await
+    {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(e) => e.to_api_error().into_response(),
     }
@@ -7566,6 +7774,9 @@ async fn handle_storage_volume_repair(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
+    if let Err(e) = ensure_storage_lifecycle_enabled(&st) {
+        return e.into_response();
+    }
     let req = RepairVolumeRequest {
         volume_id,
         dry_run: body.dry_run,
@@ -7575,15 +7786,18 @@ async fn handle_storage_volume_repair(
     if let Err(e) = req.validate() {
         return e.to_api_error().into_response();
     }
+    let caller = match authorize_storage_volume(&st, &id, &req.volume_id, true).await {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
     let now = Utc::now();
-    let caller_id = format!("pod/{}", id.caller.pod);
-    let namespace = pod_bound_project(&id).unwrap_or("default");
+    let caller_id = caller.principal.clone();
     let lineage = if id.caller.thread.is_empty() {
         Vec::new()
     } else {
         vec![id.caller.thread.clone()]
     };
-    let subject = scope_approval_subject_for_pod(&id.caller, namespace, lineage);
+    let subject = scope_approval_subject_for_pod(&id.caller, &caller.project_id, lineage);
     let reason_text = req.reason.as_deref().unwrap_or("offline volume repair");
     let approval_req = build_storage_volume_repair_request(
         subject.clone(),
@@ -7619,7 +7833,18 @@ async fn handle_storage_volume_repair(
     {
         return api_err.into_response();
     }
-    match st.storage_lifecycle.repair_volume(req).await {
+    let backend = Arc::clone(&st.storage_lifecycle);
+    let task = tokio::spawn(async move { backend.repair_volume(&caller, req).await });
+    let result = match task.await {
+        Ok(res) => res,
+        Err(join_err) => {
+            eprintln!("storage repair_volume task failed: {join_err}");
+            Err(StorageLifecycleError::Backend(
+                "repair task join error".to_string(),
+            ))
+        }
+    };
+    match result {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(e) => e.to_api_error().into_response(),
     }
@@ -8872,6 +9097,7 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         storage_lifecycle: ext
             .storage_lifecycle
             .unwrap_or_else(|| Arc::new(DisabledStorageLifecycleBackend)),
+        snapshot_rate_limiter: Arc::new(Mutex::new(SnapshotRateLimiter::default())),
         extra_metrics: ext.extra_metrics,
         mcp: None,
         expiry_reaper_metrics: expiry_reaper_metrics.clone(),
@@ -9623,6 +9849,7 @@ mod tests {
             resource_seals: Arc::new(ResourceSealBroker::in_memory()),
             project_access: Arc::new(ProjectAccessEngine::fail_closed_default()),
             storage_lifecycle: Arc::new(DisabledStorageLifecycleBackend),
+            snapshot_rate_limiter: Arc::new(Mutex::new(SnapshotRateLimiter::default())),
             extra_metrics: None,
             mcp: None,
             expiry_reaper_metrics: Arc::new(ExpiryReaperMetrics::default()),

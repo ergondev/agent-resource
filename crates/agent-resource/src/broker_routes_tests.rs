@@ -265,6 +265,9 @@ fn minimal_broker_state(kube_base: &str, kube_tok: &std::path::Path) -> BrokerSt
         storage_lifecycle: Arc::new(
             agent_resource_broker::storage_lifecycle::DisabledStorageLifecycleBackend,
         ),
+        snapshot_rate_limiter: Arc::new(Mutex::new(
+            agent_resource_broker::storage_lifecycle::SnapshotRateLimiter::default(),
+        )),
         extra_metrics: None,
         mcp: None,
         expiry_reaper_metrics: Arc::new(super::ExpiryReaperMetrics::default()),
@@ -9147,8 +9150,8 @@ mod storage_lifecycle_route_tests {
     use agent_resource_broker::mcp_server::McpServerState;
     use agent_resource_broker::storage_lifecycle::{
         CreateSnapshotRequest, PruneSnapshotsRequest, PruneSnapshotsResult, RepairVolumeRequest,
-        RepairVolumeResult, SnapshotRecord, StorageLifecycleBackend, StorageLifecycleError,
-        VolumeHealthReport, VolumeHealthStatus,
+        RepairVolumeResult, SnapshotRateLimiter, SnapshotRecord, StorageCallerIdentity,
+        StorageLifecycleBackend, StorageLifecycleError, VolumeHealthReport, VolumeHealthStatus,
     };
     use agent_resource_core::approval_contract::{
         APPROVAL_CONTRACT_VERSION, DecisionActorKind, DecisionStatus, StructuredApprovalDecision,
@@ -9159,6 +9162,7 @@ mod storage_lifecycle_route_tests {
         XfsSnapshotBackend,
     };
     use std::net::SocketAddr;
+    use std::time::Duration;
 
     struct MockStorageLifecycleBackend {
         snapshots: Arc<std::sync::Mutex<Vec<SnapshotRecord>>>,
@@ -9189,6 +9193,7 @@ mod storage_lifecycle_route_tests {
     impl StorageLifecycleBackend for MockStorageLifecycleBackend {
         async fn list_snapshots(
             &self,
+            _caller: &StorageCallerIdentity,
             volume_id: &str,
         ) -> Result<Vec<SnapshotRecord>, StorageLifecycleError> {
             let guard = self.snapshots.lock().unwrap();
@@ -9201,6 +9206,7 @@ mod storage_lifecycle_route_tests {
 
         async fn create_snapshot(
             &self,
+            _caller: &StorageCallerIdentity,
             req: CreateSnapshotRequest,
         ) -> Result<SnapshotRecord, StorageLifecycleError> {
             let rec = SnapshotRecord {
@@ -9212,7 +9218,10 @@ mod storage_lifecycle_route_tests {
                     "/var/lib/agent-resource/snapshots/{}/snap-created-{}",
                     req.volume_id, req.volume_id
                 ),
-                source_mount_path: req.source_mount_path,
+                source_mount_path: Some(format!(
+                    "/var/lib/agent-resource/mounts/{}",
+                    req.volume_id
+                )),
                 parent_snapshot_id: req.parent_snapshot_id,
                 label: req.label,
                 sha256_manifest: None,
@@ -9225,6 +9234,7 @@ mod storage_lifecycle_route_tests {
 
         async fn prune_snapshots(
             &self,
+            _caller: &StorageCallerIdentity,
             req: PruneSnapshotsRequest,
         ) -> Result<PruneSnapshotsResult, StorageLifecycleError> {
             Ok(PruneSnapshotsResult {
@@ -9238,6 +9248,7 @@ mod storage_lifecycle_route_tests {
 
         async fn check_volume_health(
             &self,
+            _caller: &StorageCallerIdentity,
             volume_id: &str,
         ) -> Result<VolumeHealthReport, StorageLifecycleError> {
             Ok(VolumeHealthReport {
@@ -9256,6 +9267,7 @@ mod storage_lifecycle_route_tests {
 
         async fn repair_volume(
             &self,
+            _caller: &StorageCallerIdentity,
             req: RepairVolumeRequest,
         ) -> Result<RepairVolumeResult, StorageLifecycleError> {
             Ok(RepairVolumeResult {
@@ -9277,6 +9289,7 @@ mod storage_lifecycle_route_tests {
     #[derive(Default)]
     struct AutoApproveStorageBackend {
         decisions: std::sync::Mutex<HashMap<String, StructuredApprovalDecision>>,
+        submitted: std::sync::Mutex<Vec<StructuredApprovalRequest>>,
     }
 
     #[async_trait::async_trait]
@@ -9285,6 +9298,7 @@ mod storage_lifecycle_route_tests {
             &self,
             req: &StructuredApprovalRequest,
         ) -> Result<SubmissionReceipt, ApprovalBackendError> {
+            self.submitted.lock().unwrap().push(req.clone());
             let dec = StructuredApprovalDecision {
                 schema_version: APPROVAL_CONTRACT_VERSION,
                 approval_id: req.approval_id.clone(),
@@ -9350,7 +9364,8 @@ mod storage_lifecycle_route_tests {
         }
     }
 
-    async fn start_storage_mock_kube() -> String {
+    async fn start_storage_mock_kube(project: Option<&str>) -> String {
+        let project = project.map(str::to_string);
         let app = axum::Router::new()
             .route(
                 "/apis/authentication.k8s.io/v1/tokenreviews",
@@ -9372,27 +9387,34 @@ mod storage_lifecycle_route_tests {
             )
             .route(
                 "/api/v1/namespaces/{ns}/pods/{name}",
-                axum::routing::get(|| async {
-                    axum::Json(json!({
-                        "metadata": {
-                            "name": "worker-1",
-                            "namespace": "agents",
-                            "uid": "uid-1",
-                            "annotations": {
-                                "agents.ergon.dev/thread": "t-storage",
-                                "agents.ergon.dev/session": "s-storage",
-                                "agents.ergon.dev/project": "alpha"
-                            },
-                            "labels": {}
-                        },
-                        "spec": {
-                            "nodeName": "node-a",
-                            "containers": [{"name": "agent"}]
-                        },
-                        "status": {
-                            "podIP": "127.0.0.1"
+                axum::routing::get(move || {
+                    let project = project.clone();
+                    async move {
+                        let mut annotations = serde_json::Map::new();
+                        annotations
+                            .insert("agents.ergon.dev/thread".to_string(), json!("t-storage"));
+                        annotations
+                            .insert("agents.ergon.dev/session".to_string(), json!("s-storage"));
+                        if let Some(p) = project {
+                            annotations.insert("agent-resource/project".to_string(), json!(p));
                         }
-                    }))
+                        axum::Json(json!({
+                            "metadata": {
+                                "name": "worker-1",
+                                "namespace": "agents",
+                                "uid": "uid-1",
+                                "annotations": annotations,
+                                "labels": {}
+                            },
+                            "spec": {
+                                "nodeName": "node-a",
+                                "containers": [{"name": "agent"}]
+                            },
+                            "status": {
+                                "podIP": "127.0.0.1"
+                            }
+                        }))
+                    }
                 }),
             );
         let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9424,22 +9446,30 @@ mod storage_lifecycle_route_tests {
         }
     }
 
-    async fn serve_storage_broker(
+    async fn serve_storage_broker_with_options(
         storage_backend: Option<Arc<dyn StorageLifecycleBackend>>,
         approval_backend: Option<Arc<dyn ApprovalBackend>>,
         acl_tools: Vec<String>,
+        project: Option<&str>,
+        snapshot_limit: Option<usize>,
     ) -> (SocketAddr, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let kube_tok = dir.path().join("kube-token");
         fs::write(&kube_tok, "broker-sa-token").unwrap();
-        let kube_url = start_storage_mock_kube().await;
+        let kube_url = start_storage_mock_kube(project).await;
         let mut st = minimal_broker_state(&kube_url, &kube_tok);
         if let Some(sb) = storage_backend {
             st.storage_lifecycle = sb;
         }
+        if let Some(limit) = snapshot_limit {
+            st.snapshot_rate_limiter = Arc::new(Mutex::new(SnapshotRateLimiter::new(
+                Duration::from_secs(60),
+                limit,
+            )));
+        }
         st.approval_backend = approval_backend;
 
-        let principal = McpPrincipal {
+        let pod_principal = McpPrincipal {
             token_id: "tok-1".to_string(),
             trust_zone: TrustZone::InClusterPod,
             org: "org-a".to_string(),
@@ -9447,23 +9477,46 @@ mod storage_lifecycle_route_tests {
             agent: "agent-a".to_string(),
             pod: Some("worker-1".to_string()),
         };
+        let non_pod_principal = McpPrincipal {
+            token_id: "tok-nonpod".to_string(),
+            trust_zone: TrustZone::InternalService,
+            org: "org-a".to_string(),
+            workspace: "ws-a".to_string(),
+            agent: "agent-remote".to_string(),
+            pod: None,
+        };
         let auth = StaticBearerAuthenticator::new()
-            .with_token("pod-token", principal.clone())
+            .with_token("pod-token", pod_principal.clone())
+            .unwrap()
+            .with_token("non-pod-token", non_pod_principal.clone())
             .unwrap();
         let rules = if acl_tools.is_empty() {
             Vec::new()
         } else {
-            vec![McpAclRule {
-                id: Some("allow-storage-tools".to_string()),
-                effect: McpAclEffect::Allow,
-                trust_zones: vec![principal.trust_zone],
-                orgs: vec![principal.org.clone()],
-                workspaces: vec![principal.workspace.clone()],
-                pods: principal.pod.clone().into_iter().collect(),
-                agents: vec![principal.agent.clone()],
-                tools: acl_tools,
-                targets: vec!["*".to_string()],
-            }]
+            vec![
+                McpAclRule {
+                    id: Some("allow-storage-tools".to_string()),
+                    effect: McpAclEffect::Allow,
+                    trust_zones: vec![pod_principal.trust_zone],
+                    orgs: vec![pod_principal.org.clone()],
+                    workspaces: vec![pod_principal.workspace.clone()],
+                    pods: pod_principal.pod.clone().into_iter().collect(),
+                    agents: vec![pod_principal.agent.clone()],
+                    tools: acl_tools.clone(),
+                    targets: vec!["*".to_string()],
+                },
+                McpAclRule {
+                    id: Some("allow-nonpod-storage".to_string()),
+                    effect: McpAclEffect::Allow,
+                    trust_zones: vec![non_pod_principal.trust_zone],
+                    orgs: vec![non_pod_principal.org.clone()],
+                    workspaces: vec![non_pod_principal.workspace.clone()],
+                    pods: vec!["*".to_string()],
+                    agents: vec![non_pod_principal.agent.clone()],
+                    tools: acl_tools,
+                    targets: vec!["*".to_string()],
+                },
+            ]
         };
         let acl = McpAclPolicy::try_new(rules).unwrap();
         let executor = Arc::new(crate::broker_server::BrokerMcpExecutor::new(Arc::new(
@@ -9480,6 +9533,21 @@ mod storage_lifecycle_route_tests {
             let _ = axum::serve(ln, app).await;
         });
         (addr, dir)
+    }
+
+    async fn serve_storage_broker(
+        storage_backend: Option<Arc<dyn StorageLifecycleBackend>>,
+        approval_backend: Option<Arc<dyn ApprovalBackend>>,
+        acl_tools: Vec<String>,
+    ) -> (SocketAddr, tempfile::TempDir) {
+        serve_storage_broker_with_options(
+            storage_backend,
+            approval_backend,
+            acl_tools,
+            Some("alpha"),
+            None,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -9765,5 +9833,688 @@ mod storage_lifecycle_route_tests {
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["result"]["isError"], false);
         assert_eq!(body["result"]["structuredContent"]["status"], "healthy");
+    }
+
+    #[tokio::test]
+    async fn h1_volume_authorization_and_snapshot_rate_limit() {
+        let backend = Arc::new(MockStorageLifecycleBackend::new());
+        // Unbound pod (no project annotation) -> 403 storage_volume_forbidden on HTTP and MCP.
+        let (addr_unbound, _d1) = serve_storage_broker_with_options(
+            Some(backend.clone()),
+            None,
+            vec!["resource_storage_snapshots_list".to_string()],
+            None,
+            None,
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!(
+                "http://{addr_unbound}/v1/storage/volumes/vol-alpha/snapshots"
+            ))
+            .bearer_auth("pod-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["code"],
+            "storage_volume_forbidden"
+        );
+
+        let mcp_resp = client
+            .post(format!("http://{addr_unbound}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_storage_snapshots_list",
+                    "arguments": { "volume_id": "vol-alpha" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let mcp_body: Value = mcp_resp.json().await.unwrap();
+        assert_eq!(mcp_body["result"]["isError"], true);
+        assert_eq!(
+            mcp_body["result"]["structuredContent"]["code"],
+            "storage_volume_forbidden"
+        );
+
+        // Cross-tenant & prefix-collision volumes forbidden; rate limit enforced.
+        let (addr_alpha, _d2) = serve_storage_broker_with_options(
+            Some(backend),
+            None,
+            vec!["resource_storage_volume_health".to_string()],
+            Some("alpha"),
+            Some(2),
+        )
+        .await;
+        for forbidden_vol in ["vol-beta", "vol-alphabet"] {
+            let r = client
+                .get(format!(
+                    "http://{addr_alpha}/v1/storage/volumes/{forbidden_vol}/health"
+                ))
+                .bearer_auth("pod-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                r.json::<Value>().await.unwrap()["code"],
+                "storage_volume_forbidden"
+            );
+        }
+
+        // First 2 snapshot creations succeed; 3rd returns 429 rate_limit_exceeded.
+        for _ in 0..2 {
+            let r = client
+                .post(format!(
+                    "http://{addr_alpha}/v1/storage/volumes/vol-alpha/snapshots"
+                ))
+                .bearer_auth("pod-token")
+                .json(&json!({ "label": "burst" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::CREATED);
+        }
+        let r_limited = client
+            .post(format!(
+                "http://{addr_alpha}/v1/storage/volumes/vol-alpha/snapshots"
+            ))
+            .bearer_auth("pod-token")
+            .json(&json!({ "label": "burst" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            r_limited.json::<Value>().await.unwrap()["code"],
+            "rate_limit_exceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_and_l4_reject_source_mount_path_and_policy_override() {
+        let backend = Arc::new(MockStorageLifecycleBackend::new());
+        let (addr, _dir) = serve_storage_broker(
+            Some(backend),
+            None,
+            vec![
+                "resource_storage_snapshot_create".to_string(),
+                "resource_storage_mount_validate".to_string(),
+            ],
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        // H2: HTTP create rejects source_mount_path (422 Unprocessable Entity).
+        let r = client
+            .post(format!(
+                "http://{addr}/v1/storage/volumes/vol-alpha/snapshots"
+            ))
+            .bearer_auth("pod-token")
+            .json(&json!({ "source_mount_path": "/etc/passwd" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // H2: MCP create rejects source_mount_path.
+        let r_mcp = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_storage_snapshot_create",
+                    "arguments": {
+                        "volume_id": "vol-alpha",
+                        "source_mount_path": "/etc/passwd"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let body: Value = r_mcp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], -32602);
+
+        // L4: HTTP mounts/validate rejects caller policy override (422).
+        let r_pol = client
+            .post(format!("http://{addr}/v1/storage/mounts/validate"))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "spec": valid_mount_spec(),
+                "policy": { "allowed_host_roots": ["/"] }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pol.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // L4: MCP mount_validate rejects caller policy override.
+        let r_mcp_pol = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_storage_mount_validate",
+                    "arguments": {
+                        "spec": valid_mount_spec(),
+                        "policy": { "allowed_host_roots": ["/"] }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let body_pol: Value = r_mcp_pol.json().await.unwrap();
+        assert_eq!(body_pol["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn m1_disabled_backend_fails_before_creating_approval_cards() {
+        let approvals = Arc::new(AutoApproveStorageBackend::default());
+        let (addr, _dir) = serve_storage_broker(
+            None,
+            Some(approvals.clone()),
+            vec![
+                "resource_storage_snapshots_prune".to_string(),
+                "resource_storage_volume_repair".to_string(),
+            ],
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        let r_prune = client
+            .post(format!(
+                "http://{addr}/v1/storage/volumes/vol-alpha/snapshots/prune"
+            ))
+            .bearer_auth("pod-token")
+            .json(&json!({ "keep_count": 2, "dry_run": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_prune.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            r_prune.json::<Value>().await.unwrap()["code"],
+            "storage_lifecycle_disabled"
+        );
+
+        let r_repair = client
+            .post(format!("http://{addr}/v1/storage/volumes/vol-alpha/repair"))
+            .bearer_auth("pod-token")
+            .json(&json!({ "dry_run": false, "allow_zero_log": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_repair.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            r_repair.json::<Value>().await.unwrap()["code"],
+            "storage_lifecycle_disabled"
+        );
+
+        // Zero approval cards must have been created.
+        assert!(approvals.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn m2_client_disconnect_does_not_cancel_mutating_backend_task() {
+        struct SlowSnapshotBackend {
+            started: Arc<tokio::sync::Notify>,
+            completed: Arc<tokio::sync::Notify>,
+            finished: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageLifecycleBackend for SlowSnapshotBackend {
+            async fn list_snapshots(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _volume_id: &str,
+            ) -> Result<Vec<SnapshotRecord>, StorageLifecycleError> {
+                Ok(Vec::new())
+            }
+
+            async fn create_snapshot(
+                &self,
+                _caller: &StorageCallerIdentity,
+                req: CreateSnapshotRequest,
+            ) -> Result<SnapshotRecord, StorageLifecycleError> {
+                self.started.notify_one();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                self.finished
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.completed.notify_one();
+                Ok(SnapshotRecord {
+                    snapshot_id: "snap-slow".to_string(),
+                    volume_id: req.volume_id,
+                    backend: Some(XfsSnapshotBackend::XfsReflink),
+                    created_at_rfc3339: "2026-12-29T00:05:00Z".to_string(),
+                    snapshot_path: "/var/lib/agent-resource/snapshots/vol-alpha/snap-slow"
+                        .to_string(),
+                    source_mount_path: None,
+                    parent_snapshot_id: None,
+                    label: req.label,
+                    sha256_manifest: None,
+                    size_bytes: 1,
+                    clean_freeze: true,
+                })
+            }
+
+            async fn prune_snapshots(
+                &self,
+                _caller: &StorageCallerIdentity,
+                req: PruneSnapshotsRequest,
+            ) -> Result<PruneSnapshotsResult, StorageLifecycleError> {
+                Ok(PruneSnapshotsResult {
+                    volume_id: req.volume_id,
+                    dry_run: req.dry_run,
+                    removed_snapshot_ids: Vec::new(),
+                    retained_count: 0,
+                    reclaimed_bytes: 0,
+                })
+            }
+
+            async fn check_volume_health(
+                &self,
+                _caller: &StorageCallerIdentity,
+                volume_id: &str,
+            ) -> Result<VolumeHealthReport, StorageLifecycleError> {
+                Ok(VolumeHealthReport {
+                    volume_id: volume_id.to_string(),
+                    status: VolumeHealthStatus::Healthy,
+                    mount_path: None,
+                    device_path: None,
+                    filesystem: None,
+                    mounted: true,
+                    read_only: false,
+                    corruption_detected: false,
+                    details: "ok".to_string(),
+                    checked_at_rfc3339: "2026-12-29T00:05:00Z".to_string(),
+                })
+            }
+
+            async fn repair_volume(
+                &self,
+                _caller: &StorageCallerIdentity,
+                req: RepairVolumeRequest,
+            ) -> Result<RepairVolumeResult, StorageLifecycleError> {
+                Ok(RepairVolumeResult {
+                    volume_id: req.volume_id,
+                    outcome: XfsRepairOutcome::DryRun,
+                    event_id: None,
+                    dry_run: true,
+                    allow_zero_log: false,
+                    duration_ms: 1,
+                    details: "ok".to_string(),
+                })
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = Arc::new(SlowSnapshotBackend {
+            started: started.clone(),
+            completed: completed.clone(),
+            finished: finished.clone(),
+        });
+        let (addr, _dir) = serve_storage_broker(Some(backend), None, Vec::new()).await;
+
+        let client = reqwest::Client::new();
+        let req_fut = client
+            .post(format!(
+                "http://{addr}/v1/storage/volumes/vol-alpha/snapshots"
+            ))
+            .bearer_auth("pod-token")
+            .json(&json!({ "label": "disconnect-test" }))
+            .send();
+
+        tokio::select! {
+            _ = req_fut => {}
+            _ = started.notified() => {
+                // Request future is dropped right here while backend is in flight.
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), completed.notified())
+            .await
+            .expect("spawned backend task must complete even after client disconnects");
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn m3_m4_l1_l2_l3_and_concurrent_replay_and_unauth() {
+        struct FailingBackend;
+
+        #[async_trait::async_trait]
+        impl StorageLifecycleBackend for FailingBackend {
+            async fn list_snapshots(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _volume_id: &str,
+            ) -> Result<Vec<SnapshotRecord>, StorageLifecycleError> {
+                Err(StorageLifecycleError::Backend(
+                    "xfs_freeze failed on /dev/mapper/secret-vg0".to_string(),
+                ))
+            }
+            async fn create_snapshot(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _req: CreateSnapshotRequest,
+            ) -> Result<SnapshotRecord, StorageLifecycleError> {
+                Err(StorageLifecycleError::Backend(
+                    "secret internal command output".to_string(),
+                ))
+            }
+            async fn prune_snapshots(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _req: PruneSnapshotsRequest,
+            ) -> Result<PruneSnapshotsResult, StorageLifecycleError> {
+                Err(StorageLifecycleError::Backend("secret".to_string()))
+            }
+            async fn check_volume_health(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _volume_id: &str,
+            ) -> Result<VolumeHealthReport, StorageLifecycleError> {
+                Err(StorageLifecycleError::Backend("secret".to_string()))
+            }
+            async fn repair_volume(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _req: RepairVolumeRequest,
+            ) -> Result<RepairVolumeResult, StorageLifecycleError> {
+                Err(StorageLifecycleError::Backend("secret".to_string()))
+            }
+        }
+
+        // L1: Backend error details are redacted from HTTP responses.
+        let (addr_err, _d_err) =
+            serve_storage_broker(Some(Arc::new(FailingBackend)), None, Vec::new()).await;
+        let client = reqwest::Client::new();
+        let r_err = client
+            .get(format!(
+                "http://{addr_err}/v1/storage/volumes/vol-alpha/snapshots"
+            ))
+            .bearer_auth("pod-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_err.status(), StatusCode::BAD_GATEWAY);
+        let err_text = r_err.text().await.unwrap();
+        assert!(!err_text.contains("/dev/mapper"));
+        assert!(!err_text.contains("secret-vg0"));
+
+        // Unauthenticated returns 401.
+        let r_unauth = client
+            .get(format!(
+                "http://{addr_err}/v1/storage/volumes/vol-alpha/snapshots"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let backend = Arc::new(MockStorageLifecycleBackend::new());
+        let approvals = Arc::new(AutoApproveStorageBackend::default());
+        let (addr, _dir) = serve_storage_broker(
+            Some(backend),
+            Some(approvals.clone()),
+            vec![
+                "resource_storage_snapshots_list".to_string(),
+                "resource_storage_snapshots_prune".to_string(),
+                "resource_storage_volume_repair".to_string(),
+            ],
+        )
+        .await;
+
+        // L2: Non-pod MCP caller rejected for host-touching storage tool.
+        let r_nonpod = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("non-pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_storage_snapshots_list",
+                    "arguments": { "volume_id": "vol-alpha" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let nonpod_body: Value = r_nonpod.json().await.unwrap();
+        assert_eq!(nonpod_body["result"]["isError"], true);
+
+        // M3 HTTP checks: empty selectors, keep_count=0 without allow_delete_all, mixed, max_age bounds.
+        for bad_body in [
+            json!({}),
+            json!({ "keep_count": 0 }),
+            json!({ "snapshot_ids": ["snap-1"], "keep_count": 1 }),
+            json!({ "max_age_secs": 0 }),
+            json!({ "max_age_secs": u64::MAX }),
+        ] {
+            let r_bad = client
+                .post(format!(
+                    "http://{addr}/v1/storage/volumes/vol-alpha/snapshots/prune"
+                ))
+                .bearer_auth("pod-token")
+                .json(&bad_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_bad.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for body {bad_body}"
+            );
+        }
+
+        // M4: Prune approval summary includes explicit selectors.
+        let r_req = client
+            .post(format!(
+                "http://{addr}/v1/storage/volumes/vol-alpha/snapshots/prune"
+            ))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "keep_count": 0,
+                "allow_delete_all": true,
+                "dry_run": false,
+                "reason": "full reset"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_req.status(), StatusCode::FORBIDDEN);
+        let req_body: Value = r_req.json().await.unwrap();
+        let appr_id = req_body["approval_id"].as_str().unwrap().to_string();
+        let summary = req_body["approval_request"]["summary"].as_str().unwrap();
+        assert!(summary.contains("keep_count=0"), "summary was: {summary}");
+        assert!(
+            summary.contains("allow_delete_all=true"),
+            "summary was: {summary}"
+        );
+        assert!(summary.contains("dry_run=false"), "summary was: {summary}");
+
+        // L3: Tampering reason with the same approval_id triggers 403 approval_mismatch.
+        let r_tamper = client
+            .post(format!(
+                "http://{addr}/v1/storage/volumes/vol-alpha/snapshots/prune"
+            ))
+            .bearer_auth("pod-token")
+            .json(&json!({
+                "keep_count": 0,
+                "allow_delete_all": true,
+                "dry_run": false,
+                "reason": "tampered reason",
+                "approval_id": appr_id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tamper.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            r_tamper.json::<Value>().await.unwrap()["code"],
+            "approval_mismatch"
+        );
+
+        // Concurrent replay: 1 x 200, 4 x 409.
+        let mut join_set = tokio::task::JoinSet::new();
+        for _ in 0..5 {
+            let c = client.clone();
+            let a = appr_id.clone();
+            join_set.spawn(async move {
+                c.post(format!(
+                    "http://{addr}/v1/storage/volumes/vol-alpha/snapshots/prune"
+                ))
+                .bearer_auth("pod-token")
+                .json(&json!({
+                    "keep_count": 0,
+                    "allow_delete_all": true,
+                    "dry_run": false,
+                    "reason": "full reset",
+                    "approval_id": a
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+            });
+        }
+        let mut statuses = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            statuses.push(res.unwrap());
+        }
+        assert_eq!(statuses.iter().filter(|s| **s == StatusCode::OK).count(), 1);
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|s| **s == StatusCode::CONFLICT)
+                .count(),
+            4
+        );
+
+        // MCP prune & repair end-to-end.
+        let r_mcp_prune_1 = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_storage_snapshots_prune",
+                    "arguments": {
+                        "volume_id": "vol-alpha",
+                        "snapshot_ids": ["snap-seed-1"],
+                        "dry_run": true,
+                        "reason": "mcp prune test"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let b_p1: Value = r_mcp_prune_1.json().await.unwrap();
+        assert_eq!(b_p1["result"]["isError"], true);
+        let mcp_prune_aid = b_p1["result"]["structuredContent"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r_mcp_prune_2 = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_storage_snapshots_prune",
+                    "arguments": {
+                        "volume_id": "vol-alpha",
+                        "snapshot_ids": ["snap-seed-1"],
+                        "dry_run": true,
+                        "reason": "mcp prune test",
+                        "approval_id": mcp_prune_aid
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let b_p2: Value = r_mcp_prune_2.json().await.unwrap();
+        assert_eq!(b_p2["result"]["isError"], false);
+
+        let r_mcp_rep_1 = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_storage_volume_repair",
+                    "arguments": {
+                        "volume_id": "vol-alpha",
+                        "dry_run": true,
+                        "allow_zero_log": false,
+                        "reason": "mcp repair test"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let b_r1: Value = r_mcp_rep_1.json().await.unwrap();
+        assert_eq!(b_r1["result"]["isError"], true);
+        let mcp_rep_aid = b_r1["result"]["structuredContent"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r_mcp_rep_2 = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("pod-token")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "resource_storage_volume_repair",
+                    "arguments": {
+                        "volume_id": "vol-alpha",
+                        "dry_run": true,
+                        "allow_zero_log": false,
+                        "reason": "mcp repair test",
+                        "approval_id": mcp_rep_aid
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let b_r2: Value = r_mcp_rep_2.json().await.unwrap();
+        assert_eq!(b_r2["result"]["isError"], false);
     }
 }

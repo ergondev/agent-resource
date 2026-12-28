@@ -759,7 +759,7 @@ pub fn build_scope_extend_request(
 
 /// Builds a `StructuredApprovalRequest` for pruning snapshots on a managed volume.
 ///
-/// Binds `(volume_id, caller_id, keep_count, max_age_secs, snapshot_ids, dry_run)`
+/// Binds `(volume_id, caller_id, keep_count, max_age_secs, snapshot_ids, allow_delete_all, dry_run, reason)`
 /// into `request_hash` with `ApprovalGrantScope::OneShot`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_storage_snapshots_prune_request(
@@ -769,12 +769,34 @@ pub fn build_storage_snapshots_prune_request(
     keep_count: Option<u32>,
     max_age_secs: Option<u64>,
     snapshot_ids: &[String],
+    allow_delete_all: bool,
     dry_run: bool,
     reason: &str,
     explicit_approval_id: Option<&str>,
     now: DateTime<Utc>,
     approval_window: Duration,
 ) -> StructuredApprovalRequest {
+    let selectors_summary = {
+        let mut parts = Vec::new();
+        if let Some(k) = keep_count {
+            parts.push(format!("keep_count={k}"));
+        }
+        if let Some(age) = max_age_secs {
+            parts.push(format!("max_age_secs={age}"));
+        }
+        if !snapshot_ids.is_empty() {
+            let preview: Vec<&str> = snapshot_ids.iter().take(5).map(String::as_str).collect();
+            let suffix = if snapshot_ids.len() > 5 { ", ..." } else { "" };
+            parts.push(format!(
+                "snapshot_ids={} [{}{suffix}]",
+                snapshot_ids.len(),
+                preview.join(", ")
+            ));
+        }
+        parts.push(format!("allow_delete_all={allow_delete_all}"));
+        parts.push(format!("dry_run={dry_run}"));
+        parts.join(", ")
+    };
     let req = StructuredApprovalRequest {
         schema_version: APPROVAL_CONTRACT_VERSION,
         approval_id: String::new(),
@@ -783,7 +805,7 @@ pub fn build_storage_snapshots_prune_request(
         grant_scope: ApprovalGrantScope::OneShot,
         title: format!("Prune snapshots on volume {volume_id}"),
         summary: format!(
-            "Caller {caller_id} requested snapshot prune on volume {volume_id} (dry_run={dry_run})"
+            "Caller {caller_id} requested snapshot prune on volume {volume_id} ({selectors_summary})"
         ),
         reason: reason.to_string(),
         expires_at: now + TimeDelta::seconds(approval_window.as_secs() as i64),
@@ -794,7 +816,9 @@ pub fn build_storage_snapshots_prune_request(
             "keep_count": keep_count,
             "max_age_secs": max_age_secs,
             "snapshot_ids": snapshot_ids,
+            "allow_delete_all": allow_delete_all,
             "dry_run": dry_run,
+            "reason": reason,
         }),
         controls: Vec::new(),
     };
@@ -840,6 +864,7 @@ pub fn build_storage_volume_repair_request(
             "caller": caller_id,
             "dry_run": dry_run,
             "allow_zero_log": allow_zero_log,
+            "reason": reason,
         }),
         controls: Vec::new(),
     };
