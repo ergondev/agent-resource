@@ -59,6 +59,9 @@ pub const PROTECTED_SYSTEM_PATHS: &[&str] = &[
 /// Maximum permitted length for identifier fields (`id`, `snapshot_id`, `volume_id`, `event_id`).
 pub const MAX_STORAGE_ID_LEN: usize = 128;
 
+/// Maximum permitted length for external mount IDs (`/external/{mount_id}`), aligned with `agent-depot`'s `external-mounts-v1`.
+pub const MAX_EXTERNAL_MOUNT_ID_LEN: usize = 64;
+
 /// Maximum permitted length for `marker_filename` (leaves headroom for `.tmp.<nonce>` < 255).
 pub const MAX_MARKER_FILENAME_LEN: usize = 128;
 
@@ -350,6 +353,17 @@ pub fn is_valid_storage_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.')
 }
 
+/// Returns `true` iff `id` matches `^[a-z0-9][a-z0-9._-]{0,63}$` (aligned with `agent-depot`'s `external-mounts-v1`).
+pub fn is_valid_external_mount_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_EXTERNAL_MOUNT_ID_LEN
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-' || *b == b'.'
+        })
+}
+
 /// Returns `true` iff `name` matches ASCII-only `^[A-Za-z0-9._-]{1,128}$` (excluding `.` and `..`).
 pub fn is_valid_marker_filename(name: &str) -> bool {
     !name.is_empty()
@@ -459,8 +473,9 @@ fn is_strictly_under(path: &str, root: &str) -> bool {
 
 /// Validates that `path` is a canonical external mount path `/external/{mount_id}`.
 ///
-/// Requires `mount_id` to be 1..=128 ASCII characters matching `[A-Za-z0-9._-]`,
-/// neither `.` nor `..`, with no trailing slash, extra path segments, or control characters.
+/// Requires `mount_id` to be 1..=64 ASCII characters matching `^[a-z0-9][a-z0-9._-]*$`
+/// (aligned with `agent-depot`'s `external-mounts-v1`), with no trailing slash, extra path
+/// segments, or control characters.
 pub fn validate_external_mount_path(path: &str) -> Result<String, StorageMountValidationError> {
     if path.is_empty() {
         return Err(StorageMountValidationError::InvalidPath {
@@ -496,11 +511,11 @@ pub fn validate_external_mount_path(path: &str) -> Result<String, StorageMountVa
             ),
         });
     }
-    if rest == "." || rest == ".." || !is_valid_storage_id(rest) {
+    if !is_valid_external_mount_id(rest) {
         return Err(StorageMountValidationError::InvalidPath {
             field: "container_mount_path",
             detail: format!(
-                "external mount_id must be 1..={MAX_STORAGE_ID_LEN} ASCII chars matching [A-Za-z0-9._-] and not '.' or '..': {rest:?}"
+                "external mount_id must be 1..={MAX_EXTERNAL_MOUNT_ID_LEN} ASCII chars matching ^[a-z0-9][a-z0-9._-]*$: {rest:?}"
             ),
         });
     }
@@ -775,9 +790,7 @@ impl HostXfsMountSpec {
             validate_external_mount_path(&self.container_mount_path)?;
         } else {
             let norm_container = normalize_absolute_path(&self.container_mount_path);
-            if norm_container == CANONICAL_EXTERNAL_MOUNT_PREFIX
-                || norm_container.starts_with(&format!("{CANONICAL_EXTERNAL_MOUNT_PREFIX}/"))
-            {
+            if is_equal_or_under(&norm_container, CANONICAL_EXTERNAL_MOUNT_PREFIX) {
                 return Err(StorageMountValidationError::InvalidField {
                     field: "container_mount_path",
                     detail: format!(
@@ -848,11 +861,20 @@ impl HostXfsMountSpec {
 impl EphemeralScratchContract {
     /// Validates the ephemeral scratch contract invariants.
     pub fn validate(&self) -> Result<(), StorageMountValidationError> {
-        validate_mount_target_not_protected(
+        let norm_mount = validate_mount_target_not_protected(
             "scratch.mount_path",
             &self.mount_path,
             StorageMountClass::ScratchEphemeral,
         )?;
+        if is_equal_or_under(&norm_mount, CANONICAL_EXTERNAL_MOUNT_PREFIX) {
+            return Err(StorageMountValidationError::InvalidField {
+                field: "scratch.mount_path",
+                detail: format!(
+                    "{:?} is reserved exclusively for StorageMountClass::External",
+                    self.mount_path
+                ),
+            });
+        }
         if !is_valid_marker_filename(&self.marker_filename) {
             return Err(StorageMountValidationError::InvalidField {
                 field: "scratch.marker_filename",
@@ -1809,11 +1831,12 @@ mod tests {
         let decoded: StorageMountClass = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, StorageMountClass::External);
 
-        // Valid /external/{mount_id} paths.
+        // Valid /external/{mount_id} paths (1..=64 lowercase alphanumeric + ._-).
         for ok in [
             "/external/a",
+            "/external/0",
             "/external/my-data_01.v2",
-            &format!("/external/{}", "a".repeat(MAX_STORAGE_ID_LEN)),
+            &format!("/external/{}", "a".repeat(MAX_EXTERNAL_MOUNT_ID_LEN)),
         ] {
             assert_eq!(
                 validate_external_mount_path(ok).as_deref(),
@@ -1823,13 +1846,19 @@ mod tests {
         }
 
         // Invalid external mount paths.
-        let too_long = format!("/external/{}", "a".repeat(MAX_STORAGE_ID_LEN + 1));
+        let too_long = format!("/external/{}", "a".repeat(MAX_EXTERNAL_MOUNT_ID_LEN + 1));
         for bad in [
             "",
             "/external",
             "/external/",
             "/external/.",
             "/external/..",
+            "/external/...",
+            "/external/.hidden",
+            "/external/-rf",
+            "/external/_leading",
+            "/external/UPPER",
+            "/external/MyData",
             "/external/a/",
             "/external/a/b",
             "/external/../etc",
@@ -1899,7 +1928,7 @@ mod tests {
             );
         }
 
-        // Schema validates manifests containing class = "external".
+        // Schema validates manifests containing class = "external" and enforces external-mounts-v1 mount_id rules.
         let schema: serde_json::Value =
             serde_json::from_str(storage_mount_v1_schema_json()).expect("schema JSON must parse");
         let validator = jsonschema::draft202012::options()
@@ -1912,6 +1941,20 @@ mod tests {
             "valid external mount manifest rejected by schema: {:?}",
             validator.iter_errors(&val).collect::<Vec<_>>()
         );
+        for bad_ext_path in [
+            "/external/UPPER",
+            "/external/.hidden",
+            "/external/-rf",
+            "/external/...",
+            &format!("/external/{}", "a".repeat(MAX_EXTERNAL_MOUNT_ID_LEN + 1)),
+        ] {
+            let mut bad_doc = val.clone();
+            bad_doc["mounts"][2]["container_mount_path"] = json!(bad_ext_path);
+            assert!(
+                !validator.is_valid(&bad_doc),
+                "schema must reject invalid external container_mount_path {bad_ext_path:?}"
+            );
+        }
 
         // L1: Non-external classes must not mount at /external or /external/...
         for bad_path in ["/external", "/external/media", "/external/a/b"] {
@@ -1922,6 +1965,33 @@ mod tests {
                 "non-external mount must not target {bad_path:?}"
             );
         }
+
+        // N1: EphemeralScratchContract must reject /external and /external/... (including normalized forms) while allowing /externalx.
+        for bad_scratch in [
+            "/external",
+            "/external/",
+            "/external/scratch",
+            "//external",
+            "/./external/x",
+            "/x/../external",
+        ] {
+            let contract = EphemeralScratchContract {
+                mount_path: bad_scratch.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                contract.validate().is_err(),
+                "scratch.mount_path must reject {bad_scratch:?}"
+            );
+        }
+        let ok_scratch = EphemeralScratchContract {
+            mount_path: "/externalx".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            ok_scratch.validate().is_ok(),
+            "scratch.mount_path must allow /externalx"
+        );
 
         // L2: Scratch env_vars must reject reserved external-mount prefixes.
         for bad_env in [
@@ -1951,63 +2021,160 @@ mod tests {
         let doc: serde_json::Value =
             serde_json::from_str(&raw).expect("compatibility.json must be valid JSON");
 
+        let obj = doc
+            .as_object()
+            .expect("compatibility.json root must be an object");
+        let allowed_top_keys: BTreeSet<&str> = [
+            "schemaVersion",
+            "repository",
+            "version",
+            "nextVersion",
+            "contracts",
+            "peers",
+        ]
+        .into_iter()
+        .collect();
+        for key in obj.keys() {
+            assert!(
+                allowed_top_keys.contains(key.as_str()),
+                "unexpected top-level key in compatibility.json: {key:?}"
+            );
+        }
+
+        let semver_re = regex::Regex::new(
+            r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$",
+        )
+        .expect("valid semver regex");
+        let repo_re = regex::Regex::new(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").unwrap();
+
         assert_eq!(doc["schemaVersion"], "agent-foundry.compatibility.v1");
         assert_eq!(doc["repository"], "ergondev/agent-resource");
-        assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
+        let version = doc["version"].as_str().expect("version must be a string");
         assert!(
-            doc["nextVersion"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty()),
-            "nextVersion must be non-empty"
+            semver_re.is_match(version),
+            "version must be valid SemVer: {version:?}"
+        );
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        let next_version = doc["nextVersion"]
+            .as_str()
+            .expect("nextVersion must be a string");
+        assert!(
+            semver_re.is_match(next_version),
+            "nextVersion must be valid SemVer: {next_version:?}"
         );
 
+        let allowed_contract_keys: BTreeSet<&str> =
+            ["schemaVersion", "version", "schemaPath", "specPath"]
+                .into_iter()
+                .collect();
         let contracts = doc["contracts"]
             .as_object()
             .expect("contracts must be an object");
         assert!(!contracts.is_empty());
         for (name, entry) in contracts {
+            assert!(!name.trim().is_empty(), "contract name must be non-empty");
+            let entry_obj = entry
+                .as_object()
+                .unwrap_or_else(|| panic!("contract {name} must be an object"));
+            for key in entry_obj.keys() {
+                assert!(
+                    allowed_contract_keys.contains(key.as_str()),
+                    "unexpected key {key:?} in contract {name:?}"
+                );
+            }
             assert!(
                 entry["schemaVersion"]
                     .as_str()
-                    .is_some_and(|s| !s.is_empty()),
+                    .is_some_and(|s| !s.trim().is_empty()),
                 "contract {name} missing schemaVersion"
             );
+            let contract_version = entry["version"]
+                .as_str()
+                .unwrap_or_else(|| panic!("contract {name} missing version string"));
             assert!(
-                entry["version"].as_str().is_some_and(|s| !s.is_empty()),
-                "contract {name} missing version"
+                semver_re.is_match(contract_version),
+                "contract {name} version must be valid SemVer: {contract_version:?}"
             );
             let schema_path = entry["schemaPath"]
                 .as_str()
-                .expect("contract missing schemaPath");
+                .unwrap_or_else(|| panic!("contract {name} missing schemaPath string"));
+            assert!(
+                !schema_path.starts_with('/') && !schema_path.contains(".."),
+                "contract {name} schemaPath {schema_path:?} must be a safe repo-relative path"
+            );
             assert!(
                 root_dir.join(schema_path).is_file(),
                 "contract {name} schemaPath {schema_path:?} does not exist in repo"
             );
-            assert!(
-                entry.get("specPath").is_some(),
-                "contract {name} missing specPath key"
-            );
+            match entry.get("specPath") {
+                Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(spec_path)) => {
+                    assert!(
+                        !spec_path.starts_with('/') && !spec_path.contains(".."),
+                        "contract {name} specPath {spec_path:?} must be a safe repo-relative path"
+                    );
+                    assert!(
+                        root_dir.join(spec_path).is_file(),
+                        "contract {name} specPath {spec_path:?} does not exist in repo"
+                    );
+                }
+                _ => {
+                    panic!("contract {name} specPath must be null or an existing file path string")
+                }
+            }
         }
 
+        let allowed_peer_keys: BTreeSet<&str> = ["repository", "versionRange", "contracts"]
+            .into_iter()
+            .collect();
         let peers = doc["peers"].as_object().expect("peers must be an object");
         assert!(peers.contains_key("agent-foundry"));
         assert!(peers.contains_key("agent-depot"));
         assert!(peers.contains_key("agent-toolset"));
         for (peer_name, peer) in peers {
+            let peer_obj = peer
+                .as_object()
+                .unwrap_or_else(|| panic!("peer {peer_name} must be an object"));
+            for key in peer_obj.keys() {
+                assert!(
+                    allowed_peer_keys.contains(key.as_str()),
+                    "unexpected key {key:?} in peer {peer_name:?}"
+                );
+            }
+            let repo = peer["repository"]
+                .as_str()
+                .unwrap_or_else(|| panic!("peer {peer_name} missing repository string"));
             assert!(
-                peer["repository"].as_str().is_some_and(|s| s.contains('/')),
-                "peer {peer_name} missing valid repository"
+                repo_re.is_match(repo),
+                "peer {peer_name} repository must match owner/repo: {repo:?}"
             );
             assert!(
-                peer["versionRange"].as_str().is_some_and(|s| !s.is_empty()),
+                peer["versionRange"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
                 "peer {peer_name} missing versionRange"
             );
+            let peer_contracts = peer["contracts"]
+                .as_array()
+                .unwrap_or_else(|| panic!("peer {peer_name} missing contracts array"));
             assert!(
-                peer["contracts"]
-                    .as_array()
-                    .is_some_and(|arr| !arr.is_empty()),
-                "peer {peer_name} missing non-empty contracts"
+                !peer_contracts.is_empty(),
+                "peer {peer_name} must declare at least one contract"
             );
+            let mut seen_peer_contracts = BTreeSet::new();
+            for item in peer_contracts {
+                let cname = item
+                    .as_str()
+                    .unwrap_or_else(|| panic!("peer {peer_name} contract entry must be a string"));
+                assert!(
+                    !cname.trim().is_empty(),
+                    "peer {peer_name} contains empty contract name"
+                );
+                assert!(
+                    seen_peer_contracts.insert(cname),
+                    "peer {peer_name} contains duplicate contract {cname:?}"
+                );
+            }
         }
     }
 }
