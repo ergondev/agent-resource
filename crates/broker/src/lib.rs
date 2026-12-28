@@ -19,6 +19,7 @@ pub mod secret_gate;
 pub mod signer;
 pub mod ssh;
 pub mod ssh_tee;
+pub mod storage_lifecycle;
 pub mod structured_approvals;
 pub mod telemetry;
 pub mod thread_grants;
