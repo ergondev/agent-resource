@@ -64,6 +64,20 @@ Configure the generic HTTP backend or inject a custom `Arc<dyn ApprovalBackend>`
 | `AGENT_RESOURCE_HOST_LEDGER_PATH` | `agent` | Path to the persistent JSON `FileLedger` for single-use host raise approval claims (defaults to `$XDG_STATE_HOME/agent-resource/host-ledger.json`, `$HOME/.local/state/agent-resource/host-ledger.json`, or `/var/lib/agent-resource/host-ledger.json`). |
 | `RESOURCE_SEAL_STATE_PATH` | `broker` | Optional path to the durable JSON `FileResourceSealStore` file (with sibling `.lock` file) so resource seals and budgets survive broker restarts. When unset, the broker logs a warning and falls back to an in-memory store. |
 
+## Resource Sealing & MCP Server (v0.4)
+
+- **Multi-dimensional resource sealing** (`agent_resource_core::resource_seal`, `agent_resource_broker::resource_seal`): Seal resource usage across nested scopes (global, project, thread, action) with durable state persistence via `FileResourceSealStore` (`RESOURCE_SEAL_STATE_PATH`), strict ceiling enforcement, and budget tracking across broker restarts.
+- **Stateless Streamable HTTP MCP server with fail-closed ACLs** (`agent_resource_broker::mcp_server`, `agent_resource_broker::mcp_acl`): Expose broker capabilities over stateless Streamable HTTP MCP with multi-layer, fail-closed access control lists.
+
+## Autonomous Project Access & Storage Contracts (v0.5)
+
+- **`project-access-v1`** (`agent_resource_core::project_access`, `agent_resource_broker::project_access`): Autonomous project-scoped secret and bucket access policy contract (`schemas/project-access-v1.schema.json`).
+- **`storage-mount-v1` and `external-mounts-v1`** (`agent_resource_core::storage_mount`): Canonical Draft 2020-12 JSON Schema (`schemas/storage-mount-v1.schema.json`) covering host-managed XFS mounts, ephemeral scratch contracts, XFS snapshot manifests, and repair events. External mounts (`class: "external"`) reserve `/external/{mount_id}` with lowercase IDs matching `^[a-z0-9][a-z0-9._-]{0,63}$` aligned with `agent-depot`'s `external-mounts-v1`.
+- **Compatibility manifest** (`compatibility.json`): Declares `agent-foundry.compatibility.v1` metadata, repository version, exported contract schemas (`storage-mount-v1`, `approval-contract-v1`, `project-access-v1`), and peer compatibility ranges (`agent-foundry`, `agent-depot`, `agent-toolset`).
+- **XFS mount lifecycle** (`agent_resource_core::xfs_mount`): Validates block devices, enforces `nosuid`/`nodev` and access-mode options, guards against symlinks with `O_NOFOLLOW` traversal, verifies `/proc/self/mountinfo` entries, and distinguishes confirmed kernel corruption rejections (`Structure needs cleaning` / `Bad message`) from transient failures.
+- **Live XFS snapshots** (`agent_resource_core::xfs_snapshot`): Point-in-time volume snapshots backed by filesystem freeze with `xfs_reflink` or `lvm_thin`, emitting validated `XfsSnapshotManifestV1` records.
+- **Automated offline `xfs_repair` self-healing** (`agent_resource_core::xfs_repair`): Safety-gated corruption detection and offline `xfs_repair` orchestration with structured `XfsRepairEventV1` audit events.
+
 ### Reliability & Shutdown Configuration
 
 | Environment Variable | Applies To | Description |

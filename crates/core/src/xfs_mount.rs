@@ -856,17 +856,18 @@ pub(crate) fn resolve_command_binary(
 }
 
 /// Returns `true` iff `mount` stderr indicates a kernel filesystem corruption rejection
-/// (`EUCLEAN` / "Structure needs cleaning" or `EBADMSG` / "Bad message").
+/// (`"Structure needs cleaning"` for `EUCLEAN` or `"Bad message"` for `EBADMSG`).
+///
+/// Since `mount` is invoked with `LC_ALL=C`, we match only the canonical `strerror` messages and
+/// intentionally do NOT match raw `euclean`/`ebadmsg` tokens to avoid false positives when a
+/// mountpoint or device path contains those substrings.
 ///
 /// Used alongside exit code `32` (`MOUNT_EX_FAIL`) to distinguish confirmed filesystem corruption
 /// from transient/userspace failures such as `EINVAL` ("wrong fs type, bad option, bad superblock
 /// ..."), `ENOMEM`, `EBUSY`, permission errors, or signals.
 pub(crate) fn is_kernel_corruption_mount_stderr(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("structure needs cleaning")
-        || lower.contains("euclean")
-        || lower.contains("bad message")
-        || lower.contains("ebadmsg")
+    lower.contains("structure needs cleaning") || lower.contains("bad message")
 }
 
 /// Maximum bytes captured from a child command's stdout/stderr pipe.
@@ -2348,6 +2349,36 @@ mod tests {
         assert!(matches!(
             drv_ebadmsg.mount_xfs(&spec, &policy),
             Err(XfsMountError::MountRejectedCorrupt { exit_code: 32, .. })
+        ));
+
+        // 2b. Mount/device path containing "euclean"/"ebadmsg" with generic EINVAL
+        //     must NOT be misclassified as corruption.
+        assert!(!is_kernel_corruption_mount_stderr(
+            "mount: /mnt/euclean-test: wrong fs type, bad option, bad superblock on /dev/disk/ebadmsg0"
+        ));
+        assert!(!is_kernel_corruption_mount_stderr("euclean"));
+        assert!(!is_kernel_corruption_mount_stderr("ebadmsg"));
+        assert!(is_kernel_corruption_mount_stderr(
+            "mount: /mnt/ws: Structure needs cleaning."
+        ));
+        assert!(is_kernel_corruption_mount_stderr(
+            "mount: /mnt/ws: Bad message."
+        ));
+        let stub_einval_path_tokens = write_stub(
+            "mount-einval-path-tokens.sh",
+            "#!/bin/sh\necho 'mount: /mnt/euclean-vol: wrong fs type, bad option, bad superblock on /dev/ebadmsg0, missing codepage or helper program, or other error.' >&2\nexit 32\n",
+        );
+        let drv_einval_path_tokens = LinuxXfsMountDriver::with_inspectors(
+            StaticInspector { entries: vec![] },
+            MockDeviceInspector {
+                canonical: PathBuf::from("/dev/nvme0n1p1"),
+                major_minor: (259, 1),
+            },
+        )
+        .with_mount_binary(&stub_einval_path_tokens);
+        assert!(matches!(
+            drv_einval_path_tokens.mount_xfs(&spec, &policy),
+            Err(XfsMountError::MountCommandFailed { .. })
         ));
 
         // 3. Exit 32 + ENOMEM ("Cannot allocate memory") -> MountCommandFailed (NOT Corrupt)

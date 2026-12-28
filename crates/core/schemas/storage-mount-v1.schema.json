@@ -43,6 +43,17 @@
         "pattern": "[^A-Za-z0-9._-]"
       }
     },
+    "ExternalMountId": {
+      "title": "ExternalMountId",
+      "description": "Strict lowercase ASCII external mount identifier aligned with agent-depot external-mounts-v1, matching ^[a-z0-9][a-z0-9._-]{0,63}$.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "not": {
+        "pattern": "[^a-z0-9._-]"
+      }
+    },
     "MarkerFilename": {
       "title": "MarkerFilename",
       "description": "Single ASCII filename matching ^[A-Za-z0-9._-]{1,128}$ (excluding '.' and '..').",
@@ -169,6 +180,23 @@
           ],
           "minimum": 0,
           "maximum": 4294967295
+        }
+      },
+      "if": {
+        "properties": {
+          "class": {
+            "const": "external"
+          }
+        },
+        "required": [
+          "class"
+        ]
+      },
+      "then": {
+        "properties": {
+          "container_mount_path": {
+            "pattern": "^/external/[a-z0-9][a-z0-9._-]{0,63}$"
+          }
         }
       }
     },
