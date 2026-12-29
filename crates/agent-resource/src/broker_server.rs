@@ -74,8 +74,8 @@ use agent_resource_broker::ssh::{
 use agent_resource_broker::ssh_tee::ShadowTee;
 use agent_resource_broker::storage_lifecycle::{
     CreateSnapshotRequest, DisabledStorageLifecycleBackend, PruneSnapshotsRequest,
-    RepairVolumeRequest, SnapshotRateLimiter, StorageCallerIdentity, StorageLifecycleBackend,
-    StorageLifecycleError, validate_volume_id,
+    RepairVolumeRequest, SnapshotRateLimitConfig, SnapshotRateLimiter, StorageCallerIdentity,
+    StorageLifecycleBackend, StorageLifecycleError, validate_volume_id,
 };
 use agent_resource_broker::structured_approvals::{
     approval_required_response, build_access_grant_request, build_lan_egress_request,
@@ -175,6 +175,7 @@ pub struct BrokerExtensions {
     pub resource_seals: Option<Arc<ResourceSealBroker>>,
     pub project_access: Option<Arc<ProjectAccessEngine>>,
     pub storage_lifecycle: Option<Arc<dyn StorageLifecycleBackend>>,
+    pub snapshot_rate_limit: Option<SnapshotRateLimitConfig>,
     pub external_nodes: Option<Arc<dyn ExternalNodePolicy>>,
     pub secret_gate: Option<Arc<dyn SecretGateClient>>,
     pub telemetry: Option<Arc<dyn TelemetrySink>>,
@@ -2691,9 +2692,12 @@ impl BrokerMcpExecutor {
 
     async fn exec_resource_storage_mount_validate(
         &self,
-        _ctx: &McpCallContext,
+        ctx: &McpCallContext,
         args: ResourceStorageMountValidateArgs,
     ) -> McpToolExecutionOutput {
+        if let Err(out) = self.require_verified_pod(ctx, None).await {
+            return *out;
+        }
         let spec: HostXfsMountSpec = match serde_json::from_value(args.spec) {
             Ok(s) => s,
             Err(e) => {
@@ -2865,10 +2869,12 @@ impl BrokerMcpExecutor {
         } else {
             vec![id.caller.thread.clone()]
         };
-        let subject = scope_approval_subject_for_pod(&id.caller, &caller.project_id, lineage);
+        let subject =
+            scope_approval_subject_for_pod(&id.caller, &self.state.pods.namespace, lineage);
         let reason_text = req.reason.as_deref().unwrap_or("prune volume snapshots");
         let approval_req = build_storage_snapshots_prune_request(
             subject.clone(),
+            &caller.project_id,
             &caller_id,
             &req.volume_id,
             req.keep_count,
@@ -2952,10 +2958,12 @@ impl BrokerMcpExecutor {
         } else {
             vec![id.caller.thread.clone()]
         };
-        let subject = scope_approval_subject_for_pod(&id.caller, &caller.project_id, lineage);
+        let subject =
+            scope_approval_subject_for_pod(&id.caller, &self.state.pods.namespace, lineage);
         let reason_text = req.reason.as_deref().unwrap_or("offline volume repair");
         let approval_req = build_storage_volume_repair_request(
             subject.clone(),
+            &caller.project_id,
             &caller_id,
             &req.volume_id,
             req.dry_run,
@@ -7525,9 +7533,9 @@ async fn check_snapshot_rate_limit(
 ) -> Result<(), ApiError> {
     let mut lim = st.snapshot_rate_limiter.lock().await;
     if !lim.allow(caller, volume_id, std::time::Instant::now()) {
-        return Err(StorageLifecycleError::RateLimited(format!(
-            "snapshot creation rate limit exceeded for volume '{volume_id}'"
-        ))
+        return Err(StorageLifecycleError::RateLimited(
+            "snapshot creation rate limit exceeded".to_string(),
+        )
         .to_api_error());
     }
     Ok(())
@@ -7679,10 +7687,11 @@ async fn handle_storage_snapshots_prune(
     } else {
         vec![id.caller.thread.clone()]
     };
-    let subject = scope_approval_subject_for_pod(&id.caller, &caller.project_id, lineage);
+    let subject = scope_approval_subject_for_pod(&id.caller, &st.pods.namespace, lineage);
     let reason_text = req.reason.as_deref().unwrap_or("prune volume snapshots");
     let approval_req = build_storage_snapshots_prune_request(
         subject.clone(),
+        &caller.project_id,
         &caller_id,
         &req.volume_id,
         req.keep_count,
@@ -7797,10 +7806,11 @@ async fn handle_storage_volume_repair(
     } else {
         vec![id.caller.thread.clone()]
     };
-    let subject = scope_approval_subject_for_pod(&id.caller, &caller.project_id, lineage);
+    let subject = scope_approval_subject_for_pod(&id.caller, &st.pods.namespace, lineage);
     let reason_text = req.reason.as_deref().unwrap_or("offline volume repair");
     let approval_req = build_storage_volume_repair_request(
         subject.clone(),
+        &caller.project_id,
         &caller_id,
         &req.volume_id,
         req.dry_run,
@@ -9097,7 +9107,11 @@ pub async fn run_broker_with_extensions(ext: BrokerExtensions) -> Result<(), Str
         storage_lifecycle: ext
             .storage_lifecycle
             .unwrap_or_else(|| Arc::new(DisabledStorageLifecycleBackend)),
-        snapshot_rate_limiter: Arc::new(Mutex::new(SnapshotRateLimiter::default())),
+        snapshot_rate_limiter: Arc::new(Mutex::new(
+            ext.snapshot_rate_limit
+                .map(SnapshotRateLimiter::with_config)
+                .unwrap_or_default(),
+        )),
         extra_metrics: ext.extra_metrics,
         mcp: None,
         expiry_reaper_metrics: expiry_reaper_metrics.clone(),

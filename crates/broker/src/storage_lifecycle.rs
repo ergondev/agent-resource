@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,10 +19,12 @@ pub const MAX_STORAGE_REASON_LEN: usize = 512;
 pub const MAX_PRUNE_SNAPSHOT_IDS: usize = 64;
 /// Maximum accepted `max_age_secs` value for snapshot pruning (1 year).
 pub const MAX_PRUNE_MAX_AGE_SECS: u64 = 365 * 86_400;
-/// Default sliding window for per-caller/per-volume snapshot creation rate limiting.
+/// Default sliding window for snapshot creation rate limiting.
 pub const SNAPSHOT_CREATE_RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Default maximum snapshot creations per caller/volume per rate window.
 pub const SNAPSHOT_CREATE_RATE_LIMIT: usize = 5;
+/// Default maximum number of tracked keys per rate-limiter map.
+pub const SNAPSHOT_CREATE_RATE_MAX_ENTRIES: usize = 4096;
 
 /// Verified caller identity propagated into every [`StorageLifecycleBackend`] call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,71 +102,160 @@ impl StorageLifecycleError {
     }
 }
 
-/// Validates whether `volume_id` is scoped to `project_id` with an explicit delimiter boundary.
-///
-/// Accepts `<project_id>`, `<project_id>(-|_|.)<suffix>`, `vol-<project_id>`,
-/// `vol-<project_id>(-|_|.)<suffix>`, `vol_<project_id>`, or `vol_<project_id>(-|_|.)<suffix>`.
-/// Rejects prefix collisions such as project `"alpha"` accessing `"vol-alphabet"`.
-pub fn is_volume_scoped_to_project(project_id: &str, volume_id: &str) -> bool {
-    let project_id = project_id.trim();
-    if project_id.is_empty() || !is_valid_storage_id(volume_id) {
-        return false;
-    }
-    let has_delim_suffix = |rest: &str| {
-        rest.is_empty() || rest.starts_with('-') || rest.starts_with('_') || rest.starts_with('.')
-    };
-    if let Some(rest) = volume_id.strip_prefix(project_id)
-        && has_delim_suffix(rest)
-    {
-        return true;
-    }
-    for prefix in ["vol-", "vol_"] {
-        if let Some(after_prefix) = volume_id.strip_prefix(prefix)
-            && let Some(rest) = after_prefix.strip_prefix(project_id)
-            && has_delim_suffix(rest)
-        {
-            return true;
-        }
-    }
-    false
+/// Configuration for the bounded sliding-window [`SnapshotRateLimiter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotRateLimitConfig {
+    /// Sliding window duration.
+    pub window: Duration,
+    /// Maximum snapshot creations per project across all volumes in `window`.
+    pub project_limit: usize,
+    /// Maximum snapshot creations per volume across all pods in `window`.
+    pub volume_limit: usize,
+    /// Maximum tracked keys per map (project map and volume map independently).
+    /// When a map is full after pruning expired entries, new keys fail closed.
+    pub max_entries: usize,
 }
 
-/// Fixed-window per-caller/per-volume rate limiter for snapshot creation.
+impl Default for SnapshotRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            window: SNAPSHOT_CREATE_RATE_WINDOW,
+            project_limit: SNAPSHOT_CREATE_RATE_LIMIT,
+            volume_limit: SNAPSHOT_CREATE_RATE_LIMIT,
+            max_entries: SNAPSHOT_CREATE_RATE_MAX_ENTRIES,
+        }
+    }
+}
+
+/// Bounded sliding-window rate limiter for snapshot creation.
+///
+/// Enforces two independent sliding-window limits on every request:
+/// 1. Per-`project_id` limit (ignoring `volume_id`), preventing volume-ID rotation bypasses.
+/// 2. Per-`volume_id` limit (shared across pods), preventing multi-pod burst amplification.
+///
+/// Both maps are capped at `max_entries` and fail closed on new keys when full after pruning.
 #[derive(Debug)]
 pub struct SnapshotRateLimiter {
-    window_start: Instant,
-    counts: HashMap<String, usize>,
-    window: Duration,
-    limit: usize,
+    config: SnapshotRateLimitConfig,
+    by_project: HashMap<String, VecDeque<Instant>>,
+    by_volume: HashMap<String, VecDeque<Instant>>,
+    last_sweep: Instant,
 }
 
 impl Default for SnapshotRateLimiter {
     fn default() -> Self {
-        Self::new(SNAPSHOT_CREATE_RATE_WINDOW, SNAPSHOT_CREATE_RATE_LIMIT)
+        Self::with_config(SnapshotRateLimitConfig::default())
     }
 }
 
 impl SnapshotRateLimiter {
     pub fn new(window: Duration, limit: usize) -> Self {
-        Self {
-            window_start: Instant::now(),
-            counts: HashMap::new(),
+        Self::with_config(SnapshotRateLimitConfig {
             window,
-            limit,
+            project_limit: limit,
+            volume_limit: limit,
+            max_entries: SNAPSHOT_CREATE_RATE_MAX_ENTRIES,
+        })
+    }
+
+    pub fn with_config(config: SnapshotRateLimitConfig) -> Self {
+        Self {
+            config,
+            by_project: HashMap::new(),
+            by_volume: HashMap::new(),
+            last_sweep: Instant::now(),
         }
     }
 
-    pub fn allow(&mut self, caller: &StorageCallerIdentity, volume_id: &str, now: Instant) -> bool {
-        if now.duration_since(self.window_start) >= self.window {
-            self.window_start = now;
-            self.counts.clear();
+    /// Returns the number of currently tracked project keys.
+    pub fn project_entries(&self) -> usize {
+        self.by_project.len()
+    }
+
+    /// Returns the number of currently tracked volume keys.
+    pub fn volume_entries(&self) -> usize {
+        self.by_volume.len()
+    }
+
+    fn prune_queue(queue: &mut VecDeque<Instant>, window: Duration, now: Instant) {
+        while let Some(&ts) = queue.front() {
+            if now.duration_since(ts) >= window {
+                queue.pop_front();
+            } else {
+                break;
+            }
         }
-        let key = format!("{}\0{}\0{}", caller.project_id, caller.pod_uid, volume_id);
-        let count = self.counts.entry(key).or_insert(0);
-        if *count >= self.limit {
+    }
+
+    fn prune_map(map: &mut HashMap<String, VecDeque<Instant>>, window: Duration, now: Instant) {
+        map.retain(|_, q| {
+            Self::prune_queue(q, window, now);
+            !q.is_empty()
+        });
+    }
+
+    pub fn allow(&mut self, caller: &StorageCallerIdentity, volume_id: &str, now: Instant) -> bool {
+        let window = self.config.window;
+        if self.config.project_limit == 0
+            || self.config.volume_limit == 0
+            || self.config.max_entries == 0
+        {
             return false;
         }
-        *count += 1;
+        if now.duration_since(self.last_sweep) >= window {
+            Self::prune_map(&mut self.by_project, window, now);
+            Self::prune_map(&mut self.by_volume, window, now);
+            self.last_sweep = now;
+        }
+
+        let project_key = caller.project_id.as_str();
+        if let Some(q) = self.by_project.get_mut(project_key) {
+            Self::prune_queue(q, window, now);
+            if q.is_empty() {
+                self.by_project.remove(project_key);
+            }
+        }
+        if let Some(q) = self.by_volume.get_mut(volume_id) {
+            Self::prune_queue(q, window, now);
+            if q.is_empty() {
+                self.by_volume.remove(volume_id);
+            }
+        }
+
+        let project_exists = self.by_project.contains_key(project_key);
+        if !project_exists && self.by_project.len() >= self.config.max_entries {
+            Self::prune_map(&mut self.by_project, window, now);
+            self.last_sweep = now;
+            if self.by_project.len() >= self.config.max_entries {
+                return false;
+            }
+        }
+        let volume_exists = self.by_volume.contains_key(volume_id);
+        if !volume_exists && self.by_volume.len() >= self.config.max_entries {
+            Self::prune_map(&mut self.by_volume, window, now);
+            self.last_sweep = now;
+            if self.by_volume.len() >= self.config.max_entries {
+                return false;
+            }
+        }
+
+        let project_count = self.by_project.get(project_key).map_or(0, VecDeque::len);
+        if project_count >= self.config.project_limit {
+            return false;
+        }
+        let volume_count = self.by_volume.get(volume_id).map_or(0, VecDeque::len);
+        if volume_count >= self.config.volume_limit {
+            return false;
+        }
+
+        self.by_project
+            .entry(project_key.to_string())
+            .or_default()
+            .push_back(now);
+        self.by_volume
+            .entry(volume_id.to_string())
+            .or_default()
+            .push_back(now);
         true
     }
 }
@@ -438,21 +529,18 @@ pub trait StorageLifecycleBackend: Send + Sync + 'static {
 
     /// Authorizes a verified caller to access `volume_id`.
     ///
-    /// Defaults to fail-closed project-boundary scoping via [`is_volume_scoped_to_project`].
+    /// Fails closed by default. Every concrete backend must override this method
+    /// with an explicit volume-ownership lookup.
     async fn authorize_volume(
         &self,
         caller: &StorageCallerIdentity,
         volume_id: &str,
         _mutating: bool,
     ) -> Result<(), StorageLifecycleError> {
-        if is_volume_scoped_to_project(&caller.project_id, volume_id) {
-            Ok(())
-        } else {
-            Err(StorageLifecycleError::Forbidden(format!(
-                "caller '{}' (project '{}') is not authorized for volume '{volume_id}'",
-                caller.principal, caller.project_id
-            )))
-        }
+        Err(StorageLifecycleError::Forbidden(format!(
+            "volume ownership check is not configured for caller '{}' (project '{}') on volume '{volume_id}'",
+            caller.principal, caller.project_id
+        )))
     }
 
     async fn list_snapshots(
@@ -732,17 +820,59 @@ mod tests {
         assert!(valid_age.validate().is_ok());
     }
 
-    #[test]
-    fn volume_scoping_enforces_exact_project_boundary() {
-        assert!(is_volume_scoped_to_project("alpha", "alpha"));
-        assert!(is_volume_scoped_to_project("alpha", "alpha-data"));
-        assert!(is_volume_scoped_to_project("alpha", "vol-alpha"));
-        assert!(is_volume_scoped_to_project("alpha", "vol-alpha-01"));
-        assert!(is_volume_scoped_to_project("alpha", "vol_alpha.db"));
-        assert!(!is_volume_scoped_to_project("alpha", "vol-alphabet"));
-        assert!(!is_volume_scoped_to_project("alpha", "alphabet"));
-        assert!(!is_volume_scoped_to_project("alpha", "vol-beta"));
-        assert!(!is_volume_scoped_to_project("", "vol-alpha"));
+    #[tokio::test]
+    async fn default_authorize_volume_fails_closed() {
+        struct NoAuthOverrideBackend;
+
+        #[async_trait]
+        impl StorageLifecycleBackend for NoAuthOverrideBackend {
+            async fn list_snapshots(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _volume_id: &str,
+            ) -> Result<Vec<SnapshotRecord>, StorageLifecycleError> {
+                Ok(Vec::new())
+            }
+            async fn create_snapshot(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _req: CreateSnapshotRequest,
+            ) -> Result<SnapshotRecord, StorageLifecycleError> {
+                unreachable!()
+            }
+            async fn prune_snapshots(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _req: PruneSnapshotsRequest,
+            ) -> Result<PruneSnapshotsResult, StorageLifecycleError> {
+                unreachable!()
+            }
+            async fn check_volume_health(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _volume_id: &str,
+            ) -> Result<VolumeHealthReport, StorageLifecycleError> {
+                unreachable!()
+            }
+            async fn repair_volume(
+                &self,
+                _caller: &StorageCallerIdentity,
+                _req: RepairVolumeRequest,
+            ) -> Result<RepairVolumeResult, StorageLifecycleError> {
+                unreachable!()
+            }
+        }
+
+        let backend = NoAuthOverrideBackend;
+        let caller = test_caller();
+        for vol in ["alpha", "alpha-data", "vol-alpha", "vol-alpha-prod"] {
+            let err = backend
+                .authorize_volume(&caller, vol, false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::FORBIDDEN);
+            assert_eq!(err.error_code(), "storage_volume_forbidden");
+        }
     }
 
     #[test]
@@ -765,16 +895,86 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_rate_limiter_enforces_limit_per_caller_and_volume() {
-        let mut lim = SnapshotRateLimiter::new(Duration::from_secs(60), 2);
-        let caller = test_caller();
+    fn snapshot_rate_limiter_enforces_sliding_window_project_volume_and_capacity() {
         let now = Instant::now();
-        assert!(lim.allow(&caller, "vol-alpha", now));
-        assert!(lim.allow(&caller, "vol-alpha", now));
-        assert!(!lim.allow(&caller, "vol-alpha", now));
-        // Distinct volume has its own bucket.
-        assert!(lim.allow(&caller, "vol-alpha-2", now));
-        // Window rollover resets counts.
-        assert!(lim.allow(&caller, "vol-alpha", now + Duration::from_secs(61)));
+        let caller_a1 = test_caller();
+        let caller_a2 = StorageCallerIdentity {
+            pod_uid: "uid-test-2".to_string(),
+            pod_name: "worker-2".to_string(),
+            ..caller_a1.clone()
+        };
+        let caller_b = StorageCallerIdentity {
+            pod_uid: "uid-beta".to_string(),
+            pod_name: "worker-b".to_string(),
+            project_id: "beta".to_string(),
+            principal: "pod/worker-b".to_string(),
+            ..caller_a1.clone()
+        };
+
+        // 1. Rotating volume IDs cannot bypass the per-project limit.
+        let mut lim = SnapshotRateLimiter::with_config(SnapshotRateLimitConfig {
+            window: Duration::from_secs(60),
+            project_limit: 3,
+            volume_limit: 10,
+            max_entries: 100,
+        });
+        assert!(lim.allow(&caller_a1, "vol-1", now));
+        assert!(lim.allow(&caller_a1, "vol-2", now));
+        assert!(lim.allow(&caller_a1, "vol-3", now));
+        for i in 4..50 {
+            assert!(!lim.allow(&caller_a1, &format!("vol-{i}"), now));
+        }
+
+        // 2. Multiple pods hitting the same volume share the per-volume limit.
+        let mut vol_lim = SnapshotRateLimiter::with_config(SnapshotRateLimitConfig {
+            window: Duration::from_secs(60),
+            project_limit: 10,
+            volume_limit: 2,
+            max_entries: 100,
+        });
+        assert!(vol_lim.allow(&caller_a1, "shared-vol", now));
+        assert!(vol_lim.allow(&caller_a2, "shared-vol", now));
+        assert!(!vol_lim.allow(&caller_a1, "shared-vol", now));
+        assert!(!vol_lim.allow(&caller_b, "shared-vol", now));
+
+        // 3. Sliding window prevents boundary doubling bursts.
+        let mut slide = SnapshotRateLimiter::with_config(SnapshotRateLimitConfig {
+            window: Duration::from_secs(60),
+            project_limit: 2,
+            volume_limit: 2,
+            max_entries: 100,
+        });
+        assert!(slide.allow(&caller_a1, "vol-alpha", now));
+        assert!(slide.allow(&caller_a1, "vol-alpha", now + Duration::from_secs(40)));
+        assert!(!slide.allow(&caller_a1, "vol-alpha", now + Duration::from_secs(59)));
+        // At t=61s only the t=0 entry expired, so 1 succeeds and 2nd is rejected.
+        assert!(slide.allow(&caller_a1, "vol-alpha", now + Duration::from_secs(61)));
+        assert!(!slide.allow(&caller_a1, "vol-alpha", now + Duration::from_secs(61)));
+
+        // 4. Bounded map capacity fails closed without growing past max_entries.
+        let mut cap = SnapshotRateLimiter::with_config(SnapshotRateLimitConfig {
+            window: Duration::from_secs(60),
+            project_limit: 5,
+            volume_limit: 5,
+            max_entries: 2,
+        });
+        assert!(cap.allow(&caller_a1, "vol-1", now));
+        assert!(cap.allow(&caller_b, "vol-2", now));
+        assert_eq!(cap.project_entries(), 2);
+        assert_eq!(cap.volume_entries(), 2);
+        let caller_c = StorageCallerIdentity {
+            pod_uid: "uid-gamma".to_string(),
+            pod_name: "worker-g".to_string(),
+            project_id: "gamma".to_string(),
+            principal: "pod/worker-g".to_string(),
+            ..caller_a1.clone()
+        };
+        assert!(!cap.allow(&caller_c, "vol-3", now));
+        assert_eq!(cap.project_entries(), 2);
+        assert_eq!(cap.volume_entries(), 2);
+        // After window expires, stale keys are pruned and new keys are admitted.
+        assert!(cap.allow(&caller_c, "vol-3", now + Duration::from_secs(61)));
+        assert_eq!(cap.project_entries(), 1);
+        assert_eq!(cap.volume_entries(), 1);
     }
 }

@@ -759,11 +759,12 @@ pub fn build_scope_extend_request(
 
 /// Builds a `StructuredApprovalRequest` for pruning snapshots on a managed volume.
 ///
-/// Binds `(volume_id, caller_id, keep_count, max_age_secs, snapshot_ids, allow_delete_all, dry_run, reason)`
+/// Binds `(project_id, volume_id, caller_id, keep_count, max_age_secs, snapshot_ids, allow_delete_all, dry_run, reason)`
 /// into `request_hash` with `ApprovalGrantScope::OneShot`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_storage_snapshots_prune_request(
     subject: ApprovalSubject,
+    project_id: &str,
     caller_id: &str,
     volume_id: &str,
     keep_count: Option<u32>,
@@ -785,12 +786,10 @@ pub fn build_storage_snapshots_prune_request(
             parts.push(format!("max_age_secs={age}"));
         }
         if !snapshot_ids.is_empty() {
-            let preview: Vec<&str> = snapshot_ids.iter().take(5).map(String::as_str).collect();
-            let suffix = if snapshot_ids.len() > 5 { ", ..." } else { "" };
             parts.push(format!(
-                "snapshot_ids={} [{}{suffix}]",
+                "snapshot_ids={} [{}]",
                 snapshot_ids.len(),
-                preview.join(", ")
+                snapshot_ids.join(", ")
             ));
         }
         parts.push(format!("allow_delete_all={allow_delete_all}"));
@@ -805,12 +804,13 @@ pub fn build_storage_snapshots_prune_request(
         grant_scope: ApprovalGrantScope::OneShot,
         title: format!("Prune snapshots on volume {volume_id}"),
         summary: format!(
-            "Caller {caller_id} requested snapshot prune on volume {volume_id} ({selectors_summary})"
+            "Caller {caller_id} (project {project_id}) requested snapshot prune on volume {volume_id} ({selectors_summary})"
         ),
         reason: reason.to_string(),
         expires_at: now + TimeDelta::seconds(approval_window.as_secs() as i64),
         subject,
         target: json!({
+            "project_id": project_id,
             "volume_id": volume_id,
             "caller": caller_id,
             "keep_count": keep_count,
@@ -827,11 +827,12 @@ pub fn build_storage_snapshots_prune_request(
 
 /// Builds a `StructuredApprovalRequest` for running offline repair on a managed volume.
 ///
-/// Binds `(volume_id, caller_id, dry_run, allow_zero_log)` into `request_hash`
+/// Binds `(project_id, volume_id, caller_id, dry_run, allow_zero_log, reason)` into `request_hash`
 /// with `ApprovalGrantScope::OneShot`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_storage_volume_repair_request(
     subject: ApprovalSubject,
+    project_id: &str,
     caller_id: &str,
     volume_id: &str,
     dry_run: bool,
@@ -854,12 +855,13 @@ pub fn build_storage_volume_repair_request(
         grant_scope: ApprovalGrantScope::OneShot,
         title,
         summary: format!(
-            "Caller {caller_id} requested offline repair on volume {volume_id} (dry_run={dry_run}, allow_zero_log={allow_zero_log})"
+            "Caller {caller_id} (project {project_id}) requested offline repair on volume {volume_id} (dry_run={dry_run}, allow_zero_log={allow_zero_log})"
         ),
         reason: reason.to_string(),
         expires_at: now + TimeDelta::seconds(approval_window.as_secs() as i64),
         subject,
         target: json!({
+            "project_id": project_id,
             "volume_id": volume_id,
             "caller": caller_id,
             "dry_run": dry_run,
