@@ -757,6 +757,122 @@ pub fn build_scope_extend_request(
     finalize_request(req, explicit_approval_id)
 }
 
+/// Builds a `StructuredApprovalRequest` for pruning snapshots on a managed volume.
+///
+/// Binds `(project_id, volume_id, caller_id, keep_count, max_age_secs, snapshot_ids, allow_delete_all, dry_run, reason)`
+/// into `request_hash` with `ApprovalGrantScope::OneShot`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_storage_snapshots_prune_request(
+    subject: ApprovalSubject,
+    project_id: &str,
+    caller_id: &str,
+    volume_id: &str,
+    keep_count: Option<u32>,
+    max_age_secs: Option<u64>,
+    snapshot_ids: &[String],
+    allow_delete_all: bool,
+    dry_run: bool,
+    reason: &str,
+    explicit_approval_id: Option<&str>,
+    now: DateTime<Utc>,
+    approval_window: Duration,
+) -> StructuredApprovalRequest {
+    let selectors_summary = {
+        let mut parts = Vec::new();
+        if let Some(k) = keep_count {
+            parts.push(format!("keep_count={k}"));
+        }
+        if let Some(age) = max_age_secs {
+            parts.push(format!("max_age_secs={age}"));
+        }
+        if !snapshot_ids.is_empty() {
+            parts.push(format!(
+                "snapshot_ids={} [{}]",
+                snapshot_ids.len(),
+                snapshot_ids.join(", ")
+            ));
+        }
+        parts.push(format!("allow_delete_all={allow_delete_all}"));
+        parts.push(format!("dry_run={dry_run}"));
+        parts.join(", ")
+    };
+    let req = StructuredApprovalRequest {
+        schema_version: APPROVAL_CONTRACT_VERSION,
+        approval_id: String::new(),
+        request_hash: String::new(),
+        action: ApprovalActionKind::Custom("storage_snapshots_prune".to_string()),
+        grant_scope: ApprovalGrantScope::OneShot,
+        title: format!("Prune snapshots on volume {volume_id}"),
+        summary: format!(
+            "Caller {caller_id} (project {project_id}) requested snapshot prune on volume {volume_id} ({selectors_summary})"
+        ),
+        reason: reason.to_string(),
+        expires_at: now + TimeDelta::seconds(approval_window.as_secs() as i64),
+        subject,
+        target: json!({
+            "project_id": project_id,
+            "volume_id": volume_id,
+            "caller": caller_id,
+            "keep_count": keep_count,
+            "max_age_secs": max_age_secs,
+            "snapshot_ids": snapshot_ids,
+            "allow_delete_all": allow_delete_all,
+            "dry_run": dry_run,
+            "reason": reason,
+        }),
+        controls: Vec::new(),
+    };
+    finalize_request(req, explicit_approval_id)
+}
+
+/// Builds a `StructuredApprovalRequest` for running offline repair on a managed volume.
+///
+/// Binds `(project_id, volume_id, caller_id, dry_run, allow_zero_log, reason)` into `request_hash`
+/// with `ApprovalGrantScope::OneShot`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_storage_volume_repair_request(
+    subject: ApprovalSubject,
+    project_id: &str,
+    caller_id: &str,
+    volume_id: &str,
+    dry_run: bool,
+    allow_zero_log: bool,
+    reason: &str,
+    explicit_approval_id: Option<&str>,
+    now: DateTime<Utc>,
+    approval_window: Duration,
+) -> StructuredApprovalRequest {
+    let title = if allow_zero_log {
+        format!("Repair volume {volume_id} (allow_zero_log=true)")
+    } else {
+        format!("Repair volume {volume_id}")
+    };
+    let req = StructuredApprovalRequest {
+        schema_version: APPROVAL_CONTRACT_VERSION,
+        approval_id: String::new(),
+        request_hash: String::new(),
+        action: ApprovalActionKind::Custom("storage_volume_repair".to_string()),
+        grant_scope: ApprovalGrantScope::OneShot,
+        title,
+        summary: format!(
+            "Caller {caller_id} (project {project_id}) requested offline repair on volume {volume_id} (dry_run={dry_run}, allow_zero_log={allow_zero_log})"
+        ),
+        reason: reason.to_string(),
+        expires_at: now + TimeDelta::seconds(approval_window.as_secs() as i64),
+        subject,
+        target: json!({
+            "project_id": project_id,
+            "volume_id": volume_id,
+            "caller": caller_id,
+            "dry_run": dry_run,
+            "allow_zero_log": allow_zero_log,
+            "reason": reason,
+        }),
+        controls: Vec::new(),
+    };
+    finalize_request(req, explicit_approval_id)
+}
+
 /// Converts granted duration seconds into whole minutes (rounding down; minimum 1 if `secs > 0`).
 pub fn duration_secs_to_minutes_floor(secs: u64) -> u64 {
     if secs == 0 { 0 } else { (secs / 60).max(1) }

@@ -84,6 +84,12 @@ pub const MCP_TOOL_CATALOG: &[&str] = &[
     "scope_seal",
     "scope_extend",
     "resource_project_access_evaluate",
+    "resource_storage_mount_validate",
+    "resource_storage_snapshots_list",
+    "resource_storage_volume_health",
+    "resource_storage_snapshot_create",
+    "resource_storage_snapshots_prune",
+    "resource_storage_volume_repair",
 ];
 
 /// Strict typed arguments for `resource_self`.
@@ -299,6 +305,76 @@ pub struct ResourceProjectAccessEvaluateArgs {
     pub reason: Option<String>,
 }
 
+/// Strict typed arguments for `resource_storage_mount_validate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceStorageMountValidateArgs {
+    pub spec: Value,
+}
+
+/// Strict typed arguments for `resource_storage_snapshots_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceStorageSnapshotsListArgs {
+    pub volume_id: String,
+}
+
+/// Strict typed arguments for `resource_storage_volume_health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceStorageVolumeHealthArgs {
+    pub volume_id: String,
+}
+
+/// Strict typed arguments for `resource_storage_snapshot_create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceStorageSnapshotCreateArgs {
+    pub volume_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub backend: Option<agent_resource_core::storage_mount::XfsSnapshotBackend>,
+    #[serde(default)]
+    pub parent_snapshot_id: Option<String>,
+}
+
+/// Strict typed arguments for `resource_storage_snapshots_prune`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceStorageSnapshotsPruneArgs {
+    pub volume_id: String,
+    #[serde(default)]
+    pub keep_count: Option<u32>,
+    #[serde(default)]
+    pub max_age_secs: Option<u64>,
+    #[serde(default)]
+    pub snapshot_ids: Vec<String>,
+    #[serde(default)]
+    pub allow_delete_all: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+/// Strict typed arguments for `resource_storage_volume_repair`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceStorageVolumeRepairArgs {
+    pub volume_id: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub allow_zero_log: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
 /// Typed, normalized MCP tool invocation passed to [`McpToolExecutor`].
 ///
 /// Raw unvalidated JSON never reaches executor implementations.
@@ -320,6 +396,12 @@ pub enum McpToolCall {
     ScopeSeal(ScopeSealArgs),
     ScopeExtend(ScopeExtendArgs),
     ResourceProjectAccessEvaluate(ResourceProjectAccessEvaluateArgs),
+    ResourceStorageMountValidate(ResourceStorageMountValidateArgs),
+    ResourceStorageSnapshotsList(ResourceStorageSnapshotsListArgs),
+    ResourceStorageVolumeHealth(ResourceStorageVolumeHealthArgs),
+    ResourceStorageSnapshotCreate(ResourceStorageSnapshotCreateArgs),
+    ResourceStorageSnapshotsPrune(ResourceStorageSnapshotsPruneArgs),
+    ResourceStorageVolumeRepair(ResourceStorageVolumeRepairArgs),
 }
 
 /// Error returned when parsing and normalizing a tool call's arguments.
@@ -634,6 +716,89 @@ impl McpToolCall {
                 args.schema_version = Some(req.schema_version);
                 Ok(Self::ResourceProjectAccessEvaluate(args))
             }
+            "resource_storage_mount_validate" => {
+                let args: ResourceStorageMountValidateArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                if !args.spec.is_object() {
+                    return Err(McpToolParseError::InvalidParams(
+                        "resource_storage_mount_validate 'spec' must be a JSON object".to_string(),
+                    ));
+                }
+                Ok(Self::ResourceStorageMountValidate(args))
+            }
+            "resource_storage_snapshots_list" => {
+                let args: ResourceStorageSnapshotsListArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                crate::storage_lifecycle::validate_volume_id(&args.volume_id).map_err(|e| {
+                    McpToolParseError::InvalidParams(format!(
+                        "invalid arguments for resource_storage_snapshots_list: {e}"
+                    ))
+                })?;
+                Ok(Self::ResourceStorageSnapshotsList(args))
+            }
+            "resource_storage_volume_health" => {
+                let args: ResourceStorageVolumeHealthArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                crate::storage_lifecycle::validate_volume_id(&args.volume_id).map_err(|e| {
+                    McpToolParseError::InvalidParams(format!(
+                        "invalid arguments for resource_storage_volume_health: {e}"
+                    ))
+                })?;
+                Ok(Self::ResourceStorageVolumeHealth(args))
+            }
+            "resource_storage_snapshot_create" => {
+                let args: ResourceStorageSnapshotCreateArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                let req = crate::storage_lifecycle::CreateSnapshotRequest {
+                    volume_id: args.volume_id.clone(),
+                    label: args.label.clone(),
+                    backend: args.backend,
+                    parent_snapshot_id: args.parent_snapshot_id.clone(),
+                };
+                req.validate().map_err(|e| {
+                    McpToolParseError::InvalidParams(format!(
+                        "invalid arguments for resource_storage_snapshot_create: {e}"
+                    ))
+                })?;
+                Ok(Self::ResourceStorageSnapshotCreate(args))
+            }
+            "resource_storage_snapshots_prune" => {
+                let mut args: ResourceStorageSnapshotsPruneArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                let req = crate::storage_lifecycle::PruneSnapshotsRequest {
+                    volume_id: args.volume_id.clone(),
+                    keep_count: args.keep_count,
+                    max_age_secs: args.max_age_secs,
+                    snapshot_ids: args.snapshot_ids.clone(),
+                    allow_delete_all: args.allow_delete_all,
+                    dry_run: args.dry_run,
+                    reason: args.reason.clone(),
+                };
+                req.validate().map_err(|e| {
+                    McpToolParseError::InvalidParams(format!(
+                        "invalid arguments for resource_storage_snapshots_prune: {e}"
+                    ))
+                })?;
+                args.approval_id = normalize_optional_str(args.approval_id);
+                Ok(Self::ResourceStorageSnapshotsPrune(args))
+            }
+            "resource_storage_volume_repair" => {
+                let mut args: ResourceStorageVolumeRepairArgs =
+                    serde_json::from_value(arguments).map_err(parse_err)?;
+                let req = crate::storage_lifecycle::RepairVolumeRequest {
+                    volume_id: args.volume_id.clone(),
+                    dry_run: args.dry_run,
+                    allow_zero_log: args.allow_zero_log,
+                    reason: args.reason.clone(),
+                };
+                req.validate().map_err(|e| {
+                    McpToolParseError::InvalidParams(format!(
+                        "invalid arguments for resource_storage_volume_repair: {e}"
+                    ))
+                })?;
+                args.approval_id = normalize_optional_str(args.approval_id);
+                Ok(Self::ResourceStorageVolumeRepair(args))
+            }
             other => Err(McpToolParseError::UnknownTool(other.to_string())),
         }
     }
@@ -657,6 +822,12 @@ impl McpToolCall {
             Self::ScopeSeal(_) => "scope_seal",
             Self::ScopeExtend(_) => "scope_extend",
             Self::ResourceProjectAccessEvaluate(_) => "resource_project_access_evaluate",
+            Self::ResourceStorageMountValidate(_) => "resource_storage_mount_validate",
+            Self::ResourceStorageSnapshotsList(_) => "resource_storage_snapshots_list",
+            Self::ResourceStorageVolumeHealth(_) => "resource_storage_volume_health",
+            Self::ResourceStorageSnapshotCreate(_) => "resource_storage_snapshot_create",
+            Self::ResourceStorageSnapshotsPrune(_) => "resource_storage_snapshots_prune",
+            Self::ResourceStorageVolumeRepair(_) => "resource_storage_volume_repair",
         }
     }
 
@@ -717,6 +888,17 @@ impl McpToolCall {
             Self::ScopeSeal(a) => vec![a.scope.clone()],
             Self::ScopeExtend(a) => vec![a.scope.clone()],
             Self::ResourceProjectAccessEvaluate(a) => vec![a.resource_id.clone()],
+            Self::ResourceStorageMountValidate(a) => a
+                .spec
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            Self::ResourceStorageSnapshotsList(a) => vec![a.volume_id.clone()],
+            Self::ResourceStorageVolumeHealth(a) => vec![a.volume_id.clone()],
+            Self::ResourceStorageSnapshotCreate(a) => vec![a.volume_id.clone()],
+            Self::ResourceStorageSnapshotsPrune(a) => vec![a.volume_id.clone()],
+            Self::ResourceStorageVolumeRepair(a) => vec![a.volume_id.clone()],
         }
     }
 
@@ -1070,6 +1252,197 @@ pub fn standard_tool_definitions() -> Vec<McpToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        McpToolDefinition {
+            name: "resource_storage_mount_validate".to_string(),
+            description: "Validate a HostXfsMountSpec JSON document against the server's HostMountPolicy (pure contract validation, no host mutations)."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "spec": {
+                        "type": "object",
+                        "description": "HostXfsMountSpec JSON object to validate."
+                    }
+                },
+                "required": ["spec"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDefinition {
+            name: "resource_storage_snapshots_list".to_string(),
+            description: "List snapshots for a managed storage volume via the configured storage lifecycle backend."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "volume_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": agent_resource_core::storage_mount::MAX_STORAGE_ID_LEN,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                        "description": "Managed volume identifier."
+                    }
+                },
+                "required": ["volume_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDefinition {
+            name: "resource_storage_volume_health".to_string(),
+            description: "Check mount and corruption health status for a managed storage volume."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "volume_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": agent_resource_core::storage_mount::MAX_STORAGE_ID_LEN,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                        "description": "Managed volume identifier."
+                    }
+                },
+                "required": ["volume_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDefinition {
+            name: "resource_storage_snapshot_create".to_string(),
+            description: "Create a snapshot of a managed storage volume via the configured storage lifecycle backend."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "volume_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": agent_resource_core::storage_mount::MAX_STORAGE_ID_LEN,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                        "description": "Managed volume identifier."
+                    },
+                    "label": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::storage_lifecycle::MAX_SNAPSHOT_LABEL_LEN,
+                        "description": "Optional snapshot label."
+                    },
+                    "backend": {
+                        "type": "string",
+                        "enum": ["xfs_reflink", "lvm_thin"],
+                        "description": "Optional snapshot backend."
+                    },
+                    "parent_snapshot_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": agent_resource_core::storage_mount::MAX_STORAGE_ID_LEN,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                        "description": "Optional parent snapshot identifier."
+                    }
+                },
+                "required": ["volume_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDefinition {
+            name: "resource_storage_snapshots_prune".to_string(),
+            description: "Prune snapshots for a managed storage volume. Destructive: requires structured owner approval."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "volume_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": agent_resource_core::storage_mount::MAX_STORAGE_ID_LEN,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                        "description": "Managed volume identifier."
+                    },
+                    "keep_count": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional number of most recent snapshots to keep. Value 0 requires allow_delete_all=true."
+                    },
+                    "max_age_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::storage_lifecycle::MAX_PRUNE_MAX_AGE_SECS,
+                        "description": "Optional maximum snapshot age in seconds (1 to 31536000)."
+                    },
+                    "snapshot_ids": {
+                        "type": "array",
+                        "maxItems": crate::storage_lifecycle::MAX_PRUNE_SNAPSHOT_IDS,
+                        "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": agent_resource_core::storage_mount::MAX_STORAGE_ID_LEN,
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                        },
+                        "description": "Optional explicit snapshot identifiers to prune (mutually exclusive with keep_count and max_age_secs)."
+                    },
+                    "allow_delete_all": {
+                        "type": "boolean",
+                        "description": "Explicit opt-in required when keep_count is 0."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Preview prune actions without deleting snapshots."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::storage_lifecycle::MAX_STORAGE_REASON_LEN,
+                        "description": "Optional reason for pruning snapshots."
+                    },
+                    "approval_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Optional settled structured approval identifier."
+                    }
+                },
+                "required": ["volume_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDefinition {
+            name: "resource_storage_volume_repair".to_string(),
+            description: "Run an offline XFS repair on a managed storage volume. Destructive: requires structured owner approval."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "volume_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": agent_resource_core::storage_mount::MAX_STORAGE_ID_LEN,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                        "description": "Managed volume identifier."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Run repair in dry-run (-n) mode."
+                    },
+                    "allow_zero_log": {
+                        "type": "boolean",
+                        "description": "Allow destructive log zeroing (-L) if log is dirty."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::storage_lifecycle::MAX_STORAGE_REASON_LEN,
+                        "description": "Optional reason for repairing the volume."
+                    },
+                    "approval_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Optional settled structured approval identifier."
+                    }
+                },
+                "required": ["volume_id"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -1084,6 +1457,9 @@ pub fn is_mutating_tool(tool: &str) -> bool {
             | "egress_grant"
             | "scope_seal"
             | "scope_extend"
+            | "resource_storage_snapshot_create"
+            | "resource_storage_snapshots_prune"
+            | "resource_storage_volume_repair"
     )
 }
 
