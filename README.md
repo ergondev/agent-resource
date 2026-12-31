@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="favicon.svg" alt="agent-resource icon" width="96" height="96">
+  <img src="./banner.png" alt="agent-resource" width="100%" />
 </p>
 
 # agent-resource
